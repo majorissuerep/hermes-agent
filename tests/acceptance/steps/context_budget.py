@@ -18,7 +18,7 @@ _DROPPED = re.compile(r"dropped|cleared|removed|pruned|omitted", re.IGNORECASE)
 _RECOVERABLE = re.compile(r"re-?run|read|saved|spill|full output", re.IGNORECASE)
 
 
-def _budget_home(world: World, budget: int, window: int | None = None) -> None:
+def budget_home(world: World, budget: int, window: int | None = None) -> None:
     home = world.new_home()
     extra = f"compression:\n  working_budget_tokens: {budget}\n"
     write_hermes_home(home.path, world.model.base_url, extra_config=extra)
@@ -55,12 +55,12 @@ def _run(world: World, request: str, *responses) -> None:
 
 @given(parsers.parse("a model with a {window:,d} token window and a working budget of {budget:,d} tokens"))
 def model_with_window_and_budget(world: World, window: int, budget: int) -> None:
-    _budget_home(world, budget, window)
+    budget_home(world, budget, window)
 
 
 @given(parsers.parse("a model with a working budget of {budget:,d} tokens"))
 def model_with_budget(world: World, budget: int) -> None:
-    _budget_home(world, budget)
+    budget_home(world, budget)
 
 
 @given("a task that reads twenty large files and runs forty commands")
@@ -145,7 +145,7 @@ def older_results_masked(world: World) -> None:
 
 @given(parsers.parse("a working budget set to {budget:,d} tokens"))
 def tiny_budget(world: World, budget: int) -> None:
-    _budget_home(world, budget)
+    budget_home(world, budget)
     world.snapshots["config before"] = (world.home.path / "config.yaml").read_bytes()
 
 
