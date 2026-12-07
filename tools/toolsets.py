@@ -60,6 +60,13 @@ _HERMES_CORE_TOOLS = [
 # loaded registry after an update and imports this file against it.
 tool_registry.core_tool_names = frozenset(_HERMES_CORE_TOOLS)
 
+# Reading, writing, editing, running commands, memory and skill lookup: what a fresh terminal session
+# offers (acceptance/features/lean_session_start.feature caps the start at about 4,000 tokens).
+_TERMINAL_DEFAULT_TOOLS = [
+    "terminal", "process_manage", "read_file", "write_file", "patch", "search_files",
+    "memory", "skills_list", "skill_view",
+]
+
 # Webhook payloads are untrusted third-party content: no file/system execution.
 _HERMES_WEBHOOK_SAFE_TOOLS = ["web_search", "web_extract", "vision_analyze", "clarify"]
 
@@ -122,6 +129,8 @@ TOOLSETS = {
         "instructions and knowledge",
         ["skills_list", "skill_view", "skill_manage"],
     ),
+    # Lookup without authoring: what the lean terminal default (`hermes-cli`) offers.
+    "skill_lookup": _ts("List and read skill documents", ["skills_list", "skill_view"]),
     # web_search belongs to `web`/`search` only. Listing it here too let
     # `disabled_toolsets: [browser]` (headless/Docker deployments) strip
     # web_search from every session, because disabled toolsets are a strict
@@ -212,7 +221,10 @@ TOOLSETS = {
         "interactive UI tools like clarify or send_message)",
         _core_without("text_to_speech", "clarify", "computer_use", kanban=False),
     ),
-    "hermes-cli": _bundle("Full interactive CLI toolset - all default tools plus cronjob management"),
+    # The terminal build starts lean: every tool schema is resent on every request. More tools are
+    # toolsets the user enables (`hermes tools`), applied from the next session.
+    "hermes-cli": _ts("Terminal toolset: read, write and edit files, run commands, memory and skill lookup",
+                      _TERMINAL_DEFAULT_TOOLS),
 
     # Mirrors hermes-cli; `hermes tools` platform config filters it down and
     # _get_platform_tools() drops _DEFAULT_OFF_TOOLSETS unless user-enabled.
@@ -706,6 +718,7 @@ CONFIGURABLE_TOOLSETS = [
     ("tts",             "🔊 Text-to-Speech",            "text_to_speech"),
     ("stt",             "🎙️ Speech-to-Text",           "voice transcription (gateway voice messages + voice mode)"),
     ("skills",          "📚 Skills",                    "list, view, manage"),
+    ("skill_lookup",    "📖 Skill Lookup",              "list, view"),
     ("todo",            "📋 Task Planning",             "todo_list"),
     ("kanban",          "📌 Kanban",                    "opt-in task board tools for this platform"),
     ("memory",          "💾 Memory",                    "persistent memory across sessions"),

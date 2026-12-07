@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 
 from pytest_bdd import given, parsers, then, when
 
+from tests.acceptance.drivers.terminal import TerminalSession
 from tests.acceptance.steps.world import World
 from tests.fakes.fake_llm_provider import Text, ToolCall, write_hermes_home
 
@@ -15,10 +17,12 @@ from tests.fakes.fake_llm_provider import Text, ToolCall, write_hermes_home
 _CHARS_PER_TOKEN = 4
 # "the core tools for reading, writing, editing and running commands plus memory and skills"
 CORE_TOOLS = frozenset({
-    "read_file", "search_files", "write_file", "patch", "terminal", "memory",
+    "read_file", "search_files", "write_file", "patch", "terminal", "process_manage", "memory",
     "skills_list", "skill_view", "skill_manage",
 })
 _SKILL_BODY_MARK = "WEEKLY-REPORT-BODY-MARK"
+# A whole answer, not part of a number or a status-bar reading such as "4s".
+_ANSWER_PATTERN = r"(?<![\w.]){answer}(?![\w.])"
 
 
 def _fresh_home(world: World):
@@ -54,7 +58,13 @@ def fresh_home(world: World) -> None:
 
 @when(parsers.parse('the user starts a session and asks "{question}"'))
 def ask_question(world: World, question: str) -> None:
-    _ask(world, question, Text("4"))
+    world.model.push(Text("4"))
+    world.session = TerminalSession(world.fork, world.home)
+    world.session.wait_until_ready()
+    world.session.type_line(question)
+    world.snapshots["question"] = question
+    world.model.wait_for_requests(1, timeout=90)
+    world.session.wait_for(_ANSWER_PATTERN.format(answer="4"), timeout=90, after=question)
 
 
 @then(parsers.parse("the instructions and tool descriptions sent before the question take at most {limit:,d} tokens"))
@@ -68,7 +78,10 @@ def starting_prompt_within(world: World, limit: int) -> None:
 
 @then(parsers.parse('the agent answers "{answer}"'))
 def agent_answers(world: World, answer: str) -> None:
-    assert answer in world.outcome.stdout, f"the answer {answer!r} never reached the terminal:\n{world.outcome.stdout[-1500:]}"
+    assert world.model.main_requests(), "the question never reached the model"
+    shown = world.session.screen.split(world.snapshots["question"], 1)[-1]
+    assert re.search(_ANSWER_PATTERN.format(answer=re.escape(answer)), shown), (
+        f"the answer {answer!r} never appeared in the terminal:\n{shown[-1500:]}")
 
 
 def _write_skill(home, name: str, description: str, body: str) -> None:

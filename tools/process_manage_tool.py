@@ -13,16 +13,10 @@ PROCESS_SCHEMA = {
     # (write-vs-submit is the one real trap: a lone \n on a Windows PTY is not Enter).
     # See #95681.
     "description": (
-        "Poll, wait on, send input to, or kill terminal(background=true) processes. "
-        "Completed results remain retrievable by session_id when resuming their owning conversation "
-        "(up to 7 days, newest 64 results per profile; rolling output tail). "
-        "poll: status + new output. log: full output, paged. wait: block "
-        "until exit or timeout (partial output on timeout). write vs "
-        "submit: submit appends Enter — use it to answer prompts; write "
-        "sends raw bytes, no newline. close: EOF stdin. kill: terminate. "
-        "handoff (subagents only): transfer a running process you started to your parent agent, which then "
-        "receives its completion; `data` = one sentence on its purpose. Subagent-owned processes are otherwise "
-        "killed when the subagent finishes and their notifications never reach the parent."
+        "Manage terminal(background=true) processes. poll: status + new output. log: full output, paged. "
+        "wait: block until exit or timeout. submit: text + Enter (answers prompts); write: raw bytes, no "
+        "newline. close: EOF stdin. kill: terminate. handoff (subagents only): give a running process to "
+        "your parent; data = its purpose. Results stay retrievable by session_id for 7 days."
     ),
     "parameters": {
         "type": "object",
@@ -33,7 +27,7 @@ PROCESS_SCHEMA = {
             },
             "session_id": {
                 "type": "string",
-                "description": "From terminal background output; any unique prefix works ('4dae' for proc_4dae56ca81f6). Required except for 'list'."
+                "description": "From terminal background output (a unique prefix works); required except for 'list'."
             },
             "data": {
                 "type": "string",

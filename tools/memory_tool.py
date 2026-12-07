@@ -376,27 +376,14 @@ def apply_memory_pending(payload: dict[str, Any], store: MemoryStore) -> dict[st
 MEMORY_SCHEMA: dict[str, Any] = {
     "name": "memory",
     "description": (
-        "Save durable facts to persistent memory that survive across sessions. Memory is "
-        "injected into every future turn, so keep entries compact and high-signal.\n\n"
-        "HOW: make ALL your changes to one target in ONE call via an 'operations' array (each "
-        "item: {action, content?, old_text?}). The batch applies atomically and the char limit is "
-        "checked only on the FINAL result — so a single call can remove/patch stale entries "
-        "to free room AND add new ones, even when an add alone would overflow. The response "
-        "reports current/limit chars and confirms completion; one batch call finishes the "
-        "update, so don't repeat it.\n\n"
-        "WHEN: only for facts that apply to EVERY session regardless of task: who the user "
-        "is, stable environment facts, standing conventions with no task home. Anything "
-        "learned while doing a task (procedures, pitfalls, and the user's preferences and "
-        "corrections for that kind of work) belongs in the task's skill via skill_manage, "
-        "where it loads only when relevant; memory is injected into every turn and must "
-        "stay small.\n\n"
-        "IF FULL: an add is rejected with the current entries shown. Reissue as ONE batch that "
-        "removes or shortens enough stale entries and adds the new one together.\n\n"
-        "TARGETS: 'user' = who the user is (name, role, preferences, style). 'memory' = your "
-        "notes (environment, conventions, tool quirks, lessons).\n\n"
-        "SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task progress, "
-        "completed-work logs, temporary TODO state (use session_search for those). Reusable "
-        "procedures belong in a skill, not memory."
+        "Save durable facts that load into every future session; keep entries short.\n"
+        "Make all changes to one target in ONE call: the operations are applied together and the size "
+        "limit is checked on the result, so one call can remove stale entries and add new ones. If an add "
+        "is rejected as full, resend one batch that frees room and adds.\n"
+        "target 'user': who the user is (name, role, preferences). 'memory': your notes (environment, "
+        "conventions, tool quirks).\n"
+        "Only facts true in every session; task procedures and pitfalls belong in skills. Skip trivia, "
+        "re-discoverable facts, task progress and logs."
     ),
     # Each field is advertised once, inside operations[]. The handler still ACCEPTS the
     # top-level single-op shape (action/content/old_text) and the new_text alias: models

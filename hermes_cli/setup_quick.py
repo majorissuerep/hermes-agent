@@ -284,7 +284,10 @@ def _blank_slate_minimal_toolsets(config: dict):
                 if tools and any(tools <= cts for cts in configurable_tool_sets):
                     continue  # subset of a checklist toolset — the superset's entry already covers it (#134593)
             all_keys.add(k)
-        disabled = sorted(all_keys - keep)
+        # A toolset made only of kept tools (e.g. `skill_lookup` inside `skills`) is no disable at all:
+        # disabled_toolsets works per tool, so listing it would strip those kept tools.
+        kept_tools = set().union(*(resolve_toolset(ts) for ts in keep))
+        disabled = sorted(k for k in all_keys - keep if not set(resolve_toolset(k)) <= kept_tools)
         if disabled:
             config.setdefault("agent", {})["disabled_toolsets"] = disabled
     except Exception as exc:

@@ -18,11 +18,14 @@ import psutil
 
 from tests.acceptance.drivers.builds import Build, Home
 
-_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+# Cursor moves (up/down/left/right, absolute position, erase) separate text drawn at different places on
+# the screen; dropping them would glue a status-bar digit onto the answer printed next to it.
+_CURSOR_MOVE = re.compile(r"\x1b\[[0-9;?]*[ABCDEFGHJKf]")
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_0-9=>]")
 
 
 def plain(text: str) -> str:
-    return _ANSI.sub("", text).replace("\r", "")
+    return _ANSI.sub("", _CURSOR_MOVE.sub("\n", text)).replace("\r", "")
 
 
 class TerminalSession:
@@ -57,15 +60,21 @@ class TerminalSession:
             return
         self._raw.extend(chunk)
 
-    def wait_for(self, pattern: str, timeout: float) -> bool:
+    def wait_for(self, pattern: str, timeout: float, *, after: str = "") -> bool:
+        """Wait until *pattern* shows on screen (only past the last *after*, when given)."""
         deadline = time.monotonic() + timeout
         compiled = re.compile(pattern, re.IGNORECASE)
+
+        def shown() -> bool:
+            screen = self.screen
+            return bool(compiled.search(screen.rsplit(after, 1)[-1] if after else screen))
+
         while time.monotonic() < deadline:
-            if compiled.search(self.screen):
+            if shown():
                 return True
             if self._process.poll() is not None:
                 self._pump(0.2)
-                return bool(compiled.search(self.screen))
+                return shown()
             self._pump(0.2)
         return False
 

@@ -1,0 +1,52 @@
+{
+  "description": "Manage terminal(background=true) processes. poll: status + new output. log: full output, paged. wait: block until exit or timeout. submit: text + Enter (answers prompts); write: raw bytes, no newline. close: EOF stdin. kill: terminate. handoff (subagents only): give a running process to your parent; data = its purpose. Results stay retrievable by session_id for 7 days.",
+  "name": "process_manage",
+  "parameters": {
+    "properties": {
+      "acknowledge": {
+        "description": "'poll' on an exited process: you handled its result, so skip its notify_on_complete turn.",
+        "type": "boolean"
+      },
+      "action": {
+        "enum": [
+          "list",
+          "poll",
+          "log",
+          "wait",
+          "kill",
+          "write",
+          "submit",
+          "close",
+          "handoff"
+        ],
+        "type": "string"
+      },
+      "data": {
+        "description": "Stdin text for write/submit; purpose sentence for handoff.",
+        "type": "string"
+      },
+      "limit": {
+        "description": "Max log lines.",
+        "minimum": 1,
+        "type": "integer"
+      },
+      "offset": {
+        "description": "Log line offset (default: last 200).",
+        "type": "integer"
+      },
+      "session_id": {
+        "description": "From terminal background output (a unique prefix works); required except for 'list'.",
+        "type": "string"
+      },
+      "timeout": {
+        "description": "Max seconds for 'wait'.",
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "type": "object"
+  }
+}

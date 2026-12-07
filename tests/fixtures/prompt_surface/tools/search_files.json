@@ -1,11 +1,11 @@
 {
-  "description": "Search file contents or find files by name. Use this instead of grep/rg/find/ls in terminal. Ripgrep-backed, faster than shell equivalents.",
+  "description": "Search file contents (regex) or find files by name (glob). Use it instead of grep/rg/find/ls.",
   "name": "search_files",
   "parameters": {
     "properties": {
       "context": {
         "default": 0,
-        "description": "Content search only: lines of context before and after each match.",
+        "description": "Content search only: context lines around each match.",
         "type": "integer"
       },
       "file_glob": {
@@ -24,7 +24,7 @@
       },
       "order": {
         "default": "discovery",
-        "description": "File search only: 'discovery' is fast bounded traversal order; 'modified' is exact global newest-first and may scan the full tree.",
+        "description": "File search only: 'modified' = newest first (may scan the whole tree).",
         "enum": [
           "discovery",
           "modified"
@@ -33,7 +33,7 @@
       },
       "output_mode": {
         "default": "content",
-        "description": "Content search only: 'content' shows matching lines with line numbers, 'files_only' lists file paths, 'count' shows match counts per file.",
+        "description": "Content search only: matching lines, file paths, or counts per file.",
         "enum": [
           "content",
           "files_only",
