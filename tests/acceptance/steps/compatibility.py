@@ -10,6 +10,7 @@ from pytest_bdd import given, parsers, then, when
 from ruamel.yaml import YAML
 
 from tests.acceptance.drivers.builds import REPO_ROOT, Build, Home, default_package, latest_release_tag
+from tests.acceptance.steps.unlock import run_fork
 from tests.acceptance.steps.world import World
 from tests.fakes.fake_llm_provider import Text, ToolCall, write_hermes_home
 
@@ -70,7 +71,7 @@ def _fill_home(world: World, package: Build, session: str, memory: str, skill: s
     if stopped.returncode != 0:
         raise RuntimeError(f"{package.name} could not stop its runtime: {stopped.output[-2000:]}")
     world.snapshots.update(session=session, session_id=found.group(1), memory=memory, skill=skill,
-                           settings_before=_settings(world.home))
+                           settings_before=_settings(world.home), **{"earlier answer": f"Itinerary drafted for: {session}"})
 
 
 @given("a home created by the latest default Hermes release")
@@ -106,11 +107,12 @@ def _fork_first_request(world: World) -> dict:
 @then(parsers.parse('the session "{session}" can be resumed with its full history'))
 def session_resumes(world: World, session: str) -> None:
     before = len(world.model.main_requests())
-    _chat(world, world.fork, "--resume", world.snapshots["session_id"], "-q", "what did we plan?",
-          responses=(Text("We planned the trip."),))
+    world.model.push(Text("Here is what we planned."))
+    resumed = run_fork(world, "chat", "--resume", world.snapshots["session_id"], "-q", "what did we plan?", "--yolo")
+    assert resumed.returncode == 0, f"the session did not resume:\n{resumed.output[-2000:]}"
     sent = json.dumps(world.model.main_requests()[before].get("messages", []))
     assert session in sent, f"the resumed session lost its first message {session!r}"
-    assert f"Itinerary drafted for: {session}" in sent, "the resumed session lost the agent's earlier answer"
+    assert world.snapshots["earlier answer"] in sent, "the resumed session lost the agent's earlier answer"
 
 
 @then(parsers.parse('the agent recalls "{memory}"'))
@@ -148,9 +150,10 @@ def everything_usable(world: World) -> None:
     assert keys == {f"Bearer {_CREDENTIAL}"}, f"the fork did not send the home's provider credential: {keys}"
 
 
-def _home_bytes(home: Home) -> dict[str, bytes]:
-    return {str(p.relative_to(home.user_home)): p.read_bytes()
-            for p in sorted(home.user_home.rglob("*")) if p.is_file() and not p.is_symlink()}
+def home_bytes(home: Home) -> dict[str, bytes]:
+    """Every file in the Hermes home (not the drivers' own records beside it)."""
+    return {str(p.relative_to(home.path)): p.read_bytes()
+            for p in sorted(home.path.rglob("*")) if p.is_file() and not p.is_symlink()}
 
 
 @given("a home whose settings were written by a default Hermes release newer than the fork")
@@ -166,7 +169,7 @@ def newer_release_home(world: World) -> None:
     config.write_text(stamped if stamped != text else text + f"_config_version: {newer}\n", encoding="utf-8")
     shown = world.fork.run(world.home, "--version", timeout=60).stdout  # "Hermes Agent v<version> (<date>)"
     world.snapshots.update(newer_version=newer, fork_version=re.search(r"v(\S+)", shown).group(1),
-                           home_bytes=_home_bytes(home))
+                           home_bytes=home_bytes(home))
 
 
 @then("the fork refuses to change that home, naming the newer release and the fork version that can open it")
@@ -182,6 +185,6 @@ def refuses_newer_home(world: World) -> None:
 
 @then("the home is byte-for-byte unchanged")
 def home_unchanged(world: World) -> None:
-    before, after = world.snapshots["home_bytes"], _home_bytes(world.home)
+    before, after = world.snapshots["home_bytes"], home_bytes(world.home)
     changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
     assert not changed, f"the fork changed {changed[:10]}"

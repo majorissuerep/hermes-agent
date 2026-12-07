@@ -24,6 +24,7 @@ class World:
     snapshots: dict[str, object] = field(default_factory=dict)
     outcome: Outcome | None = None
     session: TerminalSession | None = None
+    cleanups: list = field(default_factory=list)
 
     def new_home(self, name: str = "user") -> Home:
         user_home = self.root / name
@@ -46,3 +47,5 @@ def world(tmp_path: Path, build_cache: Path) -> Iterator[World]:
         yield state
         if state.session is not None:
             state.session.close()
+        for cleanup in reversed(state.cleanups):
+            cleanup()

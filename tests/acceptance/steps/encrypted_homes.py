@@ -1,0 +1,84 @@
+"""Encrypted homes: ones the old fork build made, and what this build does with them."""
+
+from __future__ import annotations
+
+import json
+import tarfile
+from pathlib import Path
+
+from pytest_bdd import given, parsers, then, when
+
+from tests.acceptance.drivers.builds import Home
+from tests.acceptance.steps.compatibility import home_bytes
+from tests.acceptance.steps.unlock import unlocked_run
+from tests.acceptance.steps.world import World
+from tests.fakes.fake_llm_provider import FakeLLMServer, Text
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+_ENVELOPE = b"HRMVAULT\0"
+
+
+def _fixture(build: str, suffix: str) -> Path:
+    """The fixture made by *build*, named by a commit prefix as a user would quote it."""
+    matches = sorted(FIXTURES.glob(f"old-fork-home-{build}*{suffix}"))
+    assert len(matches) == 1, f"expected one fixture home for build {build}, found {[m.name for m in matches]}"
+    return matches[0]
+
+
+def _manifest(build: str) -> dict:
+    return json.loads(_fixture(build, ".json").read_text(encoding="utf-8"))
+
+
+def _serve_fixture_model(world: World, port: int) -> None:
+    """The fixture's encrypted config names this port, so the fake provider must answer there."""
+    server = FakeLLMServer(prompt_tokens_fn=lambda body: len(json.dumps(body)) // 4, port=port)
+    server.start()
+    world.cleanups.append(server.stop)
+    world.model = server
+
+
+@given(parsers.parse('an encrypted home created by the fork build {build} with passphrase "{passphrase}"'))
+def old_fork_home(world: World, build: str, passphrase: str) -> None:
+    manifest = _manifest(build)
+    assert manifest["passphrase"] == passphrase, "the fixture was made with another passphrase"
+    home = Home(world.root / "user" / ".hermes", world.root / "user")
+    home.user_home.mkdir(parents=True)
+    with tarfile.open(_fixture(build, ".tar.gz")) as tar:
+        tar.extractall(home.user_home, filter="data")
+    world.home = home
+    world.snapshots.update(manifest=manifest, home_bytes=home_bytes(home), session_id=manifest["session_id"],
+                           **{"earlier answer": f"Billing refactor planned: {manifest['session']}"})
+    _serve_fixture_model(world, manifest["provider_port"])
+
+
+@given(parsers.parse('in that home a session "{session}" and a memory "{memory}"'))
+def old_home_contents(world: World, session: str, memory: str) -> None:
+    manifest = world.snapshots["manifest"]
+    assert (manifest["session"], manifest["memory"]) == (session, memory), "the fixture holds other content"
+
+
+@when(parsers.parse('the user starts the normalized build on that home and unlocks with "{passphrase}"'))
+def start_and_unlock(world: World, passphrase: str) -> None:
+    world.snapshots["first fork request"] = len(world.model.main_requests())
+    world.model.push(Text("hello again"))
+    world.outcome = unlocked_run(world, passphrase, "chat", "-q", "hello again", "--yolo")
+    world.snapshots["passphrase"] = passphrase
+
+
+@then("the home is still encrypted")
+def still_encrypted(world: World) -> None:
+    home = world.home.path
+    assert (home / "config.yaml").read_bytes().startswith(_ENVELOPE), "config.yaml is no longer encrypted"
+    assert not (home / "state.db").read_bytes().startswith(b"SQLite format 3"), "state.db is no longer encrypted"
+    leaked = [str(p.relative_to(home)) for p in home.rglob("*")
+              if p.is_file() and world.snapshots["manifest"]["memory"].encode() in p.read_bytes()]
+    assert not leaked, f"the memory is stored in the clear in {leaked}"
+
+
+@then("unlocking is refused with a reason the user can act on")
+def unlock_refused(world: World) -> None:
+    code, screen = world.outcome.returncode, world.outcome.output
+    said = " ".join(screen.split()).lower()
+    assert code not in (0, None), f"the build ran with a wrong passphrase:\n{screen[-1500:]}"
+    assert "passphrase" in said or "password" in said, f"the refusal does not say the passphrase was wrong:\n{screen[-1500:]}"
+    assert not world.model.main_requests(), "the build reached the model without unlocking"
