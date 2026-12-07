@@ -18,7 +18,7 @@ EXIT_NEWER_HOME = 3
 def _stamp(config: Path) -> int | None:
     """The ``_config_version`` a config file carries, read without loading the full config stack."""
     try:
-        text = config.read_text(encoding="utf-8")
+        text = config.read_text(encoding="utf-8-sig")
     except (FileNotFoundError, UnicodeDecodeError):
         return None
     from ruamel.yaml import YAML
