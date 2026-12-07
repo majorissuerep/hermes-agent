@@ -1,0 +1,73 @@
+"""Append-only encrypted streams for logs and transcripts (format of fork build 395a0c5af1).
+
+Each record is its own AES-GCM frame: ``u32 BE length | nonce(12) | ciphertext+tag``, key
+``frames:<purpose>``, AAD ``hermes-frames|1|<purpose>``. A crash-truncated last frame is ignored
+on read; every earlier frame stays independently verifiable. Appends are single ``write`` calls on
+an ``O_APPEND`` descriptor, so concurrent writers of one log never interleave inside a frame.
+"""
+
+from __future__ import annotations
+
+import os
+import secrets
+import struct
+from pathlib import Path
+from typing import Iterator
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from hermes_security.detect import ENVELOPE_MAGIC
+from hermes_security.errors import VaultIntegrityError
+
+_LENGTH = struct.Struct(">I")
+_NONCE_BYTES = 12
+_TAG_BYTES = 16
+
+
+def _aad(purpose: str) -> bytes:
+    return f"hermes-frames|1|{purpose}".encode()
+
+
+def encode_frame(vault, payload: bytes, *, purpose: str) -> bytes:
+    nonce = secrets.token_bytes(_NONCE_BYTES)
+    ciphertext = AESGCM(vault.derive_key("frames:" + purpose)).encrypt(nonce, payload, _aad(purpose))
+    return _LENGTH.pack(len(nonce) + len(ciphertext)) + nonce + ciphertext
+
+
+def append(path: Path | str, payload: bytes, *, vault, purpose: str) -> None:
+    """Append one sealed record to the stream at *path* (created 0600)."""
+    frame = encode_frame(vault, payload, purpose=purpose)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, frame)
+    finally:
+        os.close(fd)
+
+
+def decode_stream(blob: bytes, *, vault, purpose: str, where: str = "stream") -> Iterator[bytes]:
+    """The records of a stream; a truncated tail is ignored, a failed tag raises."""
+    if blob.startswith(ENVELOPE_MAGIC):
+        raise VaultIntegrityError(f"{where} is a whole-file envelope, not a record stream")
+    key = AESGCM(vault.derive_key("frames:" + purpose))
+    offset, total = 0, len(blob)
+    while offset + _LENGTH.size <= total:
+        (size,) = _LENGTH.unpack_from(blob, offset)
+        if size < _NONCE_BYTES + _TAG_BYTES:
+            raise VaultIntegrityError(f"{where} has an invalid record length at offset {offset}")
+        start, end = offset + _LENGTH.size, offset + _LENGTH.size + size
+        if end > total:
+            return  # a record cut short by a crash: the prefix stays verifiable
+        try:
+            yield key.decrypt(blob[start:start + _NONCE_BYTES], blob[start + _NONCE_BYTES:end], _aad(purpose))
+        except InvalidTag as exc:
+            raise VaultIntegrityError(f"{where} is damaged at offset {offset}") from exc
+        offset = end
+
+
+def read_frames(path: Path | str, *, vault, purpose: str) -> Iterator[bytes]:
+    try:
+        blob = Path(path).read_bytes()
+    except FileNotFoundError:
+        return iter(())
+    return decode_stream(blob, vault=vault, purpose=purpose, where=str(path))
