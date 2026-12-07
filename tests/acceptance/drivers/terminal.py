@@ -1,0 +1,120 @@
+"""An interactive ``hermes`` session in a real pseudo-terminal, typed into like a user would.
+
+While the session runs, a watcher samples the session's process tree for listening inet
+sockets, so a scenario can tell whether the session opened a network listener.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import select
+import signal
+import subprocess
+import threading
+import time
+
+import psutil
+
+from tests.acceptance.drivers.builds import Build, Home
+
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+
+
+def plain(text: str) -> str:
+    return _ANSI.sub("", text).replace("\r", "")
+
+
+class TerminalSession:
+    def __init__(self, build: Build, home: Home, *args: str) -> None:
+        self._primary, replica = os.openpty()
+        os.set_blocking(self._primary, False)
+        env = build.environment(home) | {"COLUMNS": "120", "LINES": "40"}
+        env.pop("NO_COLOR", None)
+        self._process = subprocess.Popen(
+            build.command(*args), cwd=home.user_home, env=env,
+            stdin=replica, stdout=replica, stderr=replica, start_new_session=True, close_fds=True,
+        )
+        os.close(replica)
+        self._transcript = home.user_home / "terminal-transcript.txt"
+        self._raw = bytearray()
+        self.listeners: set[tuple[str, int, int]] = set()  # (address, port, pid)
+        self._watching = True
+        self._watcher = threading.Thread(target=self._watch_listeners, daemon=True)
+        self._watcher.start()
+
+    @property
+    def screen(self) -> str:
+        return plain(self._raw.decode("utf-8", "replace"))
+
+    def _pump(self, wait: float) -> None:
+        ready, _, _ = select.select([self._primary], [], [], wait)
+        if not ready:
+            return
+        try:
+            chunk = os.read(self._primary, 65536)
+        except (BlockingIOError, OSError):
+            return
+        self._raw.extend(chunk)
+
+    def wait_for(self, pattern: str, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        compiled = re.compile(pattern, re.IGNORECASE)
+        while time.monotonic() < deadline:
+            if compiled.search(self.screen):
+                return True
+            if self._process.poll() is not None:
+                self._pump(0.2)
+                return bool(compiled.search(self.screen))
+            self._pump(0.2)
+        return False
+
+    def settle(self, quiet: float = 1.5, timeout: float = 30.0) -> None:
+        """Read until the screen has been quiet for *quiet* seconds."""
+        deadline = time.monotonic() + timeout
+        last, last_change = len(self._raw), time.monotonic()
+        while time.monotonic() < deadline:
+            self._pump(0.2)
+            if len(self._raw) != last:
+                last, last_change = len(self._raw), time.monotonic()
+            elif time.monotonic() - last_change >= quiet:
+                return
+
+    def wait_until_ready(self, timeout: float = 120.0) -> None:
+        """Wait for the input prompt and status line; typing earlier is swallowed by startup."""
+        if not self.wait_for(r"❯[^\n]*\n[─\s]*\n?\s*☤", timeout):
+            raise TimeoutError(f"the session never became ready for input:\n{self.screen[-3000:]}")
+        self.settle(quiet=1.0, timeout=30)
+
+    def type_line(self, text: str) -> None:
+        os.write(self._primary, text.encode() + b"\r")
+
+    def _watch_listeners(self) -> None:
+        while self._watching:
+            try:
+                root = psutil.Process(self._process.pid)
+                tree = [root, *root.children(recursive=True)]
+            except psutil.NoSuchProcess:
+                return
+            for proc in tree:
+                try:
+                    for conn in proc.net_connections(kind="inet"):
+                        if conn.status == psutil.CONN_LISTEN:
+                            self.listeners.add((conn.laddr.ip, conn.laddr.port, proc.pid))
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            time.sleep(0.1)
+
+    def close(self) -> None:
+        self._watching = False
+        if self._process.poll() is None:
+            try:
+                os.killpg(self._process.pid, signal.SIGTERM)
+                self._process.wait(timeout=10)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                os.killpg(self._process.pid, signal.SIGKILL)
+                self._process.wait(timeout=10)
+        self._watcher.join(timeout=5)
+        os.close(self._primary)
+        # Kept beside the scenario's home as evidence of what the user saw.
+        self._transcript.write_text(self.screen, encoding="utf-8")
