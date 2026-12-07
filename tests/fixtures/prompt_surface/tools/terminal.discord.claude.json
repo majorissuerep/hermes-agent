@@ -1,5 +1,5 @@
 {
-  "description": "Run shell commands on the backend named in your environment section; cwd and env persist between calls. Long output is truncated with the full text saved to a file, so never pipe through head/tail to shorten it. Foreground waits for the command (to wait, sleep in the foreground); background is for jobs that must keep running, managed with process_manage. Do not use it to read, search or edit text files (cat, head, tail, sed -n, grep, find, sed -i, echo >, heredocs): read_file, search_files, patch and write_file do that and are tracked; for several files or counts, call them in parallel or loop in execute_code.",
+  "description": "Run shell commands on the backend named in your environment section. cwd and env persist between calls. Long output is truncated with the full text saved to a file, so never pipe through head/tail to shorten it. Foreground waits for the command (to wait, sleep in the foreground); background is for jobs that must keep running, managed with process_manage. Do not use it to read, search or edit text files (cat, head, tail, sed -n, grep, find, sed -i, echo >, heredocs): read_file, search_files, patch and write_file do that and are tracked; for several files or counts, call them in parallel or loop in execute_code.",
   "name": "terminal",
   "parameters": {
     "properties": {

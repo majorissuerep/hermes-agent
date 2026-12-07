@@ -1,5 +1,5 @@
 {
-  "description": "Read a text file as LINE_NUM|CONTENT, or list a directory; use it instead of cat/head/tail/ls. A long read stops on a line boundary with a next_offset to continue. Extracts text from PDF, Office, notebooks, EPUB and SQLite; not images.",
+  "description": "Read a text file as LINE_NUM|CONTENT, or list a directory. Use it instead of cat/head/tail/ls. A long read stops on a line boundary with a next_offset to continue. Extracts text from PDF, Office, notebooks, EPUB and SQLite; not images.",
   "name": "read_file",
   "parameters": {
     "properties": {

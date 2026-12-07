@@ -1,5 +1,5 @@
 {
-  "description": "Load a skill's SKILL.md (with its linked_files); call again with file_path to read one of them.",
+  "description": "Load a skill's SKILL.md (with its linked_files). Call again with file_path to read one of them.",
   "name": "skill_view",
   "parameters": {
     "properties": {

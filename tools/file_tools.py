@@ -1278,7 +1278,7 @@ READ_FILE_SCHEMA = {
     # Firecrawl key is set, and the response-time NEEDS-OCR warning
     # (read_extract.py) names the missing pages when it is not, so the
     # schema has nothing to pre-teach.
-    "description": "Read a text file as LINE_NUM|CONTENT, or list a directory; use it instead of cat/head/tail/ls. A long read stops on a line boundary with a next_offset to continue. Extracts text from PDF, Office, notebooks, EPUB and SQLite; not images.",
+    "description": "Read a text file as LINE_NUM|CONTENT, or list a directory. Use it instead of cat/head/tail/ls. A long read stops on a line boundary with a next_offset to continue. Extracts text from PDF, Office, notebooks, EPUB and SQLite; not images.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -1292,7 +1292,7 @@ READ_FILE_SCHEMA = {
 
 WRITE_FILE_SCHEMA = {
     "name": "write_file",
-    "description": "Write a whole file, replacing it and creating parent directories; use patch for edits. An existing file must have been read in this task and be unchanged on disk, else the write is refused. Reports new syntax errors; verified:true means it landed, no need to re-read.",
+    "description": "Write a whole file, replacing it and creating parent directories. Use patch for edits. An existing file must have been read in this task and be unchanged on disk, else the write is refused. Reports new syntax errors; verified:true means it landed, no need to re-read.",
     "parameters": {
         "type": "object",
         "properties": {

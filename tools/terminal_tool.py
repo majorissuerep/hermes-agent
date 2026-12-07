@@ -180,7 +180,7 @@ from terminal_backends.environment import EnvironmentConnectionError
 
 
 # Tool description for LLM
-TERMINAL_TOOL_DESCRIPTION = """Run shell commands on the backend named in your environment section; cwd and env persist between calls. Long output is truncated with the full text saved to a file, so never pipe through head/tail to shorten it. Foreground waits for the command (to wait, sleep in the foreground); background is for jobs that must keep running, managed with process_manage."""
+TERMINAL_TOOL_DESCRIPTION = """Run shell commands on the backend named in your environment section. cwd and env persist between calls. Long output is truncated with the full text saved to a file, so never pipe through head/tail to shorten it. Foreground waits for the command (to wait, sleep in the foreground); background is for jobs that must keep running, managed with process_manage."""
 
 # Appended by tools.schemas._rewrite_terminal only when the session has the tools they name: a
 # terminal-only session must not be told to avoid its only file route. Kept last in the description

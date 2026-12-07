@@ -800,7 +800,7 @@ SKILLS_LIST_SCHEMA = {
 
 SKILL_VIEW_SCHEMA = {
     "name": "skill_view",
-    "description": "Load a skill's SKILL.md (with its linked_files); call again with file_path to read one of them.",
+    "description": "Load a skill's SKILL.md (with its linked_files). Call again with file_path to read one of them.",
     "parameters": {
         "type": "object",
         "properties": {

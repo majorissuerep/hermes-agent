@@ -1,5 +1,5 @@
 {
-  "description": "Write a whole file, replacing it and creating parent directories; use patch for edits. An existing file must have been read in this task and be unchanged on disk, else the write is refused. Reports new syntax errors; verified:true means it landed, no need to re-read.",
+  "description": "Write a whole file, replacing it and creating parent directories. Use patch for edits. An existing file must have been read in this task and be unchanged on disk, else the write is refused. Reports new syntax errors; verified:true means it landed, no need to re-read.",
   "name": "write_file",
   "parameters": {
     "properties": {
