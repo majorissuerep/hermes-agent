@@ -2680,7 +2680,7 @@ class ContextCompressor(
         model_thresholds: dict[str, float] | None = None, threshold_tokens_cap: Any = None,
         proactive_prune_tokens: int = 0, proactive_prune_min_result_chars: int = 8000,
         proactive_prune_min_reclaim_tokens: int = 4096, min_tail_user_messages: int = 1, tail_mode: str = "lean",
-        custom_providers: list | None = None,
+        custom_providers: list | None = None, working_budget_tokens: int | None = None,
     ):
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
         # "lean" = small clamped tail + verbatim-user summary section; "legacy" = 0.20*window tail.
@@ -2699,8 +2699,8 @@ class ContextCompressor(
         # Aux summariser window installed by the feasibility probe; None until it runs.
         self._aux_context_ceiling: int | None = None
         self.protect_first_n, self.protect_last_n = protect_first_n, protect_last_n
-        # Proactive prune runs independently of the full-compression trigger. 0 = disabled.
-        self.proactive_prune_tokens = int(proactive_prune_tokens or 0)
+        # Proactive prune (independent of the full-compression trigger): 0 = disabled; under a working budget its verbatim tail is token-bounded.
+        self.proactive_prune_tokens, self.working_budget_tokens = int(proactive_prune_tokens or 0), working_budget_tokens
         # Floor at 200 chars: below that a summary can exceed what it replaces and pass 2 re-summarizes
         # its own output every turn. Configured 0 keeps the 8000 default via `or`.
         self.proactive_prune_min_result_chars = max(_PRUNE_MIN_CHARS, int(proactive_prune_min_result_chars or 8000))

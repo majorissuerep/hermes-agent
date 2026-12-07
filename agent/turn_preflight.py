@@ -419,8 +419,12 @@ def _proactive_tool_result_prune(
         from agent.prompt_cache_clock import prompt_cache_is_cold
 
         kwargs["cold_cache"] = prompt_cache_is_cold(agent)
-    if isinstance(turn_start, int) and accepts_keyword_argument(prune, "turn_start"):
-        kwargs["turn_start"] = turn_start  # the running turn is never shortened
+    # The running turn is never shortened, except under a working budget: a long tool loop is one turn,
+    # so its older results are masked too (the unread round and the token-bounded tail stay whole, and
+    # every original is archived behind a pointer the model can read back).
+    if (isinstance(turn_start, int) and accepts_keyword_argument(prune, "turn_start")
+            and not getattr(compressor, "working_budget_tokens", None)):
+        kwargs["turn_start"] = turn_start
     try:
         pruned_msgs, pruned_n = prune(messages, **kwargs)
     except Exception:

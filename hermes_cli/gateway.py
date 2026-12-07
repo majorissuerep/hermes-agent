@@ -359,10 +359,8 @@ DEFAULT_LOOP_LIVENESS_STALE_AFTER_S = 90.0
 _LOOP_TICK_ABSENT = object()
 
 
-def _probe_loop_tick_socket(pid: int, home: Path | None, timeout: float = 1.0,
-                            published: str | None = None) -> bool | None:
-    """Ping the loop-tick witness socket (the path the heartbeat *published*, else the derived one): True
-    answered, False node present but silent, None no node (not evidence)."""
+def _probe_loop_tick_socket(pid: int, home: Path | None, timeout: float = 1.0, published: str | None = None) -> bool | None:
+    """Ping the loop-tick witness (the heartbeat's *published* path, else the derived one): True answered, False node present but silent, None no node (not evidence)."""
     try:
         from gateway.shutdown_watchdog import get_loop_tick_socket_path
         path = Path(published) if published else get_loop_tick_socket_path(home, pid)
@@ -474,9 +472,7 @@ def probe_gateway_loop_liveness(
         witness = _probe_loop_tick_tcp(tcp_port_int, timeout=tick_timeout)
         tick_armed = True
     else:
-        published = payload.get("loop_tick_socket_path")
-        witness = _probe_loop_tick_socket(pid, home, timeout=tick_timeout,
-                                          published=published if isinstance(published, str) else None)
+        witness = _probe_loop_tick_socket(pid, home, tick_timeout, p if isinstance(p := payload.get("loop_tick_socket_path"), str) else None)
         tick_armed = payload.get("loop_tick_socket", _LOOP_TICK_ABSENT)
     if witness is True:
         # Loop answered: a stale file is a stalled write, not a wedge.

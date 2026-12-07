@@ -15,6 +15,7 @@ import logging
 import re
 from typing import Any, Optional
 
+from agent.context_budget import BUDGET_TAIL_MESSAGES, verbatim_tail_tokens
 from agent.message_metadata import is_unread_excerpt, mark_unread_excerpt
 
 logger = logging.getLogger("agent.context_compressor")
@@ -143,6 +144,9 @@ class ProactivePruneMixin:
 
     # The host skips this prune for a session with no store row (batch runs): their originals live nowhere else.
     prune_needs_session_store = True
+    # Set by ContextCompressor.__init__.
+    protect_last_n: int
+    working_budget_tokens: int | None
 
     def would_proactively_prune(self, current_tokens: int | None = None) -> bool:
         """Configured on AND above its trigger: the two state-free preconditions
@@ -190,7 +194,11 @@ class ProactivePruneMixin:
         # The cold path needs no trigger: an already-expired cache has no prefix left to break.
         if not (cold_cache or self.would_proactively_prune(current_tokens)):
             return messages, 0
-        if len(messages) <= self.protect_last_n + self._protect_head_size(messages) + 1:
+        # Under a working budget the verbatim tail is bounded by tokens; the count floor only keeps the
+        # latest call with its result (a 20-message floor would protect nearly a whole tool loop).
+        tail_tokens = verbatim_tail_tokens(self.working_budget_tokens)
+        protect_last_n = min(self.protect_last_n, BUDGET_TAIL_MESSAGES) if tail_tokens else self.protect_last_n
+        if len(messages) <= protect_last_n + self._protect_head_size(messages) + 1:
             self._warn_reclamation_no_op("prune:tail_only", current_tokens)
             return messages, 0
         _estimate_msg_budget_tokens = _cc()._estimate_msg_budget_tokens
@@ -207,12 +215,14 @@ class ProactivePruneMixin:
             return messages, 0
         # The tail never starts inside one step's parallel results (a count-only tail split the step).
         # Only a boundary ON a tool row splits one; a group that ends right before it is already whole.
-        boundary = len(messages) - self.protect_last_n
+        boundary = len(messages) - protect_last_n
         if 0 < boundary < len(messages) and messages[boundary].get("role") == "tool":
             boundary = self._align_boundary_backward(messages, boundary)
         protect_tail = len(messages) - boundary
         pruned_msgs, pruned_count = self._prune_old_tool_results(
-            messages, protect_tail_count=protect_tail, protect_tail_tokens=None, min_prune_chars=self.proactive_prune_min_result_chars,
+            messages, protect_tail_count=protect_tail,
+            protect_tail_tokens=tail_tokens,
+            min_prune_chars=self.proactive_prune_min_result_chars,
         )
         kept = _keep_running_turn(messages, pruned_msgs, turn_start)
         if kept is None:

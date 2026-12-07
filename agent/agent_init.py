@@ -31,6 +31,7 @@ from agent.memory_context import StreamingContextScrubber
 from agent.memory_provider import is_core_memory_provider
 from agent.session_activity import ActivityProvenance
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, fetch_model_metadata
+from agent.context_budget import apply_working_budget
 from agent.process_transport import is_local_server
 from agent.agent_init_ollama import _clamp_compressor_to_ollama_num_ctx, _configure_ollama_num_ctx
 from agent.agent_init_compression_notice import _emit_compression_summary
@@ -1341,13 +1342,13 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
     max_attempts = _parse_config_int(cfg.get("max_attempts", 3), 3)
     if max_attempts < 1:
         max_attempts = 3
-    # threshold_tokens: absolute cap (lower of ratio threshold and this); clamped to the window at
-    # apply-time. Explicit null is the ratio-only opt-out and stays None.
     threshold_tokens = cfg.get("threshold_tokens", cfg_get(DEFAULT_CONFIG, "compression", "threshold_tokens"))
-    if threshold_tokens is not None:
-        threshold_tokens = _positive_int(threshold_tokens)
-    # Non-system head messages to protect (system prompt is always protected); 0 is a
-    # legitimate "system prompt + summary + tail".
+    # threshold_tokens: absolute cap (null = ratio only; clamped to the window at apply-time). A working budget
+    # tightens it and the proactive prune, and below its minimum refuses the session (agent/context_budget.py).
+    working_budget, threshold_tokens, proactive_prune_tokens = apply_working_budget(
+        cfg.get("working_budget_tokens"), None if threshold_tokens is None else _positive_int(threshold_tokens),
+        max(0, _parse_config_int(cfg.get("proactive_prune_tokens", 0), 0)))
+    # Non-system head messages to protect (the system prompt always is); 0 = system prompt + summary + tail.
     protect_first = max(0, int(cfg.get("protect_first_n", 3)))
     checkpoint_required = is_truthy_value(cfg.get("checkpoint_required"), default=False)
     from agent.conversation_compression_checkpoint import _refuse_checkpoint_required_on_codex_app_server
@@ -1368,8 +1369,7 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         # Actionable user messages guaranteed to survive in the tail (default 1, floor 1).
         min_tail_users=max(1, _parse_config_int(cfg.get("min_tail_user_messages", 1), 1)),
         max_attempts=min(max_attempts, 10),
-        # Opt-in proactive tool-result prune trigger (0 = disabled; negatives = disabled).
-        proactive_prune_tokens=max(0, _parse_config_int(cfg.get("proactive_prune_tokens", 0), 0)),
+        proactive_prune_tokens=proactive_prune_tokens, working_budget_tokens=working_budget,
         proactive_prune_min_chars=_parse_config_int(
             cfg.get("proactive_prune_min_result_chars", 8000), 8000
         ),
@@ -1820,7 +1820,7 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
             proactive_prune_min_result_chars=cs.proactive_prune_min_chars,
             proactive_prune_min_reclaim_tokens=cs.proactive_prune_min_reclaim,
             min_tail_user_messages=cs.min_tail_users, tail_mode=cs.tail_mode,
-            custom_providers=_custom_providers,
+            custom_providers=_custom_providers, working_budget_tokens=cs.working_budget_tokens,
         )
     _bind_session_state = getattr(agent.context_compressor, "bind_session_state", None)
     if callable(_bind_session_state):

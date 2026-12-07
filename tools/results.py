@@ -586,6 +586,9 @@ def write_pruned_original(content: str, session_id: str, tool_name: str, tool_ca
 # back. A result whose write fails keeps its full body; the files share the spillover sweeper above.
 
 ARCHIVE_POINTER_SEP = " — full result: "
+# Says, in words, what happened and how to get it back (the path alone did not). It precedes the
+# separator: readers take everything after it as the path.
+ARCHIVE_POINTER_HINT = " (dropped from context; read_file the full result to see it again)"
 _ARCHIVE_POINTER_RE = re.compile(r" — full result: \S*cache/pruned/[A-Za-z0-9_.-]+")
 _ARCHIVE_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")  # the names the writer makes and the sweeper finds
 
@@ -598,7 +601,7 @@ def has_archive_pointer(content: str) -> bool:
 
 def _with_pointer(content: Any, display_path: str) -> Any:
     """Stub *content* with the archive pointer, kept before an attached Skill Safety Rule."""
-    pointer = f"{ARCHIVE_POINTER_SEP}{display_path}"
+    pointer = f"{ARCHIVE_POINTER_HINT}{ARCHIVE_POINTER_SEP}{display_path}"
     if isinstance(content, list):
         return [*content, {"type": "text", "text": pointer.strip(" —")}]
     from agent.context_compressor_tail import _SKILL_SAFETY_SUFFIX

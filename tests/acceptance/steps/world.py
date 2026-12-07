@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,7 +39,9 @@ def build_cache(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 @pytest.fixture
 def world(tmp_path: Path, build_cache: Path) -> Iterator[World]:
-    with FakeLLMServer() as model:
+    # Reports usage the way a real provider does (prompt tokens grow with the request), so the
+    # runtime's context accounting sees what it would see in production.
+    with FakeLLMServer(prompt_tokens_fn=lambda body: len(json.dumps(body)) // 4) as model:
         state = World(root=tmp_path, model=model, build_cache=build_cache)
         yield state
         if state.session is not None:
