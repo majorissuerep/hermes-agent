@@ -78,10 +78,16 @@ def test_ordinary_platform_defaults_grant_connections_without_widening_webhook()
     from tools.toolsets import _get_platform_tools
     from tools.toolsets import resolve_toolset
 
-    for platform in ("cli", "telegram"):
-        enabled = _get_platform_tools({}, platform)
-        assert "connections" in enabled
-        assert "manage_connections" in {name for ts in enabled for name in resolve_toolset(ts)}
+    def tool_names(enabled):
+        return {name for ts in enabled for name in resolve_toolset(ts)}
+
+    enabled = _get_platform_tools({}, "telegram")
+    assert "connections" in enabled and "manage_connections" in tool_names(enabled)
+    # The lean terminal default leaves connections to the user; enabling it grants the tool.
+    enabled = _get_platform_tools({}, "cli")
+    assert "connections" not in enabled and "manage_connections" not in tool_names(enabled)
+    enabled = _get_platform_tools({"platform_toolsets": {"cli": ["hermes-cli", "connections"]}}, "cli")
+    assert "connections" in enabled and "manage_connections" in tool_names(enabled)
     assert "connections" not in _get_platform_tools({}, "webhook")
     for selection in ([], ["safe"], ["file"]):
         assert "connections" not in _get_platform_tools({"platform_toolsets": {"cli": selection}}, "cli")

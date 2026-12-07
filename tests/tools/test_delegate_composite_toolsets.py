@@ -8,14 +8,23 @@ from agent.subagents.spawn import _expand_parent_toolsets, _strip_blocked_tools
 class TestExpandParentToolsets(unittest.TestCase):
     """Verify _expand_parent_toolsets recognises individual toolsets within composites."""
 
-    def test_composite_hermes_cli_expands_web(self):
-        """hermes-cli includes web_search/web_extract → 'web' should be in expansion."""
-        expanded = _expand_parent_toolsets({"hermes-cli"})
+    def test_composite_core_bundle_expands_web(self):
+        """hermes-cron bundles the core tools (web_search/web_extract, browser) → 'web' should be in expansion."""
+        expanded = _expand_parent_toolsets({"hermes-cron"})
         self.assertIn("web", expanded)
         self.assertIn("terminal", expanded)
         self.assertIn("browser", expanded)
         # Original composite is preserved
-        self.assertIn("hermes-cli", expanded)
+        self.assertIn("hermes-cron", expanded)
+
+    def test_lean_hermes_cli_expands_only_to_what_it_holds(self):
+        """The lean terminal default holds file, terminal, memory and skill lookup: a child may request
+        those, never web or browser."""
+        expanded = _expand_parent_toolsets({"hermes-cli"})
+        self.assertTrue({"hermes-cli", "file", "terminal", "memory", "skill_lookup"} <= expanded)
+        self.assertNotIn("web", expanded)
+        self.assertNotIn("browser", expanded)
+        self.assertNotIn("skills", expanded)
 
 
 

@@ -120,7 +120,7 @@ def test_memory_guidance_respects_available_writes(stores, names, monkeypatch, t
                         _memory_enabled=stores[0], _user_profile_enabled=stores[1])
     prompt = build_system_prompt(agent)
     enabled = "memory" in names and any(stores)
-    assert ("Memory is the narrow exception" in prompt) == enabled
+    assert ("Memory holds only facts true in every session" in prompt) == enabled
     assert ("(skill_manage)" in prompt) == (enabled and "skill_manage" in names)
     if enabled and not stores[0]:
         assert "never target='memory'" in prompt
@@ -372,7 +372,7 @@ class TestExecutionGuidanceInjection:
     def test_deepseek_gets_guidance_by_default(self):
         stable = self._prompt("deepseek/deepseek-v4-pro")
         assert "Execution discipline" in stable
-        assert "<external_state_verification>" in stable
+        assert "after writing to an external system, read the target back" in stable
 
 
 
@@ -449,12 +449,12 @@ class TestNamedProfileHintIntegration:
         with patch("agent.coding_context._coding_mode", return_value="off"):
             prompt = "\n\n".join(_prompt_parts(agent).values())
 
-        assert "Active Hermes profile: coder." in prompt
+        assert "Active Hermes profile: coder;" in prompt
         assert f"reads and writes {profile_home}/." in prompt
         # The doubled form must not appear anywhere.
         assert f"{profile_home}/profiles/coder" not in prompt
         # Default-profile pointers belong at the root, not inside the profile.
-        assert f"The default profile's data lives at {root}/skills/" in prompt
+        assert f"The default profile lives at {root}/;" in prompt
         assert f"{profile_home}/skills/" not in prompt
 
     def test_real_default_home_renders_default_branch(self, tmp_path, monkeypatch):
@@ -475,7 +475,7 @@ class TestNamedProfileHintIntegration:
             prompt = "\n\n".join(_prompt_parts(agent).values())
 
         assert "Active Hermes profile: default." in prompt
-        assert f"under {root}/profiles/<name>/." in prompt
+        assert f"under {root}/profiles/<name>/;" in prompt
 
 
 def test_stable_tier_is_identical_across_homes(tmp_path, monkeypatch):
@@ -490,7 +490,7 @@ def test_stable_tier_is_identical_across_homes(tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(root))
         with patch("agent.coding_context._coding_mode", return_value="off"):
             parts = _prompt_parts(_make_agent(valid_tool_names=["read_file"]))
-        assert f"under {root}/profiles/<name>/." in parts["volatile"]
+        assert f"under {root}/profiles/<name>/;" in parts["volatile"]
         tiers.append(parts["stable"])
     assert tiers[0] == tiers[1]
 
@@ -527,11 +527,8 @@ def test_coding_prompt_orders_shared_context_before_workspace(monkeypatch):
     # build the expectation the same way instead of hardcoding "/hermes".
     _home_str = str(Path("/hermes"))
     expected_profile = (
-        "Active Hermes profile: default. Other profiles (if any) live "
-        f"under {_home_str}/profiles/<name>/. Each profile has its own skills/, "
-        "plugins/, cron/, and memories/ that affect a different session than "
-        "this one. Do not modify another profile's skills/plugins/cron/memories "
-        "unless the user explicitly directs you to."
+        f"Active Hermes profile: default. Other profiles live under {_home_str}/profiles/<name>/; "
+        "do not change their skills, plugins, cron or memories unless the user asks."
     )
     expected = "\n\n".join((
         "IDENTITY",

@@ -18,6 +18,10 @@ def oneshot(monkeypatch):
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
 
 
+# The interactive skills block's authoring coaching; a one-shot run has no later use for an edited skill.
+_AUTHORING_COACHING = "Fix a wrong or incomplete skill with skill_manage before finishing."
+
+
 def _tools(*names):
     return [{"type": "function", "function": {"name": n}} for n in names]
 
@@ -27,8 +31,8 @@ def test_oneshot_skills_prompt_drops_authoring_coaching(oneshot, interactive_pro
     stays. The interactive prompt for the same skills dir is the control."""
     prompt = build_skills_system_prompt(available_tools={"skill_view", "skills_list"}, skills_dir_override=_skills_dir(tmp_path))
     assert "demo-skill" in prompt and "skill_view" in prompt
-    assert "skill_manage" not in prompt and "offer to save as a skill" not in prompt
-    assert "skill_manage" in interactive_prompt and "offer to save as a skill" in interactive_prompt
+    assert "skill_manage" not in prompt and _AUTHORING_COACHING not in prompt
+    assert "skill_manage" in interactive_prompt and _AUTHORING_COACHING in interactive_prompt
 
 
 def _skills_dir(tmp_path):
@@ -72,17 +76,20 @@ def test_gateway_owned_oneshot_session_keeps_skill_manage_and_takes_its_prompt_f
     monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
     skills = _skills_dir(tmp_path)
 
+    # Skill authoring is a toolset the profile enables (the lean CLI default has lookup only).
+    config = {"platform_toolsets": {"cli": ["hermes-cli", "skills"]}}
+
     def shape(source):
-        policy = build_policy({"source": source, "cwd": str(tmp_path), "model": "m"}, {})
+        policy = build_policy({"source": source, "cwd": str(tmp_path), "model": "m"}, config)
         with policy_scope(policy):
-            names = {t["function"]["name"] for t in _policy_tools(policy, {})[1]}
+            names = {t["function"]["name"] for t in _policy_tools(policy, config)[1]}
             prompt = build_skills_system_prompt(available_tools={"skill_view", "skills_list", "skill_manage"},
                                                 skills_dir_override=skills)
         return names, prompt
 
     names, prompt = shape("oneshot")
     assert "skill_manage" in names
-    assert prompt.startswith(oneshot_footprint.ONESHOT_SKILLS_LOAD_GUIDANCE) and "offer to save as a skill" not in prompt
+    assert prompt.startswith(oneshot_footprint.ONESHOT_SKILLS_LOAD_GUIDANCE) and _AUTHORING_COACHING not in prompt
 
     interactive = build_skills_system_prompt(available_tools={"skill_view", "skills_list", "skill_manage"},
                                              skills_dir_override=skills)

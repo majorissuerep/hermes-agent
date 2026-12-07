@@ -145,28 +145,38 @@ def _session_tool_names(enabled_toolsets, *, connectors, disabled_toolsets=None)
 
 
 
-def test_cli_session_gets_the_tool_outside_a_code_workspace(tmp_path, monkeypatch):
-    """The path a plain `hermes` run takes: _get_platform_tools, no git cwd."""
+_CLI_CONNECTIONS = {"platform_toolsets": {"cli": ["hermes-cli", "connections"]}}
+
+
+def test_cli_session_gets_the_tool_once_enabled_outside_a_code_workspace(tmp_path, monkeypatch):
+    """The path a plain `hermes` run takes: _get_platform_tools, no git cwd. The lean terminal default
+    leaves connections off; a profile that enables the toolset gets the tool."""
     from tools.toolsets import _get_platform_tools
 
     monkeypatch.chdir(tmp_path)
-    enabled = sorted(_get_platform_tools({}, "cli", include_default_mcp_servers=True))
+    default = sorted(_get_platform_tools({}, "cli", include_default_mcp_servers=True))
+    assert "connections" not in default
+    assert "manage_connections" not in _session_tool_names(default, connectors=True)
 
+    enabled = sorted(_get_platform_tools(_CLI_CONNECTIONS, "cli", include_default_mcp_servers=True))
     assert "connections" in enabled
     assert "manage_connections" in _session_tool_names(enabled, connectors=True)
 
 
 
 
-def test_tui_and_desktop_sessions_get_the_tool(monkeypatch):
-    """The path the TUI/desktop gateway takes to build its selection."""
+def test_tui_and_desktop_sessions_get_the_tool_once_enabled(monkeypatch):
+    """The path the TUI/desktop gateway takes to build its selection: off on the lean default,
+    present once the profile enables the connections toolset."""
+    from hermes_cli.config import save_config
     from tui_gateway.server import _load_enabled_toolsets
 
     monkeypatch.delenv("HERMES_TUI_TOOLSETS", raising=False)
     for platform in ("tui", "desktop"):
-        selection = _load_enabled_toolsets(platform)
-        names = _session_tool_names(selection, connectors=True)
-        assert "manage_connections" in names, platform
+        assert "manage_connections" not in _session_tool_names(_load_enabled_toolsets(platform), connectors=True)
+    save_config(_CLI_CONNECTIONS)
+    for platform in ("tui", "desktop"):
+        assert "manage_connections" in _session_tool_names(_load_enabled_toolsets(platform), connectors=True), platform
 
 
 def test_focus_mode_coding_posture_gets_the_tool(monkeypatch):
@@ -196,7 +206,7 @@ def test_session_the_portal_has_not_enabled_never_receives_the_tool(tmp_path, mo
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("HERMES_TUI_TOOLSETS", raising=False)
     selections = [
-        sorted(_get_platform_tools({}, "cli", include_default_mcp_servers=True)),
+        sorted(_get_platform_tools(_CLI_CONNECTIONS, "cli", include_default_mcp_servers=True)),
         _load_enabled_toolsets("tui"),
         _load_enabled_toolsets("desktop"),
         ["coding"],
@@ -219,7 +229,7 @@ def test_operator_can_still_turn_it_off(tmp_path, monkeypatch):
     from tools.toolsets import _get_platform_tools
 
     monkeypatch.chdir(tmp_path)
-    enabled = sorted(_get_platform_tools({}, "cli", include_default_mcp_servers=True))
+    enabled = sorted(_get_platform_tools(_CLI_CONNECTIONS, "cli", include_default_mcp_servers=True))
 
     assert "manage_connections" not in _session_tool_names(
         enabled, connectors=True, disabled_toolsets=["connections"]

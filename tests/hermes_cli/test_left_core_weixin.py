@@ -500,15 +500,20 @@ def test_saved_weixin_preset_still_selects_core_tools_at_runtime(monkeypatch, co
     assert ("mcp_fixture_echo" in tools) is collision
 
 
-def test_a_hermes_cli_parent_still_passes_an_explicit_hermes_weixin_request_to_a_child():
+def test_a_core_bundle_parent_still_passes_an_explicit_hermes_weixin_request_to_a_child():
     """Greptile (outside diff): on main ``hermes-weixin`` was a built-in bundle of core tools, so a parent on
-    ``hermes-cli`` (the same core tools) could hand a child an explicit ``hermes-weixin`` request. The retired
-    bundle still counts as one the parent holds."""
+    a bundle of the same core tools (``hermes-cron``) could hand a child an explicit ``hermes-weixin`` request.
+    The retired bundle still counts as one the parent holds; a parent on the lean ``hermes-cli`` lacks its
+    tools, so the child never gains them."""
     from types import SimpleNamespace
     from agent.subagents.toolsets import _resolve_child_toolsets
-    parent = SimpleNamespace(enabled_toolsets=["hermes-cli"], disabled_toolsets=[])
-    child, _disabled = _resolve_child_toolsets(parent, ["hermes-weixin"], "leaf")
-    assert child == ["hermes-weixin"]
+
+    def child_of(parent_toolsets):
+        parent = SimpleNamespace(enabled_toolsets=parent_toolsets, disabled_toolsets=[])
+        return _resolve_child_toolsets(parent, ["hermes-weixin"], "leaf")[0]
+
+    assert child_of(["hermes-cron"]) == ["hermes-weixin"]
+    assert child_of(["hermes-cli"]) == []
 
 
 def test_a_retired_hermes_weixin_parent_still_grants_its_core_toolsets_to_a_child():

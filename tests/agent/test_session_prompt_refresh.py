@@ -39,7 +39,7 @@ def _skill(home: Path, name: str, description: str) -> None:
 def _write_profile(home: Path, base_url: str, project: Path) -> None:
     write_hermes_home(home, base_url, extra_config=OFFLINE_CONFIG + NO_BACKGROUND_REVIEW)
     (home / "SOUL.md").write_text(SOUL_V1, encoding="utf-8")
-    _skill(home, "deploy-runbook", "Roll out a release. Description revision one.")
+    _skill(home, "deploy-runbook", "Release. Description revision one.")
     project.mkdir(parents=True, exist_ok=True)
     (project / "AGENTS.md").write_text("Project rules revision one.", encoding="utf-8")
 
@@ -47,7 +47,7 @@ def _write_profile(home: Path, base_url: str, project: Path) -> None:
 def _update_profile(home: Path, project: Path) -> None:
     """What the operator's update script pulls into the profile."""
     (home / "SOUL.md").write_text(SOUL_V2, encoding="utf-8")
-    _skill(home, "deploy-runbook", "Roll out a release. Description revision two.")
+    _skill(home, "deploy-runbook", "Release. Description revision two.")
     _skill(home, "incident-triage", "Triage a production incident.")
     (project / "AGENTS.md").write_text("Project rules revision two.", encoding="utf-8")
 
@@ -270,7 +270,7 @@ def test_refresh_rebuilds_the_skills_index_from_disk_even_when_its_cache_cannot_
     srv, home, _project = profile
     history, first = _turn(srv, home, "chat-a", "hello", [])
     assert "Description revision one." in first
-    _skill(home, "deploy-runbook", "Roll out a release. Description revision six.")  # same size
+    _skill(home, "deploy-runbook", "Release. Description revision six.")  # same size
     _refresh_prompts(monkeypatch, home)
     _, refreshed = _turn(srv, home, "chat-a", "next", history)
     assert "Description revision six." in refreshed and "Description revision one." not in refreshed

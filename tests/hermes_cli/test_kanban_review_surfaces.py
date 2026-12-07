@@ -94,12 +94,14 @@ def test_review_tools_are_gated_and_visible_to_kanban_workers(
     review_worker: str,
 ) -> None:
     import tools.kanban_tools
-    from tools.registry import invalidate_check_fn_cache, registry
+    from tools.registry import invalidate_check_fn_cache
+    from tools.schemas import get_tool_definitions
     from tools.toolsets import resolve_toolset
 
     invalidate_check_fn_cache()
-    definitions = registry.get_definitions(
-        set(resolve_toolset("hermes-cli")), quiet=True
+    # A dispatcher-spawned worker on the lean CLI toolset still receives the kanban lifecycle tools.
+    definitions = get_tool_definitions(
+        enabled_toolsets=["hermes-cli"], quiet_mode=True, skip_tool_search_assembly=True
     )
     names = {
         definition["function"]["name"]

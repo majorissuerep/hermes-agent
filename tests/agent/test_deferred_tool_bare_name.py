@@ -12,6 +12,14 @@ from run_agent import AIAgent
 _ARGS = {"action": "poll", "session_id": "proc_x"}
 
 
+@pytest.fixture(autouse=True)
+def _process_manage_deferred():
+    """process_manage is eager by default; a profile that defers it puts it behind the bridge."""
+    from hermes_cli.config import save_config
+
+    save_config({"tools": {"tool_search": {"defer": ["process_manage"]}}})
+
+
 def _validate(arguments, *, name="process_manage",
               valid_tool_names=("terminal", "tool_search", "tool_describe", "tool_call"),
               enabled_toolsets=None, provider_data=None):

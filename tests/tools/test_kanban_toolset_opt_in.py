@@ -110,13 +110,13 @@ def test_selection_is_scoped_and_preserves_worker_and_deny_boundaries(legacy, tm
 
     save_config({"toolsets": ["kanban"] if legacy else [], "platform_toolsets": {"telegram": ["kanban"]}})
     # The same profile concurrently builds an explicitly opted-in schema and
-    # an all/default schema. A platform grant must not become a cached global grant.
+    # an all-toolsets schema. A platform grant must not become a cached global grant.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        named, broad = list(pool.map(_names, [["kanban"], ["hermes-cli"]]))
+        named, broad = list(pool.map(_names, [["kanban"], ["all"]]))
     assert "kanban_create" in named
     assert bool(broad) is legacy
     assert bool(_names(None)) is legacy
-    assert bool(_names(["all"])) is legacy
+    assert not _names(["hermes-cli"])  # the lean terminal default carries no kanban tools at all
     assert not _names(["kanban"], ["kanban"])
     assert not _names([])
     assert bool(_names(sorted(_get_platform_tools(load_config(), "cli")))) is legacy

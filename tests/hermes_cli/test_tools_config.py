@@ -191,9 +191,9 @@ def test_get_platform_tools_legacy_hermes_alias_expands():
 
     enabled = _get_platform_tools(config, "cli", include_default_mcp_servers=False)
 
-    # Must resolve to the same toolset as a plain "hermes-cli" config.
+    # Must resolve to the same toolsets as the two names it stands for.
     reference = _get_platform_tools(
-        {"platform_toolsets": {"cli": ["hermes-cli", "kanban"]}},
+        {"platform_toolsets": {"cli": ["hermes-cli", "hermes-api-server", "kanban"]}},
         "cli",
         include_default_mcp_servers=False,
     )
@@ -917,8 +917,12 @@ def test_disabled_composite_display_matches_runtime_tool_selection():
     enabled = _get_platform_tools(config, "cli", include_default_mcp_servers=False)
     runtime = _select_tool_names(sorted(enabled), ["debugging"], quiet_mode=True)
 
-    for name in ("terminal", "file", "web", "vision", "skills"):
+    for name in ("terminal", "file", "web", "vision", "skill_lookup"):
         assert (name in enabled) == bool(set(resolve_toolset(name)) & runtime), name
+    # Skill authoring is off on the lean default: the display says so and the runtime has no skill_manage,
+    # while the lookup tools it shares with skill_lookup stay.
+    assert "skills" not in enabled and "skill_manage" not in runtime
+    assert {"skills_list", "skill_view"} <= runtime
 
 
 @_requires_recently_shipped

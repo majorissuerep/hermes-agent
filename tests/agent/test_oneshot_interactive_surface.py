@@ -13,6 +13,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 LIVE_CONTROL = {"action", "subagent_id", "message"}
+# The interactive surface these rules trim: the lean CLI default plus the toolsets a user enables for it.
+INTERACTIVE_TOOLSETS = ["hermes-cli", "clarify", "delegation", "skills"]
 
 
 def _built_agent(monkeypatch, oneshot: bool, disabled=None):
@@ -23,7 +25,7 @@ def _built_agent(monkeypatch, oneshot: bool, disabled=None):
     else:
         monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
     agent = SimpleNamespace(platform="cli", quiet_mode=True)
-    _load_tools(agent, ["hermes-cli"], disabled)
+    _load_tools(agent, INTERACTIVE_TOOLSETS, disabled)
     return agent
 
 
@@ -38,7 +40,7 @@ def test_oneshot_tool_build_drops_clarify_and_delegate_live_control(monkeypatch)
     tools = _by_name(interactive)
     assert "clarify" in tools and LIVE_CONTROL <= set(tools["delegate_task"]["parameters"]["properties"])
     registry_delegate = next(t["function"] for t in tool_schemas.get_tool_definitions(
-        enabled_toolsets=["hermes-cli"], disabled_toolsets=interactive.disabled_toolsets, quiet_mode=True)
+        enabled_toolsets=INTERACTIVE_TOOLSETS, disabled_toolsets=interactive.disabled_toolsets, quiet_mode=True)
         if t["function"]["name"] == "delegate_task")
     assert tools["delegate_task"] == registry_delegate  # interactive schema untouched
 
@@ -77,10 +79,12 @@ def test_gateway_oneshot_inventory_drops_clarify(tmp_path, monkeypatch):
 
     monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
 
+    config = {"platform_toolsets": {"cli": INTERACTIVE_TOOLSETS}}
+
     def names(source):
-        policy = build_policy({"source": source, "cwd": str(tmp_path), "model": "m"}, {})
+        policy = build_policy({"source": source, "cwd": str(tmp_path), "model": "m"}, config)
         with policy_scope(policy):
-            return {t["function"]["name"] for t in _policy_tools(policy, {})[1]}
+            return {t["function"]["name"] for t in _policy_tools(policy, config)[1]}
 
     assert "clarify" not in names("oneshot")
     assert "clarify" in names("cli")

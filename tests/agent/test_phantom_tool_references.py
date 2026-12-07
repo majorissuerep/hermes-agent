@@ -29,11 +29,11 @@ class TestExecutionGuidanceText:
         # reach for them (GPT models then refused plain arithmetic as "prohibited mental computation").
         from agent.prompt_builder import execution_guidance_text
         text = execution_guidance_text({"memory"})
-        mandatory = text.split("<mandatory_tool_use>")[1].split("</mandatory_tool_use>")[0]
-        for tool in ("terminal", "execute_code", "read_file", "search_files", "Arithmetic"):
-            assert tool not in mandatory
-        assert "an appropriate permitted retrieval/search tool" in mandatory
-        assert "run `date`" not in text.split("<act_dont_ask>")[1].split("</act_dont_ask>")[0]
+        for tool in ("terminal", "execute_code", "read_file", "search_files", "Arithmetic", "run `date`"):
+            assert tool not in text
+        # The tool-free rules stay: keep going until verified, and memory describes the user, not the machine.
+        assert "Keep using tools until the task is done and verified" in text
+        assert "describe the user, not the machine you run on" in text
 
 
 class TestCodingBriefTodoGating:

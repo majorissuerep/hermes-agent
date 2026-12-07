@@ -20,6 +20,8 @@ from gateway.session_context import set_session_vars
 from terminal_backends.process_registry import process_registry
 
 LIVE_CONTROL = {"action", "subagent_id", "message"}
+# A gateway session with delegation and clarify enabled on top of the lean default.
+TOOLSETS = ["hermes-cli", "clarify", "delegation"]
 
 
 @pytest.fixture(autouse=True)
@@ -42,7 +44,7 @@ def _built(inline: bool):
 
     agent = SimpleNamespace(platform="whatsapp", quiet_mode=True)
     with gateway_delegation_inline_scope(inline):
-        _load_tools(agent, ["hermes-cli"], None)
+        _load_tools(agent, TOOLSETS, None)
     return agent
 
 
@@ -57,7 +59,7 @@ def test_the_build_scope_picks_the_schema_and_the_agent_keeps_it():
 
     background = _built(inline=False)
     registry = next(t["function"] for t in tool_schemas.get_tool_definitions(
-        enabled_toolsets=["hermes-cli"], disabled_toolsets=background.disabled_toolsets, quiet_mode=True)
+        enabled_toolsets=TOOLSETS, disabled_toolsets=background.disabled_toolsets, quiet_mode=True)
         if t["function"]["name"] == "delegate_task")
     assert _delegate(background) == registry  # byte-identical to main
 
