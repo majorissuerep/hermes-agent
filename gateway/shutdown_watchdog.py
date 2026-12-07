@@ -593,7 +593,10 @@ async def loop_heartbeat_forever(
         logger.warning("Loop tick socket unavailable — liveness probes will have no "
                        "loop-scheduling witness and will not escalate on a stale heartbeat",
                        exc_info=True)
-    extra = {"loop_tick_socket": tick_server is not None, "loop_tick_tcp_port": tick_tcp_port}
+    # The socket's path too: for a long home it sits in a short temp directory that depends on this
+    # process's TMPDIR / XDG_RUNTIME_DIR, which a probing client may not share.
+    extra = {"loop_tick_socket": tick_server is not None, "loop_tick_tcp_port": tick_tcp_port,
+             "loop_tick_socket_path": str(tick_socket_path) if tick_server is not None and tick_socket_path else None}
     try:
         while True:  # first write is immediate so monitors see a fresh file at once
             try:

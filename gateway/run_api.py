@@ -114,6 +114,7 @@ class GatewayDashboardMount:
         web.app.state.bound_host = self._state.bound_host
         web.app.state.bound_port = self._state.bound_port
         web.app.state.loopback_companion = getattr(self._state, "loopback_companion", None)
+        web.app.state.private_unix = bool(getattr(self._state, "private_unix", False))
         if webapp is not None:
             # The browser-hosted Desktop: its bundle at /, its routes (launch handoff, socket tickets,
             # host terminal) on, and the browser credential kept in the home so tabs survive a restart.
@@ -133,6 +134,7 @@ class GatewayDashboardMount:
             self.web.app.state.session_authority = None
             self.web.app.state.withhold_session_token = False
             self.web.app.state.loopback_companion = None  # a listener mounted next has no loopback socket
+            self.web.app.state.private_unix = False
             if hasattr(self.web.app.state, "listener_public_url"):
                 delattr(self.web.app.state, "listener_public_url")
             if self._replaced_session_token is not None:

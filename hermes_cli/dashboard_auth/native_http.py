@@ -198,8 +198,9 @@ def _native_store(conn, tickets):
     authorities = all_authorities(runner)
     store = getattr(runner, 'session_ticket_store', None)
     peer = conn.scope.get('hermes.gateway_socket_peer')
-    if (len(tickets) != 1 or 'origin' in conn.headers or not peer
-            or peer[0] not in {'127.0.0.1', '::1'}
+    private_unix = bool(getattr(conn.app.state, 'private_unix', False))
+    if (len(tickets) != 1 or 'origin' in conn.headers
+            or not (private_unix or (peer and peer[0] in {'127.0.0.1', '::1'}))
             or descriptor.get('state') != 'ready'
             # A restart's after-turn wait still serves the reads that open a parked prompt (#139041).
             # A websocket scope has no method, so a socket upgrade never matches that GET allowlist.

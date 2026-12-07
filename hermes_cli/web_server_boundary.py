@@ -218,7 +218,7 @@ def ws_client_reason(ws, state) -> Optional[str]:
     blocked by :func:`ws_host_origin_reason`, and in gated mode
     ``ws.client.host`` is the X-Forwarded-For value anyway.
     """
-    if getattr(state, "auth_required", False):
+    if getattr(state, "auth_required", False) or getattr(state, "private_unix", False):
         return None
     bound_host = (getattr(state, "bound_host", "") or "").strip().lower()
     if bound_host and bound_host not in _LOOPBACK_HOSTS:
