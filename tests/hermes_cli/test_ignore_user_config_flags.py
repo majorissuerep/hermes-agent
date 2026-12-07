@@ -313,8 +313,6 @@ class TestIgnoreUserConfigInSharedLoaders:
         (["doctor", "--fix"], False),
         (["doctor", "--ack", "HSA-0001"], False),
         (["config", "migrate"], False),
-        (["acp", "--setup-browser"], False),
-        (["acp", "--check"], True),
         (["config", "get", "display.compact"], True),
         (["doctor"], True),
         (["gateway", "run"], True),

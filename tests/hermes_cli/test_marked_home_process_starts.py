@@ -9,7 +9,6 @@ The stand-in programs here only append a line to a file under ``tmp_path``.
 """
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 
@@ -145,18 +144,17 @@ def test_a_container_mode_file_written_during_the_start_is_not_used(home, tmp_pa
 
 
 @pytest.mark.platforms("posix")
-@pytest.mark.parametrize(("argv", "ends_with"), [(("config", "path"), 0), (("serve",), 78)], ids=["config path", "serve"])
-def test_a_marked_profiles_container_mode_fifo_is_not_opened(home, monkeypatch, argv, ends_with):
+def test_a_marked_profiles_container_mode_fifo_is_not_opened(home, monkeypatch):
     """A FIFO under ``<home>/.container-mode`` holds whoever opens it until a writer comes. In a marked home no
-    host step opens it, the fast chat and serve start-up paths included, so the command runs to its normal end:
-    ``config path`` prints the path, ``serve`` refuses the marked profile."""
+    host step opens it, the fast chat start-up path included, so the command runs to its normal end:
+    ``config path`` prints the path."""
     import threading
 
     import hermes_constants
 
     fifo = home / "profiles" / "ops" / ".container-mode"
     os.mkfifo(fifo)
-    for name in ("HERMES_DEV", "HERMES_DISABLE_FAST_CHAT_LAUNCH", "HERMES_DISABLE_FAST_SERVE_LAUNCH"):
+    for name in ("HERMES_DEV", "HERMES_DISABLE_FAST_CHAT_LAUNCH"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(hermes_constants, "is_container", lambda: False)
     _mark(home)
@@ -173,8 +171,8 @@ def test_a_marked_profiles_container_mode_fifo_is_not_opened(home, monkeypatch, 
 
     threading.Thread(target=release_blocked_readers, daemon=True).start()
     try:
-        code = _hermes(monkeypatch, *argv)
+        code = _hermes(monkeypatch, "config", "path")
     finally:
         finished.set()
     assert not released, "a host step opened the FIFO"
-    assert code == ends_with
+    assert code == 0

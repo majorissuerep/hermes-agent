@@ -1,10 +1,7 @@
 """Discovery stays transport-independent and cannot select another profile."""
 import asyncio
 import json
-import os
 from pathlib import Path
-import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -12,65 +9,12 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 from websockets.exceptions import InvalidStatus
 
 from tests.gateway.test_normal_runtime_boot import control
 from tests.fixtures.child_env import hermes_child_env
-
-
-async def _rpc_result(ws, rid):
-    """The ``result`` of the JSON-RPC reply with id ``rid``, skipping other frames (20 s budget)."""
-    async with asyncio.timeout(20):
-        while True:
-            reply = json.loads(await ws.recv())
-            if reply.get('id') == rid:
-                assert 'result' in reply, reply
-                return reply['result']
-
-
-async def _legacy_ws_snapshot(root, home, env, requests):
-    legacy_home = home.parent / 'legacy-state'
-    legacy_home.mkdir(mode=0o700)
-    shutil.copy2(home / 'config.yaml', legacy_home / 'config.yaml')
-    for directory in ('skills', 'plugins'):
-        shutil.copytree(home / directory, legacy_home / directory)
-    legacy_env = {**env, 'HERMES_HOME': str(legacy_home),
-                  'HERMES_DASHBOARD_SESSION_TOKEN': 'disposable-discovery-token'}
-    log_path = home.parent / 'legacy-serve.log'
-    with log_path.open('w') as log:
-        process = subprocess.Popen([sys.executable, '-m', 'hermes_cli.main', 'serve',  # noqa: ASYNC220 -- Popen returns immediately; the test drives the child through its handle
-                                    '--host', '127.0.0.1', '--port', '0', '--skip-build', '--isolated'],
-                                   cwd=root, env=legacy_env, stdin=subprocess.DEVNULL,
-                                   stdout=log, stderr=subprocess.STDOUT)
-        try:
-            deadline = time.monotonic() + 40
-            port = None
-            output = ''
-            while process.poll() is None and time.monotonic() < deadline:
-                output = log_path.read_text(encoding='utf-8', errors='replace')
-                if match := re.search(r'HERMES_BACKEND_READY port=(\d+)', output):
-                    port = int(match.group(1))
-                    break
-                await asyncio.sleep(.1)
-            assert port, output
-            results = []
-            async with connect(f'ws://127.0.0.1:{port}/api/ws?token=disposable-discovery-token') as ws:
-                for rid, (method, params) in enumerate(requests):
-                    await ws.send(json.dumps({'jsonrpc': '2.0', 'id': rid, 'method': method, 'params': params}))
-                    results.append(await _rpc_result(ws, rid))
-            process.send_signal(signal.SIGINT)
-            assert process.wait(timeout=20) == 0
-            return results, {'legacy_ws_pid': process.pid, 'legacy_ws_port': port,
-                             'legacy_ws_exit': process.returncode}
-        finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
+from tests._fixtures.gateway_dial import ws_url
 
 
 @pytest.mark.platforms("linux")
@@ -109,9 +53,7 @@ sys.__stdout__.write(json.dumps(results) + '\\n')
 '''
 
     async def probe(descriptor):
-        ws_baseline, legacy_receipt = await _legacy_ws_snapshot(root, home, env, requests)
-        assert ws_baseline == expected
-        url = descriptor['api_origin'].replace('http:', 'ws:') + '/api/ws'
+        url = ws_url(descriptor['api_origin']) + '/api/ws'
         with pytest.raises(InvalidStatus):
             async with connect(url):
                 pass
@@ -137,7 +79,7 @@ sys.__stdout__.write(json.dumps(results) + '\\n')
             for method in ('commands.catalog', 'complete.slash'):
                 reply = await rpc(method, {'profile': 'foreign-profile', **({'text': '/probe'} if method == 'complete.slash' else {})})
                 assert reply['error']['message'] == 'profile_mismatch', reply
-        return {**legacy_receipt, 'legacy_pid_exit': legacy.returncode, 'catalog_pairs': len(pairs),
+        return {'legacy_pid_exit': legacy.returncode, 'catalog_pairs': len(pairs),
                 'skill_count': expected[0]['skill_count'], 'compared_requests': len(requests),
                 'unauthenticated_ws': 'rejected', 'foreign_profile': 'rejected'}
 

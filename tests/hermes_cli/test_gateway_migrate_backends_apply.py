@@ -4,8 +4,7 @@ then apply, rollback, restore and status.
 A fake host stands in for the service manager, the process table and the network (the gateway's user
 service, the old backend's unit, ``/api/health``); config.yaml, .env, the manifest, its backups and the old
 unit's drop-in are the real files in a temp ``HERMES_HOME``, and the bind check is the gateway's own
-``webapp.host`` validation. A dry run changes nothing: no host call, no file, no manifest. (The real command
-on a scratch machine: ``test_gateway_migrate_backends_dry_run_readonly.py``.)
+``webapp.host`` validation. A dry run changes nothing: no host call, no file, no manifest.
 """
 
 from __future__ import annotations

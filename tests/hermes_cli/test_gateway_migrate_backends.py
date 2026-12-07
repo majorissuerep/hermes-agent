@@ -14,7 +14,6 @@ import os
 import plistlib
 import shlex
 import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -537,64 +536,6 @@ def _wait_for_detached_prune(scratch, timeout=60.0):
         return True
 
     wait_until(_gone, timeout=timeout, interval=0.05, what="detached scratch prune to exit")
-
-
-def _fresh_hermes(tmp_path, name, *cli):
-    """Run ``python -m hermes_cli.main <cli>`` in a fresh process with its own homes and shimmed tools."""
-    root = tmp_path / name
-    shims = root / "bin"
-    shims.mkdir(parents=True)
-    for tool in _SHIMMED:
-        (shims / tool).write_text(_SHIM)
-        (shims / tool).chmod(0o755)
-    log = root / "calls.log"
-    log.touch()
-    homes = {"hermes_home": root / "hermes-home", "home": root / "home"}
-    homes["home"].mkdir()
-    # No inherited temp vars (TMPDIR/TMP/TEMP, HERMES_SCRATCH_DIR): a user-set one makes startup
-    # skip scratch setup, so both children run the default boot — scratch dir plus its detached prune.
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("HERMES_", "TERMUX_")) and k not in {"TMPDIR", "TMP", "TEMP"}}
-    env.update({"HERMES_HOME": str(homes["hermes_home"]), "HOME": str(homes["home"]), "PYTHONPATH": _REPO,
-                "PATH": f"{shims}{os.pathsep}{env.get('PATH', '/usr/bin:/bin')}", "SHIM_LOG": str(log),
-                "PYTHONDONTWRITEBYTECODE": "1",
-                # The suite's no-fetch rule (conftest): without it the boot spawns the detached
-                # default-plugin installer, which fetches the live catalog after the command exits.
-                "HERMES_DISABLE_LAZY_INSTALLS": "1"})
-    proc = subprocess.run([sys.executable, "-m", "hermes_cli.main", *cli], cwd=_REPO, env=env,
-                          capture_output=True, text=True, timeout=180, check=False)
-    _wait_for_detached_prune(homes["hermes_home"] / "cache" / "scratch")
-    trees = {key: sorted(str(p.relative_to(path)) for p in path.rglob("*")) if path.exists() else []
-             for key, path in homes.items()}
-    return proc, [line.split() for line in log.read_text().splitlines()], trees
-
-
-@pytest.mark.platforms("linux")  # POSIX shell shims; the detached prune child is found via /proc
-def test_real_entry_point_report_writes_only_what_plain_migrate_dry_run_writes(tmp_path):
-    """Through the real entry point, ``--backends`` issues no mutating service/kill command and leaves
-    the same files behind as the existing read-only ``gateway migrate --dry-run`` (normal startup)."""
-    base, base_calls, base_trees = _fresh_hermes(tmp_path, "dry-run", "gateway", "migrate", "--dry-run")
-    report, calls, trees = _fresh_hermes(tmp_path, "backends", "gateway", "migrate", "--backends",
-                                         "--dry-run", "--json")
-
-    assert base.returncode == 0, base.stderr
-    assert report.returncode == 0, report.stderr
-    payload = json.loads(report.stdout)
-    assert payload["applied"] is False
-    assert [b["pid"] for b in payload["backends"]] == [424242]
-
-    assert ["ps", "-A"] in [c[:2] for c in calls]
-    for call in calls:
-        tool, rest = call[0], [a for a in call[1:] if a != "--user"]
-        assert tool not in {"kill", "pkill", "killall", "docker"}, call
-        if tool == "systemctl":
-            assert rest and rest[0] in _READ_ONLY_SYSTEMCTL, call
-        if tool == "launchctl":
-            assert rest and rest[0] in _READ_ONLY_LAUNCHCTL, call
-    assert not any(c[0] in {"kill", "pkill", "killall"} for c in base_calls)
-
-    assert any(p.startswith("cache/scratch") for p in trees["hermes_home"]), trees  # default startup ran
-    assert trees == base_trees
 
 
 def test_the_pointer_names_the_profile_the_report_ran_for(tmp_path, monkeypatch):

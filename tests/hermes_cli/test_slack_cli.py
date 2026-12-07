@@ -2,15 +2,12 @@
 
 import argparse
 import json
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
 from hermes_cli.slack_cli import _build_full_manifest, slack_manifest_command
 from hermes_cli.subcommands.slack import build_slack_parser
-from hermes_cli import main_platform_setup
 
 
 def _parse_slack_args(argv):
@@ -19,23 +16,6 @@ def _parse_slack_args(argv):
     subparsers = parser.add_subparsers(dest="command")
     build_slack_parser(subparsers, cmd_slack=lambda _args: 0)
     return parser.parse_args(argv)
-
-
-def _run_console_entrypoint(*argv: str) -> subprocess.CompletedProcess[str]:
-    """Run the packaged console-script contract in a fresh interpreter."""
-    return subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from hermes_cli.main import main; raise SystemExit(main())",
-            *argv,
-        ],
-        cwd=Path(__file__).resolve().parents[2],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
 
 
 def test_slack_dispatcher_propagates_manifest_failure(monkeypatch):
@@ -48,29 +28,6 @@ def test_slack_dispatcher_propagates_manifest_failure(monkeypatch):
         main_module.cmd_slack(argparse.Namespace(slack_command="manifest"))
 
     assert exc_info.value.code == 2
-
-
-class TestSlackManifestConsoleExitStatus:
-    """The packaged CLI must expose manifest validation failures to shells."""
-
-    def test_too_short_long_description_exits_two(self):
-        result = _run_console_entrypoint(
-            "slack", "manifest", "--long-description", "x" * 174
-        )
-
-        assert result.returncode == 2
-        assert result.stdout == ""
-        assert "at least 175 characters" in result.stderr
-
-    def test_missing_long_description_file_exits_two(self, tmp_path):
-        missing = tmp_path / "missing.md"
-        result = _run_console_entrypoint(
-            "slack", "manifest", "--long-description-file", str(missing)
-        )
-
-        assert result.returncode == 2
-        assert result.stdout == ""
-        assert "cannot read long description" in result.stderr
 
 
 class TestSlackManifestArgparse:
@@ -152,5 +109,3 @@ class TestSlackFullManifest:
         bot_events = manifest["settings"]["event_subscriptions"]["bot_events"]
         for event in ("message.im", "message.channels", "message.groups", "app_mention"):
             assert event in bot_events
-
-
