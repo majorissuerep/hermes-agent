@@ -183,7 +183,7 @@ class WorkerRPC:
             self._drop()
         from hermes_cli.gateway_client import _session_ticket, gateway_ws_target
         from hermes_cli.gateway_runtime_discovery import query_identify
-        from websockets.sync.client import connect
+        from hermes_cli.gateway_client import ws_connect_sync as connect
         # A served secondary has no socket; its multiplexer's descriptor names it.
         from hermes_cli.gateway_runtime import discover_gateway_endpoint
         discovery = discover_gateway_endpoint(self.home, timeout=5)

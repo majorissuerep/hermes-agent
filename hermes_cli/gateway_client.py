@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import time
+from urllib.parse import unquote
 
 # The owner's protocol name; session_contract is dependency-free (no config/plugins load).
 from gateway.session_contract import CANONICAL_GATEWAY_PROTOCOL as GATEWAY_WS_PROTOCOL
@@ -40,13 +41,53 @@ EVENT_OVERFLOW_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 
+_UNIX_ORIGIN = "http+unix://"
+_UNIX_WS = "ws+unix://"
+
+
 def gateway_ws_target(endpoint, ticket):
     """``(url, subprotocols)`` for dialing the owner's canonical WebSocket with a session ticket.
 
+    An owner on a private Unix socket (``http+unix://<quoted path>``) yields ``ws+unix://<quoted
+    path>/api/ws``, which only :func:`ws_connect` / :func:`ws_connect_sync` dial.
     The owner accepts exactly one ticket subprotocol beside ``GATEWAY_WS_PROTOCOL`` and echoes the
     latter; callers check ``ws.subprotocol == GATEWAY_WS_PROTOCOL`` after the upgrade."""
-    url = endpoint.api_origin.replace("https:", "wss:").replace("http:", "ws:") + "/api/ws"
+    origin = endpoint.api_origin
+    if origin.startswith(_UNIX_ORIGIN):
+        url = _UNIX_WS + origin[len(_UNIX_ORIGIN):] + "/api/ws"
+    else:
+        url = origin.replace("https:", "wss:").replace("http:", "ws:") + "/api/ws"
     return url, [GATEWAY_WS_PROTOCOL, GATEWAY_WS_TICKET_PREFIX + ticket]
+
+
+def _unix_target(url: str) -> tuple[str, str] | None:
+    """``(socket path, request URI)`` of a ``ws+unix://`` gateway target, else None."""
+    if not url.startswith(_UNIX_WS):
+        return None
+    quoted, _, resource = url[len(_UNIX_WS):].partition("/")
+    return unquote(quoted), "ws://localhost/" + resource
+
+
+def ws_connect(url: str, **kwargs):
+    """``websockets.asyncio.client.connect`` for a ``ws(s)://`` URL or a ``ws+unix://`` gateway target."""
+    from websockets.asyncio.client import connect, unix_connect
+
+    target = _unix_target(url)
+    if target is None:
+        return connect(url, **kwargs)
+    kwargs.pop("proxy", None)  # a Unix socket is never reached through an HTTP proxy
+    return unix_connect(target[0], uri=target[1], **kwargs)
+
+
+def ws_connect_sync(url: str, **kwargs):
+    """The blocking twin of :func:`ws_connect` (``websockets.sync.client``)."""
+    from websockets.sync.client import connect, unix_connect
+
+    target = _unix_target(url)
+    if target is None:
+        return connect(url, **kwargs)
+    kwargs.pop("proxy", None)
+    return unix_connect(target[0], uri=target[1], **kwargs)
 
 
 class GatewayClientError(ValueError):
@@ -340,7 +381,6 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
     Inside ``outside_restart_wait()`` an owner in a restart's after-turn wait is refused as
     ``draining`` (``restart_wait``) instead of attached, and the ticket carries that policy so the
     owner also refuses the socket when the wait opens between discovery and the dial."""
-    from websockets.asyncio.client import connect
     from hermes_constants import get_hermes_home
     from hermes_cli.gateway_runtime import (attachable, ensure_gateway_runtime, gateway_profile_home,
                                            run_elsewhere_verdict)
@@ -387,8 +427,8 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
         # The gateway is a loopback (or explicitly named) peer, never something to route through the
         # user's HTTP(S) proxy; websockets>=14 reads HTTP_PROXY/HTTPS_PROXY by default and a proxy that
         # cannot reach 127.0.0.1 turns every launch into a 10 s open timeout.
-        async with connect(url, subprotocols=protocols, open_timeout=10, max_size=max_size,
-                           proxy=None) as ws:
+        async with ws_connect(url, subprotocols=protocols, open_timeout=10, max_size=max_size,
+                              proxy=None) as ws:
             if protocols and ws.subprotocol != GATEWAY_WS_PROTOCOL:
                 raise GatewayClientError("Gateway protocol mismatch; update/restart required")
             async with GatewayClient(ws) as client:

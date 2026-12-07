@@ -8,7 +8,7 @@ import math
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 if TYPE_CHECKING:
     from gateway.runtime_contract import RuntimeState
@@ -116,6 +116,22 @@ def _overlay_owner_home(home: Path, *, within: Callable[[Path], bool] | None = N
     return target.parent
 
 
+
+def _valid_api_origin(origin: str) -> bool:
+    """A numeric loopback ``http(s)://host:port`` origin, or ``http+unix://<absolute socket path>``."""
+    try:
+        parsed = urlsplit(origin)
+        if parsed.scheme == "http+unix":
+            path = unquote(parsed.netloc)
+            return (os.path.isabs(path) and not parsed.path and not parsed.query
+                    and not parsed.fragment)
+        return not (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                    or parsed.username is not None or parsed.password is not None
+                    or parsed.path or parsed.query or parsed.fragment or not parsed.port
+                    or not ipaddress.ip_address(parsed.hostname).is_loopback)
+    except ValueError:
+        return False
+
 def _endpoint(payload: dict, home: Path, control_home: Path | None = None) -> GatewayDiscovery:
     if type(payload.get("runtime_protocol")) is not int or payload["runtime_protocol"] != 1:
         return GatewayDiscovery("incompatible", reason_code="runtime_protocol")
@@ -152,14 +168,7 @@ def _endpoint(payload: dict, home: Path, control_home: Path | None = None) -> Ga
     origin = payload.get("api_origin")
     if not isinstance(origin, str):
         return GatewayDiscovery("inaccessible", reason_code="invalid_api_origin")
-    try:
-        parsed = urlsplit(origin)
-        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
-                or parsed.username is not None or parsed.password is not None
-                or parsed.path or parsed.query or parsed.fragment or not parsed.port
-                or not ipaddress.ip_address(parsed.hostname).is_loopback):
-            return GatewayDiscovery("inaccessible", reason_code="invalid_api_origin")
-    except ValueError:
+    if not _valid_api_origin(origin):
         return GatewayDiscovery("inaccessible", reason_code="invalid_api_origin")
     supervisor = payload.get("supervisor")
     if supervisor not in {"none", "systemd", "launchd", "windows", "external"}:

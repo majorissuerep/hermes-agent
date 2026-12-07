@@ -44,6 +44,15 @@ async def _close_listener_if_stopping(run_api, runner, handle) -> bool:
     return True
 
 
+PRIVATE_API_SOCKET = "gateway-api.sock"
+
+
+def _start_private_api(run_api, runner):
+    from gateway.control_socket import private_socket_path
+    from hermes_constants import get_hermes_home
+    return run_api.start_gateway_api(runner, unix_path=private_socket_path(get_hermes_home(), PRIVATE_API_SOCKET))
+
+
 async def _start_gateway_api_waiting_for_address(run_api, runner, *, host, port, webapp, wait_seconds):
     """Start the gateway's listener, waiting out a specific ``webapp.host`` an interface has not been given yet.
 
@@ -62,9 +71,9 @@ async def _start_gateway_api_waiting_for_address(run_api, runner, *, host, port,
     warned = False
 
     async def _start():
-        # Without the Webapp the listener is main's: the same call, a private ephemeral port.
+        # Without the Webapp the listener is the private one: an owner-only Unix socket, no port.
         return await (run_api.start_gateway_api(runner, host=host, port=port, webapp=webapp)
-                      if webapp is not None else run_api.start_gateway_api(runner))
+                      if webapp is not None else _start_private_api(run_api, runner))
 
     while True:
         if startup_should_abort(runner):
@@ -152,7 +161,7 @@ async def start_gateway_runtime_api(runner, *, address_wait: float = WEBAPP_ADDR
             browser_session_token(home, rotate=True)
         except OSError as write_error:
             logger.warning("Could not replace the Webapp's browser credential: %s", write_error)
-        fallback = await run_api.start_gateway_api(runner)
+        fallback = await _start_private_api(run_api, runner)
         if await _close_listener_if_stopping(run_api, runner, fallback):
             runner.session_api = None
             return

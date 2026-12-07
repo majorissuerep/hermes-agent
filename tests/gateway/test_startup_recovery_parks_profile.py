@@ -50,7 +50,7 @@ def _runtime(tmp_path, monkeypatch, failing):
         if authority.profile_id == str(failing):
             raise RuntimeError("leftover receipt the store cannot answer")
 
-    async def fake_api(runner_):
+    async def fake_api(runner_, **_kw):
         return SimpleNamespace(api_origin="http://127.0.0.1:1")
 
     monkeypatch.setattr("gateway.run_api.start_gateway_api", fake_api)

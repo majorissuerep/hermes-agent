@@ -120,7 +120,7 @@ _UNUSABLE_CHILD = _DROP_PRIVILEGES + textwrap.dedent(r"""
     from gateway import run_api, run_runtime_listener
     from persistence_assembly import open_persistence, profile_scope
 
-    async def api(_runner):
+    async def api(_runner, **_kw):
         return SimpleNamespace(api_origin="http://127.0.0.1:1")
 
     run_api.start_gateway_api = api

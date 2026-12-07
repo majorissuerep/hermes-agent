@@ -18,10 +18,12 @@ from dataclasses import dataclass
 import errno
 import logging
 import os
+from pathlib import Path
 import socket
 import sys
 import types
 from typing import Any
+from urllib.parse import quote
 
 from gateway.windows_proactor_accept import install_proactor_accept_guard
 
@@ -262,7 +264,35 @@ def _listener_public_url(webapp) -> str | None:
     return None if webapp is None else webapp.public_url
 
 
-async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, webapp=None) -> GatewayAPIHandle:
+UNIX_ORIGIN_SCHEME = "http+unix"
+
+
+def unix_origin(path: Path) -> str:
+    """The ``api_origin`` of a listener on the AF_UNIX socket at *path*."""
+    return f"{UNIX_ORIGIN_SCHEME}://{quote(str(path), safe='')}"
+
+
+def _unix_listener(path: Path, home: Path) -> socket.socket:
+    """An owner-only AF_UNIX listener at *path*, replacing a stale node a dead gateway left there."""
+    from gateway.control_socket import prepare_private_socket_directory
+
+    prepare_private_socket_directory(path, home)
+    if path.is_socket():
+        path.unlink()
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        listener.bind(str(path))
+        os.chmod(path, 0o600)
+    except OSError:
+        listener.close()
+        raise
+    return listener
+
+
+async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, webapp=None,
+                            unix_path: Path | None = None) -> GatewayAPIHandle:
+    """Start the gateway's HTTP/WebSocket listener: on *unix_path* when given (the terminal build's
+    private listener, no network port), else on *host*:*port*."""
     global _ACTIVE_RUNNER
     from gateway.webapp_listener import dial_origin, loopback_companion
     from hermes_cli.web_server_boundary import (
@@ -288,6 +318,8 @@ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, w
         trusted = public_url_hosts(public_url)
         auth_required = should_require_auth(host) or public_hosts_engage_gate(trusted)
     state = types.SimpleNamespace(
+        # An owner-only Unix socket: its file mode is the boundary, and no browser can dial it.
+        private_unix=unix_path is not None,
         bound_host=host, bound_port=None, auth_required=auth_required,
         loopback_companion=loopback_companion(host) if webapp is not None else None,
         trusted_public_hosts=trusted, gateway_runner=runner,
@@ -296,24 +328,30 @@ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, w
     # Lifespan off: the dashboard's own lifespan runs when it is mounted (GatewayDashboardMount).
     config, server = build_listener_server(mount, host, port, auth_required=state.auth_required,
                                            timeout_graceful_shutdown=5, lifespan="off")
-    family, kind, proto, _, address = socket.getaddrinfo(
-        host, port, type=socket.SOCK_STREAM,
-    )[0]
-    listener = _listener_socket(family, kind, proto, port,
-                                dual_stack=family == socket.AF_INET6 and address[0] == "::")
+    if unix_path is not None:
+        from hermes_constants import get_hermes_home
+        listener = _unix_listener(unix_path, get_hermes_home())
+    else:
+        family, kind, proto, _, address = socket.getaddrinfo(
+            host, port, type=socket.SOCK_STREAM,
+        )[0]
+        listener = _listener_socket(family, kind, proto, port,
+                                    dual_stack=family == socket.AF_INET6 and address[0] == "::")
     _ACTIVE_RUNNER = runner
     companion = None
     try:
-        _bind_primary(listener, address, state.loopback_companion)
+        if unix_path is None:
+            _bind_primary(listener, address, state.loopback_companion)
         if port:
             # Under SO_REUSEADDR another socket may bind a fixed port too, and the first to listen
             # owns it. Listening now settles that before the dashboard mounts, so a lost race falls
             # back at once instead of after the mount is up.
             listener.listen(config.backlog)
         listener.setblocking(False)
-        state.bound_port = listener.getsockname()[1]
+        tcp_port: int = 0 if unix_path is not None else listener.getsockname()[1]
+        state.bound_port = tcp_port or None
         if state.loopback_companion:
-            companion = _companion_socket(state.loopback_companion, state.bound_port, config.backlog)
+            companion = _companion_socket(state.loopback_companion, tcp_port, config.backlog)
         # Loading the ASGI graph may fail too; it owns the same bound socket.
         if not config.loaded:
             config.load()
@@ -346,6 +384,8 @@ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, w
                 await server.shutdown(sockets=sockets)
             finally:
                 listener.close()
+                if unix_path is not None:
+                    await asyncio.to_thread(unix_path.unlink, missing_ok=True)
                 if companion is not None:
                     companion.close()
                 try:
@@ -357,7 +397,8 @@ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, w
     return GatewayAPIHandle(
         # The address the socket bound, never a name: native clients accept only a numeric loopback
         # origin, and ``localhost`` may resolve to either family.
-        api_origin=dial_origin(listener.getsockname()[0], state.bound_port),
+        api_origin=(unix_origin(unix_path) if unix_path is not None
+                    else dial_origin(listener.getsockname()[0], tcp_port)),
         server=server, task=task, app=mount, socket=listener, companion=companion,
     )
 
@@ -600,7 +641,8 @@ class GatewayRuntimeAPI:
         ticket, reason = _gateway_ws_ticket_from_subprotocol(ws)
         # Native grants are loopback-only, so a remote ticket is the Webapp's (the mobile app sends no
         # Origin, #147361). Origin is client-controlled, so this reaches no gate an Origin could not.
-        native_peer = bool(ws.client) and ws.client.host in {'127.0.0.1', '::1'}
+        private_unix = bool(getattr(state, 'private_unix', False))
+        native_peer = private_unix or (bool(ws.client) and ws.client.host in {'127.0.0.1', '::1'})
         if reason == 'none' or ws.headers.get('origin') or (reason == 'ok' and not native_peer):
             if draining_socket:
                 # Let a Webapp tab's ticket reach its normal upgrade gate during restart wait: only a
@@ -614,8 +656,9 @@ class GatewayRuntimeAPI:
                     await ws.close(code=1013)
                     return
             return await self.app(scope, receive, send)
-        if (reason != 'ok' or not _embedded_chat_enabled()
-                or ws_host_origin_reason(ws, state) is not None or ws_client_reason(ws, state) is not None
+        network_refusal = not private_unix and (
+            ws_host_origin_reason(ws, state) is not None or ws_client_reason(ws, state) is not None)
+        if (reason != 'ok' or not _embedded_chat_enabled() or network_refusal
                 or ws.headers.get('origin') or not native_peer):
             await ws.close(code=4403)
             return

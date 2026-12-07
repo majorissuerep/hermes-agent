@@ -192,7 +192,7 @@ def _start_runtime_api(monkeypatch, tmp_path, config, *, busy=False, refuse=None
     monkeypatch.setenv("HERMES_HOME", str(home))
     calls = []
 
-    async def start(runner, *, host="127.0.0.1", port=0, webapp=None):
+    async def start(runner, *, host="127.0.0.1", port=0, webapp=None, unix_path=None):
         calls.append((host, port, webapp))
         if while_starting is not None and webapp is not None:
             while_starting.append({verb: _ask(runner, verb) for verb in WEBAPP_VERBS})

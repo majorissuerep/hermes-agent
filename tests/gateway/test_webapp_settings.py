@@ -110,7 +110,7 @@ def _gateway(monkeypatch, tmp_path, config):
     home = _home(tmp_path, config)
     monkeypatch.setenv("HERMES_HOME", str(home))
 
-    async def start(runner, *, host="127.0.0.1", port=0, webapp=None):
+    async def start(runner, *, host="127.0.0.1", port=0, webapp=None, unix_path=None):
         return SimpleNamespace(api_origin=f"http://127.0.0.1:{port or 50001}")
 
     monkeypatch.setattr(run_api, "start_gateway_api", start)

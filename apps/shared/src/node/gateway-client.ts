@@ -41,6 +41,22 @@ export const WS_HEARTBEAT_DEAD_MS = DEFAULT_HEARTBEAT_DEADLINE_MS
 export const RECONNECT_BASE_MS = 1_000
 export const RECONNECT_MAX_MS = 30_000
 
+const UNIX_WS = 'ws+unix://'
+
+/** `ws+unix://<encoded socket path>/<resource>` → the socket path and the `ws://` URL sent over it. */
+export const unixSocketTarget = (url: string): null | { socketPath: string; url: string } => {
+  if (!url.startsWith(UNIX_WS)) {
+    return null
+  }
+
+  const rest = url.slice(UNIX_WS.length)
+  const slash = rest.indexOf('/')
+  const encoded = slash < 0 ? rest : rest.slice(0, slash)
+  const resource = slash < 0 ? '' : rest.slice(slash + 1)
+
+  return { socketPath: decodeURIComponent(encoded), url: `ws://localhost/${resource}` }
+}
+
 /** One attach grant: the owner's WebSocket URL and the subprotocols (with the single-use ticket) to
  *  dial it with. From `hermes gateway attach --json`: its `url`, `protocols`, and `endpoint.profile_id`
  *  / `endpoint.instance_id`. */
@@ -70,6 +86,8 @@ export interface GatewayClientOptions {
   text?: GatewayText
   /** The WebSocket implementation when the runtime has no global `WebSocket` (Node < 22). */
   fallbackWebSocket?: typeof WebSocket
+  /** Dials `url` over the owner-only Unix socket at `socketPath` (a `ws+unix://` attach grant). */
+  unixWebSocket?: (socketPath: string, url: string, protocols?: string[]) => WebSocket
   /** The `session.create` policy label (default `'tui'`, the terminal-client policy). The gateway must
    *  list it in `runtime.describe` `session_create.sources`, or session.create is refused. Canonical
    *  gateways only: a non-canonical `attachUrl` listener gets session.create without it. */
@@ -648,7 +666,16 @@ export class GatewayClient extends EventEmitter {
     }
 
     try {
-      const ws = new WebSocketCtor(attachUrl, protocols)
+      const unix = unixSocketTarget(attachUrl)
+
+      if (unix && !this.options.unixWebSocket) {
+        throw new Error(`no Unix socket dialer for ${safeAttachUrl}`)
+      }
+
+      const ws = unix
+        ? this.options.unixWebSocket!(unix.socketPath, unix.url, protocols)
+        : new WebSocketCtor(attachUrl, protocols)
+
       let settled = false
 
       this.ws = ws

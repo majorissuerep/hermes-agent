@@ -214,7 +214,7 @@ def _specific_webapp(monkeypatch, tmp_path, *, registered=None, public_url=""):
     home = _home(tmp_path, f"webapp:\n  enabled: true\n  host: {BOUND}\n  port: 9555\n")
     monkeypatch.setenv("HERMES_HOME", str(home))
 
-    async def start(runner, *, host="127.0.0.1", port=0, webapp=None):
+    async def start(runner, *, host="127.0.0.1", port=0, webapp=None, unix_path=None):
         return SimpleNamespace(api_origin=f"http://127.0.0.1:{port or 50001}")
 
     monkeypatch.setattr(run_api, "start_gateway_api", start)
@@ -284,7 +284,7 @@ def test_a_loopback_socket_that_cannot_bind_is_named_with_the_oss_reason(monkeyp
     home = _home(tmp_path, "webapp:\n  enabled: true\n  host: 'fd7a:115c:a1e0::5'\n  port: 9555\n")
     monkeypatch.setenv("HERMES_HOME", str(home))
 
-    async def start(runner, *, host="127.0.0.1", port=0, webapp=None):
+    async def start(runner, *, host="127.0.0.1", port=0, webapp=None, unix_path=None):
         if webapp is not None:
             raise run_api.ListenerAddressError(
                 "::1:9555", OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address"))

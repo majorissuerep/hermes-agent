@@ -83,6 +83,22 @@ def _fallback_socket_path(home: Path) -> Path:
     return next((c for c in candidates if _fits_sun_path(c)), candidates[0])
 
 
+def private_socket_path(home: Path, relative: str) -> Path:
+    """Where the gateway serves a private AF_UNIX socket at ``home/relative``: there when the path
+    fits sun_path, else under the control socket's short ``hermes-gw-<hash>/`` fallback directory.
+    Server and clients compute the same answer from the home alone."""
+    direct = Path(home) / relative
+    return direct if _fits_sun_path(direct) else _fallback_socket_path(home).parent / Path(relative).name
+
+
+def prepare_private_socket_directory(path: Path, home: Path) -> None:
+    """Create *path*'s directory owner-only; refuse a shared-temp directory someone else controls."""
+    parent = path.parent
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if parent != Path(home) and Path(home) not in parent.parents and not _private_directory(parent):
+        raise PermissionError(f"{parent} is not a private directory; refusing to serve a socket there")
+
+
 def _private_directory(path: Path) -> bool:
     info = path.lstat()
     return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077  # windows-footgun: ok — POSIX only

@@ -101,7 +101,7 @@ def test_ipv6_loopback_eaddrnotavail_falls_back_immediately_without_retrying(mon
 
     calls = []
 
-    async def start(runner, *, host="127.0.0.1", port=0, webapp=None):
+    async def start(runner, *, host="127.0.0.1", port=0, webapp=None, unix_path=None):
         calls.append(host)
         if host == "::1":
             raise OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address")
@@ -162,7 +162,7 @@ def test_start_gateway_runtime_api_waits_for_late_webapp_host_and_warns_once(mon
     webapp_calls = []
     remaining_failures = [OSError(errno.EADDRNOTAVAIL, "address not assigned to an interface")] * 3
 
-    async def start(runner, *, host="127.0.0.1", port=0, webapp=None):
+    async def start(runner, *, host="127.0.0.1", port=0, webapp=None, unix_path=None):
         if webapp is not None:
             webapp_calls.append((host, port))
             if remaining_failures:

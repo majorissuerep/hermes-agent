@@ -356,15 +356,6 @@ class TestIgnoreUserConfigInSharedLoaders:
         assert out == "skills.write_approval was not changed."
         assert "--ignore-user-config" in capsys.readouterr().out
 
-    def test_serve_skips_its_fast_launch(self, home, monkeypatch):
-        from hermes_cli import main
-
-        launched = []
-        monkeypatch.setattr(main.sys, "argv", ["hermes", "serve"])
-        monkeypatch.setattr(main, "cmd_dashboard", launched.append)
-        assert main._try_fast_serve_launch() is False
-        assert launched == []
-
     def test_migrations_leave_the_ignored_file_alone(self, home):
         from hermes_cli.config import migrate_config
 

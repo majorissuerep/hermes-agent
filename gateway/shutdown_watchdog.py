@@ -315,7 +315,8 @@ def get_loop_tick_socket_path(home: Optional[Path] = None, pid: Optional[int] = 
     (#90502).
     """
     pid = int(pid if pid is not None else os.getpid())
-    return _home(home) / "state" / f"gateway.loop-tick.{pid}.sock"
+    from gateway.control_socket import private_socket_path
+    return private_socket_path(_home(home), f"state/gateway.loop-tick.{pid}.sock")
 
 
 def get_shutdown_watchdog_dump_path(home: Optional[Path] = None) -> Path:
@@ -570,13 +571,13 @@ async def loop_heartbeat_forever(
     # The witness exposes only a scheduling ping, not control/auth operations. Reuse its
     # loopback transport when AF_UNIX is unavailable or the encoded address will not fit;
     # consumers already discover this port in the heartbeat, independent of their TMPDIR.
-    from gateway.control_socket import _fits_sun_path
+    from gateway.control_socket import _fits_sun_path, prepare_private_socket_directory
     tick_server = tick_socket_path = tick_tcp_port = None
     try:
         unix_path = get_loop_tick_socket_path(home) if os.name == "posix" else None
         if unix_path is not None and _fits_sun_path(unix_path):
             tick_socket_path = unix_path
-            tick_socket_path.parent.mkdir(parents=True, exist_ok=True)
+            prepare_private_socket_directory(tick_socket_path, _home(home))
             _sweep_stale_tick_sockets(tick_socket_path)
             tick_server = await asyncio.start_unix_server(_tick_socket_handler,
                                                           path=str(tick_socket_path))

@@ -119,7 +119,7 @@ def test_the_runtime_api_starts_after_a_deleted_bot_chat_expired(tmp_path, monke
     from gateway.run_runtime_listener import start_gateway_runtime_api
     db = _receipt_then_deleted(tmp_path, status="queued", days_ago=8)
     try:
-        async def fake_api(runner):
+        async def fake_api(runner, **_kw):
             return SimpleNamespace(api_origin="http://127.0.0.1:1")
         monkeypatch.setattr(gateway.run_api, "start_gateway_api", fake_api)
         authority = SimpleNamespace(db=db, persistence=db, waiters={}, runner=None, profile_id=str(tmp_path))

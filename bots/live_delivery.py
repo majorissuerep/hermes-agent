@@ -81,8 +81,9 @@ def authority_settle(home, params):
 def _authority_rpc(home, method, params):
     import asyncio
     from hermes_cli.gateway_runtime import discover_gateway_endpoint
-    from hermes_cli.gateway_client import GATEWAY_WS_PROTOCOL, GatewayClient, _session_ticket, gateway_ws_target
-    from websockets.asyncio.client import connect
+    from hermes_cli.gateway_client import (  # health: allow PLC0415 -- was already late here; module scope would load the gateway client with every agent import
+        GATEWAY_WS_PROTOCOL, GatewayClient, _session_ticket, gateway_ws_target, ws_connect as connect,
+    )
 
     home = Path(home).resolve()
     rpc_started = False

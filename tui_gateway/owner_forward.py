@@ -83,7 +83,7 @@ async def connect_owner(home: Path, endpoint, *, scope=None, max_size: int | Non
     session's whole resume snapshot, which passes websockets' 1 MiB default on a long chat)."""
     from hermes_cli import gateway_client
     from hermes_cli.gateway_client import GATEWAY_WS_PROTOCOL, GatewayClient, _session_ticket, gateway_ws_target
-    from websockets.asyncio.client import connect
+    from hermes_cli.gateway_client import ws_connect as connect
 
     if max_size is None:
         max_size = gateway_client.DEFAULT_MAX_FRAME_BYTES

@@ -54,7 +54,7 @@ async def _boot_with_beta_parked(runner, beta, monkeypatch):
             raise OSError('mailbox write failed')
         return await real(authority)
 
-    async def api(_runner):
+    async def api(_runner, **_kw):
         return SimpleNamespace(api_origin='http://127.0.0.1:1')
 
     monkeypatch.setattr(session_bot, 'recover_bot_deliveries', recover_once_failing)

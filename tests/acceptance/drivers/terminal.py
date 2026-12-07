@@ -39,7 +39,7 @@ class TerminalSession:
         self._transcript = home.user_home / "terminal-transcript.txt"
         self._raw = bytearray()
         self.listeners: set[tuple[str, int, int]] = set()  # (address, port, pid)
-        self._watching = True
+        self._stopped = threading.Event()
         self._watcher = threading.Thread(target=self._watch_listeners, daemon=True)
         self._watcher.start()
 
@@ -90,7 +90,7 @@ class TerminalSession:
         os.write(self._primary, text.encode() + b"\r")
 
     def _watch_listeners(self) -> None:
-        while self._watching:
+        while not self._stopped.is_set():
             try:
                 root = psutil.Process(self._process.pid)
                 tree = [root, *root.children(recursive=True)]
@@ -103,10 +103,10 @@ class TerminalSession:
                             self.listeners.add((conn.laddr.ip, conn.laddr.port, proc.pid))
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     continue
-            time.sleep(0.1)
+            self._stopped.wait(0.1)
 
     def close(self) -> None:
-        self._watching = False
+        self._stopped.set()
         if self._process.poll() is None:
             try:
                 os.killpg(self._process.pid, signal.SIGTERM)

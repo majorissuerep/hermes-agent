@@ -143,7 +143,7 @@ async def forward_to_owner(home, *, agent, tenant, peer, context_id, input_id, t
     from hermes_cli.gateway_client import (GATEWAY_WS_PROTOCOL, GatewayClient, GatewayClientError,
         _session_ticket, gateway_ws_target)
     from hermes_cli.gateway_runtime import ensure_gateway_runtime
-    from websockets.asyncio.client import connect
+    from hermes_cli.gateway_client import ws_connect as connect
     home = await asyncio.to_thread(Path(home).resolve)
     async with asyncio.timeout(timeout):
         ready = await asyncio.to_thread(ensure_gateway_runtime, home)

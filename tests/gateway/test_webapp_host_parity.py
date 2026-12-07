@@ -187,7 +187,7 @@ def test_a_bind_error_gives_mains_reason(monkeypatch, tmp_path, host, error):
     home = _home(tmp_path, f"webapp:\n  enabled: true\n  host: '{host}'\n")
     monkeypatch.setenv("HERMES_HOME", str(home))
 
-    async def start(runner, *, host="127.0.0.1", port=0, webapp=None):
+    async def start(runner, *, host="127.0.0.1", port=0, webapp=None, unix_path=None):
         if webapp is not None:
             raise error
         return SimpleNamespace(api_origin="http://127.0.0.1:50001")

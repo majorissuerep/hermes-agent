@@ -1,7 +1,7 @@
 /** Ink's gateway client: `@hermes/shared/gateway-client` wired to the `hermes --tui` launcher (its
  *  bootstrap, `HERMES_TUI_*` overrides, launch tool-progress pin, i18n and crash-log breadcrumbs). */
 import { type ConnectGateway, GatewayClient as SharedGatewayClient } from '@hermes/shared/gateway-client'
-import { WebSocket as UndiciWebSocket } from 'undici'
+import { Agent, WebSocket as UndiciWebSocket } from 'undici'
 
 import { t } from './i18n/runtime.js'
 import { launchToolProgress } from './launchOptions.js'
@@ -19,6 +19,8 @@ export class GatewayClient extends SharedGatewayClient {
       attachUrl: envUrl('HERMES_TUI_GATEWAY_URL'),
       connect: bootstrap,
       fallbackWebSocket: UndiciWebSocket as unknown as typeof WebSocket,
+      unixWebSocket: (socketPath, url, protocols) =>
+        new UndiciWebSocket(url, { dispatcher: new Agent({ connect: { socketPath } }), protocols }) as unknown as WebSocket,
       terminalConnectFailure: error =>
         isTerminalBootstrapFailure(error.message) ? error.message.match(/^gateway unavailable: .*$/m)?.[0] : undefined,
       onLifecycle: recordParentLifecycle,

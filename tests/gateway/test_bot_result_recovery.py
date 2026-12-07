@@ -213,7 +213,7 @@ def test_gateway_startup_skips_bot_recovery_when_the_mailbox_dir_is_unusable(tmp
             db=db, persistence=db, waiters={}),
                                  session_runtime_descriptor={})
 
-        async def api(_runner):
+        async def api(_runner, **_kw):
             return SimpleNamespace(api_origin='http://127.0.0.1:1')
 
         monkeypatch.setattr(run_api, 'start_gateway_api', api)
