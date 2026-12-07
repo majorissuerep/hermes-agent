@@ -5,4 +5,5 @@ pytest-bdd registers step definitions in the module that imports them, hence the
 
 from tests.acceptance.steps.homes import *
 from tests.acceptance.steps.scope import *
+from tests.acceptance.steps.tool_output import *
 from tests.acceptance.steps.world import *
