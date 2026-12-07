@@ -183,7 +183,9 @@ def main():
         f'model:\n  default: local-control\n  provider: custom\n  base_url: {url}\n'
         'approvals:\n  mode: manual\n  timeout: 45\n'
         'streaming:\n  enabled: false\n'
-        'auxiliary:\n  title_generation:\n    enabled: false\n')
+        'auxiliary:\n  title_generation:\n    enabled: false\n'
+        # clarify is not in the lean terminal default: the clarify kind exercises it.
+        'platform_toolsets:\n  cli: [hermes-cli, clarify]\n  tui: [hermes-cli, clarify]\n')
     try:
         asyncio.run(probe(peer, target, kind))
     finally:

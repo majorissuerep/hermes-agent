@@ -214,7 +214,8 @@ async def test_a_later_reasoning_command_replaces_the_pick_after_a_restart(home,
 async def test_follow_session_runs_the_profiles_current_toolsets_and_a_frozen_one_does_not(home):
     """C03 (main #124211): ``hermes tools disable`` reaches a following Bot Chat's next turn."""
     from gateway.session_policy import active_policy, policy_for_source, policy_scope
-    _profile(home, 'old', 1, 'k')
+    # web is not in the lean terminal default; the profile enables it so disabling it has an effect.
+    _profile(home, 'old', 1, 'k', platform_toolsets={'cli': ['hermes-cli', 'web']})
     store, runner, authority, owner = _owner(home)
     try:
         follow = await _create_bot_chat(owner, authority, home, 'follow-tools')
@@ -224,7 +225,8 @@ async def test_follow_session_runs_the_profiles_current_toolsets_and_a_frozen_on
             with policy_scope(policy_for_source(runner, live.source), authority=authority):
                 before[name] = set(active_policy().toolsets)
         assert 'web' in before['follow']
-        _profile(home, 'old', 1, 'k', agent={'disabled_toolsets': ['web']})
+        _profile(home, 'old', 1, 'k', platform_toolsets={'cli': ['hermes-cli', 'web']},
+                 agent={'disabled_toolsets': ['web']})
         policy = policy_for_source(runner, follow.source)
         with policy_scope(policy, authority=authority):
             assert set(active_policy().toolsets) == before['follow'] - {'web'}

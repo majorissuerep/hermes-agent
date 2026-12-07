@@ -125,7 +125,9 @@ def main():
     os.environ.update(OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url)
     Path(os.environ['HERMES_HOME'], 'config.yaml').write_text(
         f'model:\n  default: local\n  provider: custom\n  base_url: {url}\n'
-        'agent:\n  clarify_timeout: 25\nauxiliary:\n  title_generation:\n    enabled: false\n')
+        'agent:\n  clarify_timeout: 25\nauxiliary:\n  title_generation:\n    enabled: false\n'
+        # clarify is not in the lean terminal default: these peers exercise it.
+        'platform_toolsets:\n  cli: [hermes-cli, clarify]\n')
     try:
         asyncio.run(probe(peer))
     finally:

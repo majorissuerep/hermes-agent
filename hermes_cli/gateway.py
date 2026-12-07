@@ -472,7 +472,7 @@ def probe_gateway_loop_liveness(
         witness = _probe_loop_tick_tcp(tcp_port_int, timeout=tick_timeout)
         tick_armed = True
     else:
-        witness = _probe_loop_tick_socket(pid, home, tick_timeout, p if isinstance(p := payload.get("loop_tick_socket_path"), str) else None)
+        witness = _probe_loop_tick_socket(pid, home, timeout=tick_timeout, **({"published": p} if isinstance(p := payload.get("loop_tick_socket_path"), str) else {}))
         tick_armed = payload.get("loop_tick_socket", _LOOP_TICK_ABSENT)
     if witness is True:
         # Loop answered: a stale file is a stalled write, not a wedge.
