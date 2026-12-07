@@ -71,8 +71,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     for command, feature in OUT_OF_SCOPE.items():
         if command in _REGISTERED_BY_GATEWAY_PARSER:
             continue
+        # No option prefix: every word after the command, flags included, lands in ``rest`` and is refused.
         parser = subparsers.add_parser(
             command, help=argparse.SUPPRESS, description=f"Not in this build: {feature}.", add_help=False,
+            prefix_chars="\x00",
         )
         parser.add_argument("rest", nargs=argparse.REMAINDER)
         parser.set_defaults(func=_refuse, out_of_scope_command=command)
