@@ -69,7 +69,7 @@ hermes [global-options] <command> [subcommand/options]
 | `hermes bundles` | 将多个 skill 归组到单个 `/<name>` 斜杠命令下。参见 [Skill Bundles](../user-guide/features/skills.md#skill-捆绑包)。 |
 | `hermes curator` | 后台 skill 维护——状态、运行、暂停、固定。参见 [Curator](../user-guide/features/curator.md)。 |
 | `hermes memory` | 配置外部 memory provider。当对应 provider 激活时，特定于 plugin 的子命令（如 `hermes honcho`）会自动注册。 |
-| `hermes acp` | 将 Hermes 作为 ACP 服务器运行，用于编辑器集成。 |
+| `hermes acp` | 不包含在此终端版本中：打印拒绝信息，指向默认 Hermes 软件包。 |
 | `hermes mcp` | 管理 MCP 服务器配置，并将 Hermes 作为 MCP 服务器运行。 |
 | `hermes plugins` | 管理 Hermes Agent plugin（安装、启用、禁用、删除）。 |
 | `hermes portal` | Nous Portal 状态、订阅链接和 Tool Gateway 路由。参见 [Tool Gateway](../user-guide/features/tool-gateway.md)。 |
@@ -970,22 +970,7 @@ hermes memory <subcommand>
 hermes acp
 ```
 
-将 Hermes 作为 ACP（Agent Client Protocol）stdio 服务器启动，用于编辑器集成。
-
-相关入口：
-
-```bash
-hermes-acp
-python -m acp_adapter
-```
-
-首先安装支持：
-
-```bash
-cd ~/.hermes/hermes-agent && python -c "import pm; pm.sync_venv(['acp'], explicit=True)"
-```
-
-参见 [ACP 编辑器集成](../user-guide/features/acp.md) 和 [ACP 内部原理](../developer-guide/acp-internals.md)。
+编辑器（ACP）服务器不包含在此终端版本的 Hermes 中。`hermes acp` 会打印拒绝信息，指向默认 Hermes 软件包（NousResearch/hermes-agent），并以状态码 2 退出；默认软件包在此 home 中写入的设置保持不变。
 
 ## `hermes mcp`
 

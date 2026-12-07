@@ -14,8 +14,8 @@ description: "Hermes Agent 内部结构——主要子系统、执行路径、�
 ┌─────────────────────────────────────────────────────────────────────┐
 │                        Entry Points                                  │
 │                                                                      │
-│  CLI (cli.py)    Gateway (gateway/run.py)    ACP (acp_adapter/)     │
-│  Batch Runner    API Server                  Python Library          │
+│  CLI (cli.py)    Gateway (gateway/run.py)    Python Library         │
+│  Batch Runner    API Server                                          │
 └──────────┬──────────────┬───────────────────────┬───────────────────┘
            │              │                       │
            ▼              ▼                       ▼
@@ -121,7 +121,6 @@ hermes-agent/
 ├── plugins/platforms/        # 随包平台插件：telegram、discord、slack、whatsapp、
 │                             #   whatsapp_cloud、signal、weixin、bluebubbles、
 │                             #   matrix、feishu 等（QQ Bot：默认安装的官方 `qqbot` 插件；元宝、钉钉：Hermes Labs 插件）
-├── acp_adapter/              # ACP 服务器（VS Code / Zed / JetBrains）
 ├── cron/                     # 调度器（jobs.py、scheduler.py）
 ├── plugins/memory/           # 记忆提供者插件
 ├── plugins/context_engine/   # 上下文引擎插件
@@ -181,7 +180,6 @@ hermes-agent/
 7. **[会话存储](./session-storage.md)** — SQLite schema、FTS5、会话血缘
 8. **[Gateway 内部机制](./gateway-internals.md)** — 消息平台 gateway
 9. **[上下文压缩与 Prompt 缓存](./context-compression-and-caching.md)** — 压缩与缓存
-10. **[ACP 内部机制](./acp-internals.md)** — IDE 集成
 
 ## 主要子系统
 
@@ -236,12 +234,6 @@ CLI、gateway、cron、ACP 及辅助调用共用的运行时解析器。将 `(pr
 一等公民的 agent 任务（非 shell 任务）。任务以 JSON 存储，支持多种调度格式，可附加 skill 和脚本，并可向任意平台投递。
 
 → [Cron 内部机制](./cron-internals.md)
-
-### ACP 集成
-
-通过 stdio/JSON-RPC 将 Hermes 作为编辑器原生 agent 暴露给 VS Code、Zed 和 JetBrains。
-
-→ [ACP 内部机制](./acp-internals.md)
 
 ### 轨迹
 

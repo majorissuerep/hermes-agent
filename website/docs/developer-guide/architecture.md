@@ -14,8 +14,8 @@ This page is the top-level map of Hermes Agent internals. Use it to orient yours
 ┌─────────────────────────────────────────────────────────────────────┐
 │                        Entry Points                                  │
 │                                                                      │
-│  CLI (cli.py)    Gateway (gateway/run.py)    ACP (acp_adapter/)     │
-│  Batch Runner    API Server                  Python Library          │
+│  CLI (cli.py)    Gateway (gateway/run.py)    Python Library         │
+│  Batch Runner    API Server                                          │
 └──────────┬──────────────┬───────────────────────┬───────────────────┘
            │              │                       │
            ▼              ▼                       ▼
@@ -132,7 +132,6 @@ hermes-agent/
 │                             #    QQ Bot: official `qqbot` plugin, installed by default;
 │                             #    Yuanbao, DingTalk, WeCom: Hermes Labs plugins)
 │
-├── acp_adapter/              # ACP server (VS Code / Zed / JetBrains)
 ├── cron/                     # Scheduler (jobs.py, scheduler.py)
 ├── plugins/memory/           # Memory provider plugins
 ├── plugins/context_engine/   # Context engine plugins
@@ -192,7 +191,6 @@ If you are new to the codebase:
 7. **[Session Storage](./session-storage.md)** — SQLite schema, FTS5, session lineage
 8. **[Gateway Internals](./gateway-internals.md)** — messaging platform gateway
 9. **[Context Compression & Prompt Caching](./context-compression-and-caching.md)** — compression and caching
-10. **[ACP Internals](./acp-internals.md)** — IDE integration
 
 ## Major Subsystems
 
@@ -247,12 +245,6 @@ Three discovery sources: `~/.hermes/plugins/` (user), `.hermes/plugins/` (projec
 First-class agent tasks (not shell tasks). Jobs store in JSON, support multiple schedule formats, can attach skills and scripts, and deliver to any platform.
 
 → [Cron Internals](./cron-internals.md)
-
-### ACP Integration
-
-Exposes Hermes as an editor-native agent over stdio/JSON-RPC for VS Code, Zed, and JetBrains.
-
-→ [ACP Internals](./acp-internals.md)
 
 ### Trajectories
 

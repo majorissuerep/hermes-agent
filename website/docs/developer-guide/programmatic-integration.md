@@ -1,36 +1,19 @@
 ---
 sidebar_position: 8
 title: "Programmatic Integration"
-description: "Three protocols for driving hermes-agent from external programs: ACP, the TUI gateway JSON-RPC, and the OpenAI-compatible HTTP API"
+description: "Two protocols for driving hermes-agent from external programs: the TUI gateway JSON-RPC and the OpenAI-compatible HTTP API"
 ---
 
 # Programmatic Integration
 
-Hermes ships three protocols for driving the agent from external programs — IDE plugins, custom UIs, CI pipelines, embedded sub-agents. Pick the one that matches your transport and consumer.
+Hermes ships two protocols for driving the agent from external programs — custom UIs, CI pipelines, embedded sub-agents. Pick the one that matches your transport and consumer.
 
 | Protocol | Transport | Best for | Defined by |
 |----------|-----------|----------|------------|
-| **ACP** | JSON-RPC over stdio | IDE clients (VS Code, Zed, JetBrains) that already speak the [Agent Client Protocol](https://github.com/zed-industries/agent-client-protocol) | `acp_adapter/` |
 | **TUI gateway** | JSON-RPC over stdio (or WebSocket) | Custom hosts that want fine-grained control of sessions, slash commands, approvals, and streaming events | `tui_gateway/server.py` |
 | **API server** | HTTP + Server-Sent Events | OpenAI-compatible frontends (Open WebUI, LobeChat, LibreChat…) and language-agnostic web clients | `gateway/platforms/api_server.py` |
 
-All three drive the same `AIAgent` core. They differ only in wire format and which set of features they expose.
-
----
-
-## ACP (Agent Client Protocol)
-
-`hermes acp` starts a stdio JSON-RPC server speaking ACP. Used in production by VS Code (Zed Industries' ACP extension), Zed, and any JetBrains IDE with an ACP plugin.
-
-Capabilities exposed: session creation, prompt submission, streaming agent message chunks, tool-call events, permission requests, session fork, cancel, and authentication. Tool output is rendered into ACP `Diff`/`ToolCall` content blocks the IDE understands.
-
-Full lifecycle, event bridge, and approval flow: [ACP Internals](./acp-internals).
-
-```bash
-hermes acp                  # serve ACP on stdio
-hermes acp --check          # verify ACP dependencies and adapter imports
-hermes acp --setup          # interactive provider/model setup for ACP terminal auth
-```
+Both drive the same `AIAgent` core. They differ only in wire format and which set of features they expose.
 
 ---
 
@@ -165,7 +148,7 @@ Every command in the Pi-mono RPC spec ([issue #360](https://github.com/NousResea
 
 | Pi command | Hermes equivalent |
 |------------|-------------------|
-| `prompt` | `prompt.submit` (or ACP `session/prompt`) |
+| `prompt` | `prompt.submit` |
 | `steer` | `session.steer` |
 | `follow_up` | `prompt.submit` queued after current turn |
 | `abort` | `session.interrupt` |
@@ -275,7 +258,6 @@ databases, so this endpoint does not provide a global exactly-once guarantee.
 
 ## Which one should I use?
 
-- **You're writing an IDE plugin and the IDE already speaks ACP** → ACP. Zero protocol work on the IDE side.
 - **You're writing a custom desktop / web / TUI host and want every Hermes feature** (slash commands, approvals, clarify, multi-agent, session branching) → TUI gateway JSON-RPC.
 - **You want any OpenAI-compatible frontend, a language-agnostic HTTP client, or curl-driven automation** → API server.
 - **You want a Python in-process embed without a subprocess** → import `run_agent.AIAgent` directly. See [Agent Loop](./agent-loop).
@@ -289,7 +271,6 @@ Mid-session model switching works on every surface — it's the `/model` slash c
 
 - **CLI / TUI:** `/model claude-sonnet-4` or `/model openrouter:anthropic/claude-sonnet-4.6`
 - **TUI gateway RPC:** `command.dispatch` with `{"command": "/model claude-sonnet-4"}`
-- **ACP:** the IDE sends the slash command as a prompt; the agent dispatches it
 - **API server:** include a `model` field in the request body
 
 Provider-aware resolution (the same model name picks the right format for whatever provider you're on) is built in. See `hermes_cli/model_switch.py`.
@@ -298,4 +279,4 @@ Provider-aware resolution (the same model name picks the right format for whatev
 
 ## A note on `--mode rpc`
 
-Hermes does not have a `--mode rpc` flag. The three protocols above already cover the use cases — ACP for IDE-protocol clients, the TUI gateway for stdio JSON-RPC hosts, and the API server for HTTP. If you find a real gap that none of them fill, open an issue with the concrete consumer you're building.
+Hermes does not have a `--mode rpc` flag. The two protocols above already cover the use cases — the TUI gateway for stdio JSON-RPC hosts and the API server for HTTP. If you find a real gap that none of them fill, open an issue with the concrete consumer you're building.

@@ -52,7 +52,7 @@ Windows 10 源码安装支持不代表 MSIX 支持 Windows 10：在 Windows 10 �
 可从 Microsoft Store 安装，或打开 `.appinstaller` 文件，Windows 会安装签名包并记录更新源。
 软件包包含 Python、Node 和基础依赖，首次启动无需克隆或编译源码。
 
-执行别名提供 `hermes`、`hermes-agent` 和 `hermes-acp`。
+执行别名提供 `hermes` 和 `hermes-agent`。
 用 `Get-Command hermes -All` 检查是否被其他安装覆盖。
 在 Windows 的应用执行别名设置中管理这些入口。
 

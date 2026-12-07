@@ -222,5 +222,4 @@ Fallback behavior is exercised across several suites:
 ## Related docs
 
 - [Agent Loop Internals](./agent-loop.md)
-- [ACP Internals](./acp-internals.md)
 - [Context Compression & Prompt Caching](./context-compression-and-caching.md)

@@ -100,7 +100,7 @@ Toolset 是工具的命名集合。Hermes 通过以下方式解析它们：
 - 显式启用/禁用的 toolset 列表
 - 平台预设（`hermes-cli`、`hermes-telegram` 等）
 - 动态 MCP toolset
-- 精选的特殊用途集合，如 `hermes-acp`
+- 精选的特殊用途集合，如 `hermes-api-server`
 
 ### `get_tool_definitions()` 如何过滤工具
 
@@ -232,4 +232,3 @@ registry.dispatch(name, args, **kwargs)
 - [Toolsets 参考](../reference/toolsets-reference.md)
 - [内置工具参考](../reference/tools-reference.md)
 - [Agent 循环内部机制](./agent-loop.md)
-- [ACP 内部机制](./acp-internals.md)

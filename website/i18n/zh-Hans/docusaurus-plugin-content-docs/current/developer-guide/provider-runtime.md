@@ -201,5 +201,4 @@ Cron 任务**支持**回退：`run_job()` 从 `config.yaml` 读取 `fallback_pro
 ## 相关文档
 
 - [Agent 循环内部机制](./agent-loop.md)
-- [ACP 内部机制](./acp-internals.md)
 - [上下文压缩与 Prompt 缓存](./context-compression-and-caching.md)

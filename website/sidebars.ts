@@ -709,7 +709,6 @@ const sidebars: SidebarsConfig = {
         'integrations/buzz',
         'integrations/nemo-relay',
         'user-guide/features/mcp',
-        'user-guide/features/acp',
         'user-guide/features/provider-routing',
         'user-guide/features/fallback-providers',
         'user-guide/features/credential-pools',
@@ -827,7 +826,6 @@ const sidebars: SidebarsConfig = {
           items: [
             'developer-guide/tools-runtime',
             'developer-guide/browser-supervisor',
-            'developer-guide/acp-internals',
             'developer-guide/cron-internals',
             'developer-guide/chronos-managed-cron-contract',
             'developer-guide/egress-internals',

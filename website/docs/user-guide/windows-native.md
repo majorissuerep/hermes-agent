@@ -63,7 +63,7 @@ the update source. The package includes Python, Node, supported dependencies,
 and prebuilt interfaces. It does not clone a checkout or build the base runtime
 on first launch.
 
-The MSIX execution aliases expose `hermes`, `hermes-agent`, and `hermes-acp`.
+The MSIX execution aliases expose `hermes` and `hermes-agent`.
 If another installation shadows an alias, inspect `Get-Command hermes -All`.
 Windows Settings → Apps → Advanced app settings → App execution aliases
 controls the aliases.

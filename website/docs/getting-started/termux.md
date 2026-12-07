@@ -93,7 +93,7 @@ Do not use the desktop/server `install.sh` or a glibc Linux archive on this targ
    hermes --tui
    ```
 
-The `hermes`, `hermes-agent`, and `hermes-acp` commands use the packaged runtimes.
+The `hermes` and `hermes-agent` commands use the packaged runtimes.
 They do not require Termux's `python` or `nodejs` packages.
 
 ## Files and updates
@@ -101,7 +101,7 @@ They do not require Termux's `python` or `nodejs` packages.
 | Contents | Location |
 | --- | --- |
 | Package files | `$PREFIX/lib/hermes-agent/` |
-| Command symlinks | `$PREFIX/bin/hermes`, `$PREFIX/bin/hermes-agent`, `$PREFIX/bin/hermes-acp` |
+| Command symlinks | `$PREFIX/bin/hermes`, `$PREFIX/bin/hermes-agent` |
 | Configuration and user data | `~/.hermes/`, or the selected `HERMES_HOME` |
 
 Update through APT:

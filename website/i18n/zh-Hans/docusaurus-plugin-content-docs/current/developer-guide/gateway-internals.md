@@ -256,6 +256,5 @@ Gateway 作为长期运行进程运行，管理方式如下：
 
 - [会话存储](./session-storage.md)
 - [Cron 内部机制](./cron-internals.md)
-- [ACP 内部机制](./acp-internals.md)
 - [Agent 循环内部机制](./agent-loop.md)
 - [消息 Gateway（用户指南）](../user-guide/messaging/index.md)

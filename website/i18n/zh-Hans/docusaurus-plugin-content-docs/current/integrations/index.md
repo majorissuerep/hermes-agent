@@ -69,7 +69,6 @@ Camofox 反检测浏览器以目录插件形式提供：`hermes plugins install 
 
 ## IDE 与编辑器集成
 
-- **[IDE 集成（ACP）](../user-guide/features/acp.md)** — 在兼容 ACP 的编辑器（如 VS Code、Zed 和 JetBrains）中使用 Hermes Agent。Hermes 作为 ACP 服务器运行，在编辑器内渲染聊天消息、工具活动、文件差异和终端命令。
 
 ## 程序化访问
 

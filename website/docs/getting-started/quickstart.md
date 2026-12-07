@@ -333,18 +333,6 @@ mcp_servers:
       GITHUB_PERSONAL_ACCESS_TOKEN: "ghp_xxx"
 ```
 
-### Editor integration (ACP)
-
-ACP support ships with the standard `[all]` extras, so the curl installer already includes it. Just run:
-
-```bash
-hermes acp
-```
-
-(If you installed without `[all]`, run `cd ~/.hermes/hermes-agent && python -c "import pm; pm.sync_venv(['acp'], explicit=True)"` first.)
-
-See [ACP Editor Integration](../user-guide/features/acp.md).
-
 ---
 
 ## Common Failure Modes

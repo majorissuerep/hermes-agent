@@ -100,7 +100,7 @@ Toolsets are named bundles of tools. Hermes resolves them through:
 - explicit enabled/disabled toolset lists
 - platform presets (`hermes-cli`, `hermes-telegram`, etc.)
 - dynamic MCP toolsets
-- curated special-purpose sets like `hermes-acp`
+- curated special-purpose sets like `hermes-api-server`
 
 ### How `get_tool_definitions()` filters tools
 
@@ -246,4 +246,3 @@ Tool calls may execute sequentially or concurrently depending on the tool mix an
 - [Toolsets Reference](../reference/toolsets-reference.md)
 - [Built-in Tools Reference](../reference/tools-reference.md)
 - [Agent Loop Internals](./agent-loop.md)
-- [ACP Internals](./acp-internals.md)

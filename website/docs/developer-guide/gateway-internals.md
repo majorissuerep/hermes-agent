@@ -1013,6 +1013,5 @@ Plugins that load after the adapters connected (install/enable from the CLI, Des
 
 - [Session Storage](./session-storage.md)
 - [Cron Internals](./cron-internals.md)
-- [ACP Internals](./acp-internals.md)
 - [Agent Loop Internals](./agent-loop.md)
 - [Messaging Gateway (User Guide)](../user-guide/messaging/index.md)
