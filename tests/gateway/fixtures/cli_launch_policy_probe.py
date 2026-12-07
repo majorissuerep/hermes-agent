@@ -13,6 +13,7 @@ import time
 
 from tests.gateway.fixtures.local_recovery_probe import daemon, websocket, rpc
 from tests.fixtures.child_env import hermes_child_env
+from tests._fixtures.gateway_dial import ws_url
 
 
 class Model(BaseHTTPRequestHandler):
@@ -120,10 +121,10 @@ def probe(tmp_path):
         return result.stdout
 
     async def unauthorized(desc):
-        from websockets.asyncio.client import connect
+        from hermes_cli.gateway_client import ws_connect as connect
         from websockets.exceptions import InvalidStatus
         try:
-            async with connect(desc['api_origin'].replace('http:', 'ws:') + '/api/ws') as ws:
+            async with connect(ws_url(desc['api_origin']) + '/api/ws') as ws:
                 denied = await rpc(ws, 'session.create', request_id='unauthorized',
                     api_key='must-not-be-stored', provider='custom', base_url=origin + '/denied/v1')
                 assert denied['error']['message'] == 'permission_denied', denied

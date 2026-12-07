@@ -101,7 +101,6 @@ async def sockets_across_sign_out(runner, client, origin, ask):
 
 
 async def probe(mode, port, dist, platform):
-    import httpx
     from websockets.asyncio.client import connect
 
     from gateway.control_socket import GatewayControlServer
@@ -109,6 +108,7 @@ async def probe(mode, port, dist, platform):
     from gateway.run_api import stop_gateway_api
     from gateway.run_runtime_listener import start_gateway_runtime_api
     from gateway.session_authority import initialize_session_authority
+    from tests._fixtures.gateway_dial import async_http_client
     from gateway.webapp_listener import TOKEN_PATH
     import hermes_cli.webapp
     from tests.gateway.fixtures.local_recovery_probe import rpc
@@ -142,7 +142,7 @@ async def probe(mode, port, dist, platform):
     report = {"api_origin": api.api_origin, "status": ask("webapp-status").get("result")}
     origin = api.api_origin
     try:
-        async with httpx.AsyncClient(base_url=origin, timeout=20) as client:
+        async with async_http_client(origin, timeout=20) as client:
             index = await client.get("/")
             report["index_status"] = index.status_code
             report["index_is_webapp"] = "WEBAPP_BUNDLE" in index.text

@@ -3,19 +3,18 @@ import asyncio
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import os
 from pathlib import Path
-import signal
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
 
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect
 from tests.gateway.test_normal_runtime_boot import control
 from tests.waiting import async_wait_until
 from tests.fixtures.child_env import hermes_child_env
+from tests._fixtures.gateway_dial import ws_url
 
 
 class Model(BaseHTTPRequestHandler):
@@ -71,8 +70,8 @@ def websocket(home, desc, **kw):
     # Past websockets' default max_queue (16 frames) the client stops reading, never sees the
     # server's close frame, and close() sits out its 10 s close_timeout.
     kw.setdefault('max_queue', None)
-    return connect(desc['api_origin'].replace('http:', 'ws:') + '/api/ws',
-                   subprotocols=['hermes-gateway-v1', 'hermes-gateway-ticket.' + grant['ticket']], **kw)
+    return ws_connect(ws_url(desc['api_origin']) + '/api/ws',
+                      subprotocols=['hermes-gateway-v1', 'hermes-gateway-ticket.' + grant['ticket']], **kw)
 
 
 def seed_offline_models_dev(home):

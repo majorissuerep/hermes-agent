@@ -16,13 +16,13 @@ import threading
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-import httpx
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc
 from tests.waiting import async_wait_until
+from tests._fixtures.gateway_dial import http_client, ws_url
 
 
 #: Two signed-in Webapp tabs, each acting as the machine owner (Hermes is single-user).
@@ -186,7 +186,7 @@ def probe(tmp_path):
                {'member_id': 'two', 'profile': 'two', 'handle': 'two'}]
 
     async def exercise(desc, tickets):
-        origin = desc['api_origin'].replace('http:', 'ws:') + '/api/ws'
+        origin = ws_url(desc['api_origin']) + '/api/ws'
         async with connect(origin + '?ticket=' + tickets[0]) as one, connect(
                 origin + '?ticket=' + tickets[1]) as two:
             tabs = [('tab1', one, two), ('tab2', two, one)]
@@ -270,7 +270,7 @@ def probe(tmp_path):
     try:
         with daemon(root, target, env | {'HERMES_HOME': str(target)}, barrier=False), daemon(
                 root, home, env, barrier=False) as (_, desc), ExitStack() as stack:
-            clients = [stack.enter_context(httpx.Client(base_url=desc['api_origin'],
+            clients = [stack.enter_context(http_client(desc['api_origin'],
                 follow_redirects=False, trust_env=False, timeout=20)) for _ in range(2)]
             for credential in ('', 'Bearer invalid'):
                 rejected = clients[0].post('/api/auth/ws-ticket', headers={'Authorization': credential})

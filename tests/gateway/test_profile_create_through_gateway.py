@@ -10,7 +10,6 @@
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -20,6 +19,7 @@ import pytest
 
 from tests.gateway.test_native_http_auth import daemon
 from tests.fixtures.child_env import hermes_child_env
+from tests._fixtures.gateway_dial import ws_url
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -63,7 +63,7 @@ def test_cli_creates_through_a_live_gateway_local_and_by_url(tmp_path, monkeypat
 
         # This home's own gateway by URL: it reports the instance this home's discovery names, so the
         # profile it made here gets this terminal's command.
-        url = descriptor["api_origin"].replace("http:", "ws:") + "/api/ws?token=normal-http-owner"
+        url = ws_url(descriptor["api_origin"]) + "/api/ws?token=normal-http-owner"
         monkeypatch.setenv("HERMES_TUI_GATEWAY_URL", url)
         profile_cmd._profile_create(parser.parse_args(["profile", "create", "viaurl"]))
         out = capsys.readouterr().out
@@ -163,7 +163,7 @@ def test_a_url_terminal_on_work_clones_the_gateways_work_not_its_launch_profile(
         (terminal_home / "profiles" / "work").mkdir(parents=True)
         (terminal_home / "config.yaml").write_text("{}\n")  # a real Hermes root, so `-p work` resolves
         (terminal_home / "profiles" / "work" / "config.yaml").write_text("{}\n")
-        url = descriptor["api_origin"].replace("http:", "ws:") + "/api/ws?token=url-terminal-owner"
+        url = ws_url(descriptor["api_origin"]) + "/api/ws?token=url-terminal-owner"
         clone = _create_on_profile(terminal_home, user, "work", "urlclone", "--clone",
                                    env={"HERMES_TUI_GATEWAY_URL": url})
         out = clone.stdout + clone.stderr

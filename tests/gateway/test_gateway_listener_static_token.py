@@ -11,12 +11,12 @@ import signal
 import subprocess
 import sys
 
-import httpx
 import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import child_env
 from tests.gateway.test_normal_runtime_boot import control
 from tests.waiting import wait_until
+from tests._fixtures.gateway_dial import http_client
 
 TOKEN = 'deployment-static-token-for-the-gated-listener'
 
@@ -62,7 +62,7 @@ def gated_gateway(tmp_path_factory):
             assert descriptor.get('state') == 'ready', (descriptor, log.read())
             served = {p['profile_id'] for p in descriptor['served_profiles']}
             assert {str(home.resolve()), str(beta.resolve())} <= served, descriptor
-            with httpx.Client(base_url=descriptor['api_origin'], trust_env=False, timeout=30) as client:
+            with http_client(descriptor['api_origin'], trust_env=False, timeout=30) as client:
                 # The gate is engaged: the session-token provider verified the bearer. An ungated
                 # listener also takes this token, as the legacy session token ('loopback').
                 me = client.get('/api/auth/me', headers={'Authorization': f'Bearer {TOKEN}'})

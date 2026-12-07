@@ -2,7 +2,6 @@
 import asyncio
 from contextlib import contextmanager
 import json
-import os
 from pathlib import Path
 import signal
 import subprocess
@@ -11,11 +10,12 @@ import time
 
 import httpx
 import pytest
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 from websockets.exceptions import InvalidStatus
 
 from tests.gateway.test_normal_runtime_boot import control
 from tests.fixtures.child_env import hermes_child_env
+from tests._fixtures.gateway_dial import http_client, ws_url
 
 
 @contextmanager
@@ -61,7 +61,8 @@ def daemon(tmp_path):
             # READY precedes the dashboard mount (warm_gateway_dashboard starts it then), and every
             # dashboard request waits for that mount. Answer one under the same hang detector, so the
             # tests' 5-10 s client timeouts measure auth, not a loaded runner importing the dashboard.
-            mounted = httpx.get(descriptor['api_origin'] + '/api/config', trust_env=False, timeout=180)
+            with http_client(descriptor['api_origin'], trust_env=False, timeout=180) as probe:
+                mounted = probe.get('/api/config')
             assert mounted.status_code == 401, mounted.text  # the mounted dashboard's auth gate, not a load failure
             yield home, descriptor
         finally:
@@ -87,15 +88,14 @@ def headers(token):
 
 async def reject_ws(origin, token):
     with pytest.raises(InvalidStatus):
-        async with connect(origin.replace('http:', 'ws:') + '/api/ws', subprotocols=[
+        async with connect(ws_url(origin) + '/api/ws', subprotocols=[
                 'hermes-gateway-v1', 'hermes-gateway-ticket.' + token]):
             pass
 
 
 @pytest.mark.platforms("linux")
 def test_native_http_grants_are_single_use_and_bound_to_daemon(tmp_path):
-    with daemon(tmp_path) as (home, descriptor), httpx.Client(
-            base_url=descriptor['api_origin'], trust_env=False) as client:
+    with daemon(tmp_path) as (home, descriptor), http_client(descriptor['api_origin'], trust_env=False) as client:
         assert client.get('/api/config').status_code == 401
         normal = {'Authorization': 'Bearer normal-http-owner'}
         assert client.get('/api/config', headers=normal).status_code == 200
@@ -166,8 +166,7 @@ def test_native_http_grants_are_single_use_and_bound_to_daemon(tmp_path):
         stale = ticket(home, descriptor)
         old_instance = descriptor['instance_id']
         assert 'ticket' not in json.dumps(control(home, 'identify')).lower()
-    with daemon(tmp_path) as (home, descriptor), httpx.Client(
-            base_url=descriptor['api_origin'], trust_env=False) as client:
+    with daemon(tmp_path) as (home, descriptor), http_client(descriptor['api_origin'], trust_env=False) as client:
         assert descriptor['instance_id'] != old_instance
         assert client.get('/api/config', headers=headers(stale)).status_code == 401
         assert client.get('/api/config', headers=headers(ticket(home, descriptor))).status_code == 200
@@ -261,8 +260,7 @@ def test_native_http_principal_satisfies_route_local_token_policy(tmp_path):
     Local Desktop runs with authMode=native and no static token; the outer seam
     admitted the ticket, so the route-local check must not 401 the same request.
     """
-    with daemon(tmp_path) as (home, descriptor), httpx.Client(
-            base_url=descriptor['api_origin'], trust_env=False, timeout=30) as client:
+    with daemon(tmp_path) as (home, descriptor), http_client(descriptor['api_origin'], trust_env=False, timeout=30) as client:
         hub = client.get('/api/dashboard/plugins/hub', headers=headers(ticket(home, descriptor)))
         assert hub.status_code == 200, hub.text
         oauth = client.delete('/api/providers/oauth/__not_a_real_provider__',

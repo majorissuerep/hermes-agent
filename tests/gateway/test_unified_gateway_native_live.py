@@ -12,7 +12,7 @@ No POSIX-only primitive is used (no AF_UNIX at import, no SIGKILL, no pty).
 """
 import asyncio
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone, UTC
+from datetime import datetime, UTC
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -27,8 +27,9 @@ import time
 from urllib.parse import urlsplit
 
 import pytest
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 from tests.fixtures.child_env import hermes_child_env
+from tests._fixtures.gateway_dial import ws_url
 
 ROOT = Path(__file__).resolve().parents[2]
 # Windows children need the system environment (Winsock, temp, PATHEXT) that the
@@ -123,7 +124,7 @@ async def ok(ws, method, **params):
 def websocket(home, desc, purpose='interactive'):
     grant = control(home, 'session-ticket', {'profile_id': desc['served_profiles'][0]['profile_id'],
                                              'instance_id': desc['instance_id'], 'purpose': purpose})
-    return connect(desc['api_origin'].replace('http:', 'ws:') + '/api/ws',
+    return connect(ws_url(desc['api_origin']) + '/api/ws',
                    subprotocols=['hermes-gateway-v1', 'hermes-gateway-ticket.' + grant['ticket']],
                    open_timeout=20)
 
@@ -305,9 +306,9 @@ def test_native_gateway_runtime_live(harness):
 
     async def discovery_attach_and_turn(desc):
         from websockets.exceptions import InvalidStatus
-        ws_url = desc['api_origin'].replace('http:', 'ws:') + '/api/ws'
+        socket_url = ws_url(desc['api_origin']) + '/api/ws'
         with pytest.raises(InvalidStatus):
-            async with connect(ws_url, open_timeout=20):
+            async with connect(socket_url, open_timeout=20):
                 pass
         assert 'session-authority-v1' in desc['capabilities'] and desc['authority_epoch'] > 0
         async with websocket(home, desc) as ws:

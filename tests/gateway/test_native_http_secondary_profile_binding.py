@@ -1,17 +1,16 @@
 """A secondary-profile native ticket binds every implicit profile selector to its own home."""
 import json
-import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import time
 
-import httpx
 import pytest
 
 from tests.gateway.test_normal_runtime_boot import control
 from tests.fixtures.child_env import hermes_child_env
+from tests._fixtures.gateway_dial import http_client
 
 
 @pytest.mark.platforms("linux")
@@ -59,7 +58,7 @@ def test_secondary_native_ticket_implicit_selectors_touch_only_the_secondary_hom
                 return control(home, 'session-ticket', {'profile_id': str(beta.resolve()),
                     'instance_id': descriptor['instance_id'], 'purpose': 'native-http'})['ticket']
 
-            with httpx.Client(base_url=descriptor['api_origin'], trust_env=False, timeout=30) as client:
+            with http_client(descriptor['api_origin'], trust_env=False, timeout=30) as client:
                 for params in ({}, {'profile': ''}, {'profile': 'current'}):
                     response = client.get('/api/config', params=params,
                                           headers={'X-Hermes-Gateway-Ticket': ticket()})

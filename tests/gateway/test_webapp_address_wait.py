@@ -14,7 +14,13 @@ import types
 import pytest
 
 from gateway import run_api, run_runtime_listener
-from gateway.control_socket import GatewayControlServer
+from gateway.control_socket import GatewayControlServer, private_socket_path
+
+
+def _private():
+    """What main's listener is started with: only its owner-only Unix socket in this home."""
+    from hermes_constants import get_hermes_home
+    return {"unix_path": private_socket_path(get_hermes_home(), run_runtime_listener.PRIVATE_API_SOCKET)}
 
 
 def _api(failures):
@@ -52,7 +58,7 @@ def test_an_address_assigned_after_the_first_bind_is_waited_for(fast):
 def test_a_gateway_without_the_webapp_keeps_its_own_listener_call(fast):
     api, calls = _api([])
     assert _start(api, webapp=None, host="127.0.0.1", port=0) == "handle"
-    assert calls == [{}], "main's listener is started with no address of its own"
+    assert calls == [_private()], "main's listener is its private Unix socket, with no address of its own"
 
 
 def test_a_gateway_without_the_webapp_does_not_wait_on_eaddrnotavail(fast, caplog):
@@ -67,7 +73,7 @@ def test_a_gateway_without_the_webapp_does_not_wait_on_eaddrnotavail(fast, caplo
         with pytest.raises(OSError) as caught:
             _start(api, webapp=None, host="127.0.0.1", port=0)
     assert caught.value.errno == errno.EADDRNOTAVAIL
-    assert calls == [{}]
+    assert calls == [_private()]
     assert sleeps == []
     assert not any("not assigned to any interface yet" in r.getMessage() for r in caplog.records)
 
@@ -367,7 +373,7 @@ def test_a_stop_during_a_bind_publishes_no_listener(monkeypatch, tmp_path, failu
     monkeypatch.setenv("HERMES_HOME", str(home))
     calls, stopped = [], []
 
-    async def start(r, *, host="127.0.0.1", port=0, webapp=None):
+    async def start(r, *, host="127.0.0.1", port=0, webapp=None, unix_path=None):
         calls.append(host)
         if webapp is not None and failure is not None:
             if isinstance(failure, SystemExit):
@@ -512,7 +518,7 @@ def test_only_a_supervised_gateway_waits_for_the_address(monkeypatch, tmp_path, 
     monkeypatch.setattr(run_bootstrap, "_start_gateway_run_runner", run_runner)
     binds = []
 
-    async def start(r, *, host="127.0.0.1", port=0, webapp=None):
+    async def start(r, *, host="127.0.0.1", port=0, webapp=None, unix_path=None):
         if webapp is not None:
             binds.append(host)
             if len(binds) < 3:  # the address arrives on the third try

@@ -16,6 +16,7 @@ import pytest
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.owner_process import running_owner
+from tests._fixtures.gateway_dial import ws_url
 
 #: The owner's dashboard session token (``HERMES_DASHBOARD_SESSION_TOKEN``): what a loopback browser
 #: login presents on the gateway's dashboard mount.
@@ -62,10 +63,10 @@ async def _rpc(socket, method, **params):
 async def _browser_resume(home, descriptor, sid):
     """What a browser opens on the gateway's own listener: ``/api/ws`` on its dashboard mount
     (``chat_ws.gateway_ws``), with an Origin, as the loopback session-token login; never a native grant."""
-    from websockets.asyncio.client import connect
+    from hermes_cli.gateway_client import ws_connect as connect
     from hermes_cli.web_server_boundary import _DESKTOP_ATTACHMENT_WS_MAX_BYTES
     origin = descriptor['api_origin']
-    url = origin.replace('http:', 'ws:') + '/api/ws?token=' + _BROWSER_TOKEN
+    url = ws_url(origin) + '/api/ws?token=' + _BROWSER_TOKEN
     async with connect(url, origin=origin, proxy=None, max_size=_DESKTOP_ATTACHMENT_WS_MAX_BYTES) as socket:
         return await _rpc(socket, 'session.resume', session_id=sid)
 

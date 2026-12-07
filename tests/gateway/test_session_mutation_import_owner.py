@@ -1,13 +1,13 @@
 """The importer owns cold control in its receipt transaction. Hermes is single-user: the dashboard
 login is the machine owner, so it continues the owner's import (an exact retry), never a stranger."""
-import httpx
 import pytest
 from tests.gateway.test_native_http_auth import daemon, ticket, headers
+from tests._fixtures.gateway_dial import http_client
 
 
 @pytest.mark.platforms("linux")
 def test_import_atomically_binds_each_new_history_to_its_importer(tmp_path):
-    with daemon(tmp_path) as (home, descriptor), httpx.Client(base_url=descriptor['api_origin'], trust_env=False) as client:
+    with daemon(tmp_path) as (home, descriptor), http_client(descriptor['api_origin'], trust_env=False) as client:
         response = client.post('/api/sessions/import', headers=headers(ticket(home, descriptor)), json={
             'request_id': 'owned-import', 'expected_revision': 0, 'sessions': [
                 {'id': 'cli-import', 'source': 'cli'}, {'id': 'foreign-import', 'source': 'telegram'}]})

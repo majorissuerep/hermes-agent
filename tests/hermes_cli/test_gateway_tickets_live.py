@@ -2,13 +2,13 @@
 import asyncio
 import json
 
-import httpx
 import pytest
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 from websockets.exceptions import InvalidStatus
 
 from tests.gateway.test_native_http_auth import headers
 from tests.hermes_cli.test_gateway_attach import _attach
+from tests._fixtures.gateway_dial import http_client, ws_url
 from tests.hermes_cli.test_gateway_tickets import (
     _channel,
     _multiplexing_daemon,
@@ -19,7 +19,7 @@ from tests.hermes_cli.test_gateway_tickets import (
 
 async def _socket_calls(origin, ticket, calls):
     """Dial /api/ws with *ticket* and answer each (method, params): its result, or its error message."""
-    url = origin.replace("http:", "ws:") + "/api/ws"
+    url = ws_url(origin) + "/api/ws"
     answers = []
     async with connect(url, subprotocols=["hermes-gateway-v1", "hermes-gateway-ticket." + ticket], proxy=None) as ws:
         assert ws.subprotocol == "hermes-gateway-v1"
@@ -41,7 +41,7 @@ def test_the_gateway_takes_a_named_profiles_ticket_on_that_profiles_routes_only(
             reply = ask(json.dumps({"id": 1, "purpose": "native-http", **({"profile": profile} if profile else {})}))
             return headers(reply["ticket"])
 
-        with httpx.Client(base_url=hello["endpoint"]["api_origin"], trust_env=False, timeout=60) as client:
+        with http_client(hello["endpoint"]["api_origin"], trust_env=False, timeout=60) as client:
             assert client.get("/api/config?profile=beta", headers=ticket("beta")).status_code == 200
             assert client.get("/api/profiles/beta/soul", headers=ticket("beta")).status_code == 200
             # Bound to beta: refused on the launch profile's routes and on a sibling's.
@@ -62,7 +62,7 @@ def test_the_gateway_takes_profile_management_tickets_on_their_own_routes_only(t
             return headers(reply["ticket"])
 
         create, registry, made = "native-profile-create", "native-profile-registry", {"name": "made"}
-        with httpx.Client(base_url=hello["endpoint"]["api_origin"], trust_env=False, timeout=60) as client:
+        with http_client(hello["endpoint"]["api_origin"], trust_env=False, timeout=60) as client:
             # An ordinary ticket creates, renames and deletes nothing, whichever profile it names.
             assert client.post("/api/profiles", json=made, headers=ticket("native-http")).status_code == 403
             for method, body in (("DELETE", None), ("PATCH", {"new_name": "renamed"})):
@@ -123,7 +123,7 @@ def test_one_served_interactive_ticket_opens_a_socket_that_works_in_every_profil
         # Single-use: the same ticket opens no second socket, and it is no HTTP ticket.
         with pytest.raises(InvalidStatus):
             asyncio.run(_socket_calls(origin, ticket, []))
-        with httpx.Client(base_url=origin, trust_env=False, timeout=60) as client:
+        with http_client(origin, trust_env=False, timeout=60) as client:
             unspent = ask('{"id":2,"purpose":"interactive"}')["ticket"]
             assert client.get("/api/config", headers=headers(unspent)).status_code == 401
 

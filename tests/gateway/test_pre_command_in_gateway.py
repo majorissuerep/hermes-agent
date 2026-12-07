@@ -18,6 +18,7 @@ import threading
 
 import pytest
 
+from tests._fixtures.gateway_dial import ws_url
 from tests.gateway.fixtures.local_recovery_probe import Model, child_env, daemon
 from tests.gateway.test_cli_plugin_command_in_gateway import _Wire
 from tests.waiting import wait_until
@@ -317,7 +318,7 @@ class _ProfileWire(_Wire):
 
     def __init__(self, home, desc, profile):
         import asyncio
-        from websockets.asyncio.client import connect
+        from hermes_cli.gateway_client import ws_connect as connect
         from tests.gateway.test_normal_runtime_boot import control
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
@@ -327,7 +328,7 @@ class _ProfileWire(_Wire):
                                                  'purpose': 'interactive'})
 
         async def _open():
-            return await connect(desc['api_origin'].replace('http:', 'ws:') + '/api/ws',
+            return await connect(ws_url(desc['api_origin']) + '/api/ws',
                                  subprotocols=['hermes-gateway-v1', 'hermes-gateway-ticket.' + grant['ticket']])
         self.ws = self._run(_open())
 

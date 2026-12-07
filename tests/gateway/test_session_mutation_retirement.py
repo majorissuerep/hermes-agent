@@ -3,14 +3,14 @@ import asyncio
 import json
 import sqlite3
 
-import httpx
 import pytest
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 from tests.gateway.test_native_http_auth import daemon, ticket, headers
+from tests._fixtures.gateway_dial import http_client, ws_url
 
 
 async def create(home, descriptor):
-    async with connect(descriptor['api_origin'].replace('http:', 'ws:') + '/api/ws',
+    async with connect(ws_url(descriptor['api_origin']) + '/api/ws',
         subprotocols=['hermes-gateway-v1', 'hermes-gateway-ticket.' + ticket(home, descriptor, 'interactive')]) as ws:
         await ws.send(json.dumps({'id': 1, 'method': 'session.create', 'params': {
             'request_id': 'retirement', 'source': 'gui'}}))
@@ -23,7 +23,7 @@ async def create(home, descriptor):
 
 @pytest.mark.platforms("linux")
 def test_native_delete_exact_retry_survives_owner_restart(tmp_path):
-    with daemon(tmp_path) as (home, descriptor), httpx.Client(base_url=descriptor['api_origin'], trust_env=False) as client:
+    with daemon(tmp_path) as (home, descriptor), http_client(descriptor['api_origin'], trust_env=False) as client:
         sid = asyncio.run(create(home, descriptor))
         path = '/api/sessions/' + sid
         snapshot = client.get(path + '/mutation-snapshot', headers=headers(ticket(home, descriptor))).json()
@@ -36,7 +36,7 @@ def test_native_delete_exact_retry_survives_owner_restart(tmp_path):
         with sqlite3.connect(home / 'state.db') as db:
             assert not any(json.loads(row[0])['session_id'] == sid for row in db.execute('SELECT entry_json FROM gateway_routing'))
         assert client.delete(path, params=params, headers=headers(ticket(home, descriptor))).json() == receipt
-    with daemon(tmp_path) as (home, descriptor), httpx.Client(base_url=descriptor['api_origin'], trust_env=False) as client:
+    with daemon(tmp_path) as (home, descriptor), http_client(descriptor['api_origin'], trust_env=False) as client:
         retry = client.delete(path, params=params, headers=headers(ticket(home, descriptor)))
         assert retry.status_code == 200 and retry.json() == receipt, retry.text
         changed = client.delete(path, params=params | {'expected_revision': 99}, headers=headers(ticket(home, descriptor)))

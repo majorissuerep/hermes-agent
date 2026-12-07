@@ -29,10 +29,11 @@ from pathlib import Path
 
 import pytest
 
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 
 from tests.gateway.fixtures.local_recovery_probe import child_env, control, daemon, rpc
 from tests.waiting import async_wait_until
+from tests._fixtures.gateway_dial import ws_url
 
 CHILD_GOAL = 'CHILD_GOAL start a watcher and hand it to the parent'
 
@@ -184,7 +185,7 @@ def test_handed_off_completion_turn_runs_as_the_parent(tmp_path):
                                                  'purpose': 'interactive'})
         # Unbounded queue: rpc() reads only replies, and past max_queue (16) unread event frames the
         # client stops reading, misses the server's close frame and the exit waits its 10 s close_timeout.
-        async with connect(desc['api_origin'].replace('http:', 'ws:') + '/api/ws',
+        async with connect(ws_url(desc['api_origin']) + '/api/ws',
                            subprotocols=['hermes-gateway-v1', 'hermes-gateway-ticket.' + grant['ticket']],
                            max_queue=None) as ws:
             created = await rpc(ws, 'session.create', request_id='handoff-parent', source='cli',

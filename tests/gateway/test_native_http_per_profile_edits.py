@@ -8,7 +8,6 @@ names, but the REST actor was a shared ``'http'`` transport, never a native lega
 """
 import asyncio
 import json
-import os
 from pathlib import Path
 import signal
 import subprocess
@@ -16,12 +15,12 @@ import sys
 import time
 import uuid
 
-import httpx
 import pytest
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 
 from tests.gateway.test_normal_runtime_boot import control
 from tests.fixtures.child_env import hermes_child_env
+from tests._fixtures.gateway_dial import http_client, ws_url
 
 
 def _seed(home, rows):
@@ -80,7 +79,7 @@ def test_per_profile_grants_edit_old_local_rows_of_their_own_profile(tmp_path):
             def grant(profile):
                 return {'X-Hermes-Gateway-Ticket': ticket(profile)}
 
-            with httpx.Client(base_url=descriptor['api_origin'], trust_env=False, timeout=30) as client:
+            with http_client(descriptor['api_origin'], trust_env=False, timeout=30) as client:
                 def pin(sid, profile, minted_for):
                     snap = client.get(f'/api/sessions/{sid}/mutation-snapshot', params={'profile': profile},
                                       headers=grant(minted_for))
@@ -100,7 +99,7 @@ def test_per_profile_grants_edit_old_local_rows_of_their_own_profile(tmp_path):
                 assert pin('old-desktop-foreign', 'beta', 'beta') == 403
 
             async def stored_picker():
-                async with connect(descriptor['api_origin'].replace('http:', 'ws:') + '/api/ws', subprotocols=[
+                async with connect(ws_url(descriptor['api_origin']) + '/api/ws', subprotocols=[
                         'hermes-gateway-v1', 'hermes-gateway-ticket.' + ticket('default', 'interactive')]) as ws:
                     await ws.send(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'session.list',
                                               'params': {'scope': 'stored', 'limit': 50}}))

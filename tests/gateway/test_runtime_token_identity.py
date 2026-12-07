@@ -12,9 +12,10 @@ import tempfile
 import time
 
 import pytest
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 from websockets.exceptions import InvalidStatus
 from tests.fixtures.child_env import hermes_child_env
+from tests._fixtures.gateway_dial import ws_url
 
 
 @pytest.mark.asyncio
@@ -45,7 +46,7 @@ async def test_authenticated_token_can_create_without_identityless_permissions(t
         await start_gateway_runtime_api(runner)
         assert await runner.start()
         publish_gateway_runtime_ready(runner)
-        url = runner.session_api.api_origin.replace('http:', 'ws:') + '/api/ws'
+        url = ws_url(runner.session_api.api_origin) + '/api/ws'
         with pytest.raises(InvalidStatus):
             async with connect(url + '?token=wrong'):
                 pass
@@ -77,7 +78,7 @@ def test_ordinary_daemon_keeps_control_auth_and_loop_witness(tmp_path, layout):
     from hermes_cli.gateway import probe_gateway_loop_liveness
 
     async def create(origin, token):
-        url = origin.replace('http:', 'ws:') + '/api/ws'
+        url = ws_url(origin) + '/api/ws'
         with pytest.raises(InvalidStatus):
             async with connect(url + '?token=wrong'):
                 pass

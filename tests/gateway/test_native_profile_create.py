@@ -1,16 +1,15 @@
 """A dedicated same-user grant creates profiles without widening profile HTTP grants."""
 import asyncio
 
-import httpx
 import pytest
 
 from tests.gateway.test_native_http_auth import daemon, headers, reject_ws, ticket
+from tests._fixtures.gateway_dial import http_client
 
 
 @pytest.mark.platforms('linux')
 def test_native_profile_create_grant_is_route_bound_and_single_use(tmp_path):
-    with daemon(tmp_path) as (home, descriptor), httpx.Client(
-            base_url=descriptor['api_origin'], trust_env=False, timeout=20) as client:
+    with daemon(tmp_path) as (home, descriptor), http_client(descriptor['api_origin'], trust_env=False, timeout=20) as client:
         body = {'name': 'gui-created', 'clone_from': 'default', 'soul': 'A GUI-created persona'}
         assert client.post('/api/profiles', json=body,
             headers=headers(ticket(home, descriptor))).status_code == 403

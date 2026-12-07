@@ -25,8 +25,7 @@ def lost_listen_race(tmp_path_factory):
 def test_a_webapp_listener_failing_after_its_mount_leaves_native_clients_a_listener(lost_listen_race):
     port, report = lost_listen_race
     assert report["start_error"] is None, report.get("start_traceback")
-    assert report["api_origin"].startswith("http://127.0.0.1:")
-    assert report["api_origin"] != f"http://127.0.0.1:{port}"
+    assert report["api_origin"].startswith("http+unix://"), report["api_origin"]  # main's private listener
     assert report["native_session_list"] is True
     assert report["status"]["state"] == "unavailable"
     assert f"127.0.0.1:{port}" in report["status"]["reason"]

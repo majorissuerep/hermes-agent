@@ -98,7 +98,7 @@ def test_a_webapp_that_is_off_leaves_mains_private_listener(tmp_path, block):
     assert report["start_error"] is None, report.get("start_traceback")
     assert report["status"] == {"state": "off", "url": None, "reason": None}
     assert report["launch"] == {"refused": report["launch"]["refused"]} and report["launch"]["refused"]
-    assert report["api_origin"].startswith("http://127.0.0.1:") and not report["api_origin"].endswith(":9555")
+    assert report["api_origin"].startswith("http+unix://"), report["api_origin"]  # main's private listener
     assert report["state"]["auth_required"] is False
     assert report["native_session_list"] is True
 

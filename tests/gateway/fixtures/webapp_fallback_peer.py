@@ -162,17 +162,17 @@ def _rebuild_webapp(checkout, dist):
 
 
 async def _native_session_list(runner, origin) -> bool:
-    from websockets.asyncio.client import connect
-
     from gateway.runtime_bootstrap import TicketStore
+    from hermes_cli.gateway_client import ws_connect
+    from tests._fixtures.gateway_dial import ws_url
     from tests.gateway.fixtures.local_recovery_probe import rpc
 
     authority = runner.session_authority
     runner.session_ticket_store = TicketStore("webapp-fallback", frozenset({authority.profile_id}))
     ticket = runner.session_ticket_store.mint(
         profile_id=authority.profile_id, subject="fixture-same-user", purpose="interactive")
-    url = origin.replace("http:", "ws:") + "/api/ws"
-    async with connect(url, subprotocols=["hermes-gateway-v1", f"hermes-gateway-ticket.{ticket}"]) as ws:
+    url = ws_url(origin) + "/api/ws"
+    async with ws_connect(url, subprotocols=["hermes-gateway-v1", f"hermes-gateway-ticket.{ticket}"]) as ws:
         return "result" in await rpc(ws, "session.list")
 
 
@@ -217,6 +217,7 @@ def _redirect_uri(host_header: str):
 async def probe(spec):
     import httpx
 
+    from tests._fixtures.gateway_dial import async_http_client
     from gateway.control_socket import GatewayControlServer
     from gateway.run import GatewayRunner
     from gateway.run_api import stop_gateway_api
@@ -302,7 +303,7 @@ async def probe(spec):
         return report
     origin = api.api_origin
     try:
-        async with httpx.AsyncClient(base_url=origin, timeout=20) as client:
+        async with async_http_client(origin, timeout=20) as client:
             loopback = await client.get("/api/status")  # mounts the dashboard on the private listener
             report["loopback_status_code"] = loopback.status_code
             index = await client.get("/")

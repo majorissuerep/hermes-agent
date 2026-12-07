@@ -3,10 +3,10 @@ import asyncio
 import json
 from pathlib import Path
 
-import aiohttp
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
+from tests._fixtures.gateway_dial import async_http_client, ws_url
 
 
 def test_static_token_http_mutations_reuse_ws_owner(tmp_path):
@@ -29,18 +29,18 @@ def test_static_token_http_mutations_reuse_ws_owner(tmp_path):
 
     async def exercise(desc):
         origin = desc['api_origin']
-        async with connect(origin.replace('http:', 'ws:') + '/api/ws?token=owned-static-token') as ws:
+        async with connect(ws_url(origin) + '/api/ws?token=owned-static-token') as ws:
             created = await rpc(ws, 'session.create', **params)
             assert 'result' in created, created
             sid = created['result']['session_id']
             body = {'request_id': 'same-edit', 'expected_revision': 0, 'title': 'Static token title'}
-            async with aiohttp.ClientSession() as http:
-                url = origin + '/api/sessions/' + sid
-                async with http.patch(url, json=body, headers={'Authorization': 'Bearer wrong-token'}) as response:
-                    assert response.status in (401, 403)
-                async with http.patch(url, json=body, headers={'Authorization': 'Bearer owned-static-token'}) as response:
-                    result = await response.json()
-                    assert response.status == 200, result
+            async with async_http_client(origin, trust_env=False) as http:
+                path = '/api/sessions/' + sid
+                response = await http.patch(path, json=body, headers={'Authorization': 'Bearer wrong-token'})
+                assert response.status_code in (401, 403)
+                response = await http.patch(path, json=body, headers={'Authorization': 'Bearer owned-static-token'})
+                result = response.json()
+                assert response.status_code == 200, result
                 retry = await rpc(ws, 'session.mutate', session_id=sid, request_id='same-edit',
                                   expected_revision=0, operation='sidebar', payload={'title': body['title']})
                 assert 'result' in retry, retry

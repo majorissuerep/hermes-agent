@@ -5,14 +5,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 from websockets.exceptions import InvalidStatus
 
 from gateway.session_controls import AuthorityConnection
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.gateway.fixtures.storage_handles import storage_handle
+from tests._fixtures.gateway_dial import ws_url
 
 
 def test_group_management_on_ordinary_authenticated_socket(tmp_path):
@@ -34,7 +35,7 @@ def test_group_management_on_ordinary_authenticated_socket(tmp_path):
 
     async def probe(desc):
         with pytest.raises(InvalidStatus):
-            async with connect(desc['api_origin'].replace('http:', 'ws:') + '/api/ws'):
+            async with connect(ws_url(desc['api_origin']) + '/api/ws'):
                 pass
         async with websocket(home, desc) as ws:
             capabilities = await rpc(ws, 'groups.capabilities')

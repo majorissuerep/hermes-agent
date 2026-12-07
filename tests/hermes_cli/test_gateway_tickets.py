@@ -17,7 +17,6 @@ import sys
 import tempfile
 import time
 
-import httpx
 import pytest
 
 from gateway.runtime_bootstrap import TicketStore
@@ -25,6 +24,7 @@ from tests.gateway.test_native_http_auth import daemon, headers
 from tests.gateway.test_normal_runtime_boot import control
 from tests.hermes_cli.test_gateway_attach import REPO, _serve
 from tests.fixtures.child_env import hermes_child_env
+from tests._fixtures.gateway_dial import http_client
 
 
 @pytest.fixture
@@ -224,7 +224,7 @@ def test_the_gateways_http_auth_accepts_a_served_ticket_exactly_once(tmp_path):
     with daemon(tmp_path) as (home, descriptor), _channel(home) as (hello, ask, _done):
         origin = hello["endpoint"]["api_origin"]
         assert origin == descriptor["api_origin"] and hello["endpoint"]["instance_id"] == descriptor["instance_id"]
-        with httpx.Client(base_url=origin, trust_env=False) as client:
+        with http_client(origin, trust_env=False) as client:
             assert client.get("/api/config").status_code == 401
             first, second = (ask(json.dumps({"id": n, "purpose": "native-http"}))["ticket"] for n in (1, 2))
             assert client.get("/api/config", headers=headers(first)).status_code == 200

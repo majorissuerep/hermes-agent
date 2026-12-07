@@ -10,9 +10,10 @@ import sys
 import time
 
 import pytest
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 from websockets.exceptions import InvalidStatus
 from tests.fixtures.child_env import hermes_child_env
+from tests._fixtures.gateway_dial import ws_url
 
 
 def control(home, verb, params=None):
@@ -36,7 +37,7 @@ def control(home, verb, params=None):
 
 
 async def handshake(home, descriptor):
-    url = descriptor['api_origin'].replace('http:', 'ws:') + '/api/ws'
+    url = ws_url(descriptor['api_origin']) + '/api/ws'
     with pytest.raises(InvalidStatus):
         async with connect(url):
             pass
@@ -186,23 +187,22 @@ def test_normal_entrypoint_earns_authenticated_authority_readiness(tmp_path, mod
 
 @pytest.mark.asyncio
 async def test_api_bind_failure_unwinds_control_db_and_reservation(tmp_path, monkeypatch):
-    from functools import partial
-    from gateway import run_api
+    from gateway.control_socket import private_socket_path
     from gateway.run import start_gateway
     from gateway.config import GatewayConfig
+    from gateway.run_runtime_listener import PRIVATE_API_SOCKET
     from gateway.runtime_ownership import process_ownership
     from hermes_cli import web_server as web
     from hermes_constants import get_hermes_home
 
     home = get_hermes_home()
-    with socket.socket() as blocker:
-        blocker.bind(('127.0.0.1', 0))
-        blocker.listen()
-        monkeypatch.setattr(run_api, 'start_gateway_api', partial(
-            run_api.start_gateway_api, port=blocker.getsockname()[1]))
-        with pytest.raises(OSError):
-            await start_gateway(GatewayConfig(), verbosity=None)
-        assert getattr(web.app.state, 'gateway_runner', None) is None
-        assert not (home / 'gateway.pid').exists()
-        assert not (home / 'gateway.sock').exists()
-        assert not process_ownership.owns(home)
+    # A folder where the API listener's private socket belongs: its bind fails.
+    blocker = private_socket_path(home, PRIVATE_API_SOCKET)
+    blocker.mkdir(mode=0o700, parents=True)
+    with pytest.raises(OSError):
+        await start_gateway(GatewayConfig(), verbosity=None)
+    assert blocker.is_dir()
+    assert getattr(web.app.state, 'gateway_runner', None) is None
+    assert not (home / 'gateway.pid').exists()
+    assert not (home / 'gateway.sock').exists()
+    assert not process_ownership.owns(home)

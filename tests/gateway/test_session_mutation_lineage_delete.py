@@ -2,15 +2,15 @@
 import asyncio
 import json
 import sqlite3
-import httpx
 import pytest
 from tests.gateway.test_native_http_auth import daemon, ticket, headers
 from tests.gateway.test_session_mutation_reset import reset_round
+from tests._fixtures.gateway_dial import http_client
 
 
 @pytest.mark.platforms("linux")
 def test_delete_after_reset_covers_physical_route_and_cache_generation(tmp_path):
-    with daemon(tmp_path) as (home, descriptor), httpx.Client(base_url=descriptor['api_origin'], trust_env=False) as client:
+    with daemon(tmp_path) as (home, descriptor), http_client(descriptor['api_origin'], trust_env=False) as client:
         params, reset = asyncio.run(reset_round(home, descriptor))
         sid = params['session_id']
         target = reset['target_session_id']

@@ -16,7 +16,6 @@ so this test uses that exact discovery + mint path rather than a hand-built sock
 import asyncio
 from contextlib import contextmanager
 import json
-import os
 from pathlib import Path
 import signal
 import sqlite3
@@ -25,12 +24,12 @@ import sys
 import time
 from types import SimpleNamespace
 
-import httpx
 import pytest
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 
 from tests.gateway.test_normal_runtime_boot import control
 from tests.fixtures.child_env import hermes_child_env
+from tests._fixtures.gateway_dial import http_client, ws_url
 
 
 @contextmanager
@@ -103,7 +102,7 @@ async def create_via_ws(endpoint, request_id, hold=None):
     open while awaiting it (the "other profile is active" arm)."""
     from hermes_cli.gateway_client import _session_ticket
     ticket = _session_ticket(Path(endpoint['profile_id']), SimpleNamespace(**endpoint), purpose='interactive')
-    async with connect(endpoint['api_origin'].replace('http:', 'ws:') + '/api/ws',
+    async with connect(ws_url(endpoint['api_origin']) + '/api/ws',
                        subprotocols=['hermes-gateway-v1', 'hermes-gateway-ticket.' + ticket]) as ws:
         await ws.send(json.dumps({'id': 1, 'method': 'session.create',
                                   'params': {'request_id': request_id, 'source': 'gui'}}))
@@ -133,7 +132,7 @@ def desktop_sidebar_patch(client, endpoint, profile, sid, payload, request_id):
 @pytest.mark.platforms("linux")
 def test_cold_profile_archive_unarchive_while_another_profile_is_attached(tmp_path):
     with multiplex_daemon(tmp_path) as (home, descriptor, env), \
-            httpx.Client(base_url=descriptor['api_origin'], trust_env=False, timeout=30) as client:
+            http_client(descriptor['api_origin'], trust_env=False, timeout=30) as client:
         root = Path(__file__).resolve().parents[2]
         served = {p['profile_id'] for p in descriptor['served_profiles']}
         cold_home, warm_home = (home / 'profiles' / 'cold').resolve(), (home / 'profiles' / 'warm').resolve()

@@ -2,7 +2,6 @@
 import asyncio
 from http.server import ThreadingHTTPServer
 import json
-import os
 from pathlib import Path
 import signal
 import sqlite3
@@ -10,12 +9,13 @@ import threading
 from types import SimpleNamespace
 
 import pytest
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 from websockets.exceptions import InvalidStatus
 
 from tests.gateway.fixtures.local_recovery_probe import Model, daemon, rpc, websocket
 from tests.waiting import async_wait_until
 from tests.fixtures.child_env import hermes_child_env
+from tests._fixtures.gateway_dial import ws_url
 
 
 @pytest.mark.platforms("linux")
@@ -54,7 +54,7 @@ def test_ordinary_daemon_slash_skill_uses_durable_fifo(tmp_path):
 
     async def probe(desc):
         with pytest.raises(InvalidStatus):
-            async with connect(desc['api_origin'].replace('http:', 'ws:') + '/api/ws'):
+            async with connect(ws_url(desc['api_origin']) + '/api/ws'):
                 pass
         async with websocket(home, desc) as ws:
             created = await rpc(ws, 'session.create', request_id='slash', source='gui', toolsets=[])
@@ -106,7 +106,7 @@ def test_ordinary_daemon_slash_skill_uses_durable_fifo(tmp_path):
                 if params['command'] in {'restart', 'sethome'}:  # a real command: say where it runs
                     assert 'only runs in a messaging chat' in denied['error']['data']['detail'], denied
             # A second dashboard operator shares access but still obeys the busy fence.
-            other_url = desc['api_origin'].replace('http:', 'ws:') + '/api/ws?token=owned-slash-negative'
+            other_url = ws_url(desc['api_origin']) + '/api/ws?token=owned-slash-negative'
             async with connect(other_url) as other:
                 for method, payload in [('slash.exec', {'command': 'title stolen'}),
                                         ('command.dispatch', {'name': 'title', 'arg': 'stolen'})]:

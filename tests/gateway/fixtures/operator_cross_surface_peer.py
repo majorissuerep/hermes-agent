@@ -10,11 +10,11 @@ import traceback
 
 from tests.gateway.fixtures.shared_authority_peer import ModelPeer
 from tests.waiting import async_wait_until
+from tests._fixtures.gateway_dial import async_http_client, ws_url
 
 
 async def probe(peer, creator):
-    import httpx
-    from websockets.asyncio.client import connect
+    from hermes_cli.gateway_client import ws_connect as connect
     from gateway.run import GatewayRunner
     from gateway.run_bootstrap import _start_gateway_start_control_socket
     from gateway.run_runtime import initialize_gateway_runtime, publish_gateway_runtime_ready
@@ -44,7 +44,7 @@ async def probe(peer, creator):
         descriptor = await asyncio.to_thread(control, home, 'identify')
         authority = runner.session_authority
         origin = descriptor['api_origin']
-        url = origin.replace('http:', 'ws:') + '/api/ws'
+        url = ws_url(origin) + '/api/ws'
         binding = dict(profile_id=str(home), instance_id=descriptor['instance_id'], purpose='interactive')
 
         async def native(purpose='interactive'):
@@ -69,7 +69,7 @@ async def probe(peer, creator):
                         assert 'result' in frame, frame
                         return frame['result']
 
-        async with httpx.AsyncClient(base_url=origin, trust_env=False) as client:
+        async with async_http_client(origin, trust_env=False) as client:
             assert (await client.post('/api/auth/ws-ticket')).status_code == 401
             # Walk real login, PKCE callback, cookie verification, then ticket mint. The browser
             # addressed the public host; the proxy routing it here forwards that host.

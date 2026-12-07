@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.gateway.fixtures.storage_handles import storage_handle
 
 from gateway.config import Platform
 from gateway.session_authority import LiveSession, SessionAuthority
@@ -13,6 +13,7 @@ from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import transcript_rows
 from tests.fixtures.storage_seed import seed_session
+from tests._fixtures.gateway_dial import ws_url
 
 PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nL8AAAAASUVORK5CYII=')
 
@@ -81,7 +82,7 @@ def test_authenticated_daemon_upload_retains_exact_admitted_bytes(tmp_path):
     from contextlib import closing
     import json
     import sqlite3
-    from websockets.asyncio.client import connect
+    from hermes_cli.gateway_client import ws_connect as connect
     from websockets.exceptions import InvalidStatus
     from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
 
@@ -98,7 +99,7 @@ def test_authenticated_daemon_upload_retains_exact_admitted_bytes(tmp_path):
                OPENAI_API_KEY='loopback-only', PYTHONUNBUFFERED='1')
 
     async def exercise(desc):
-        url = desc['api_origin'].replace('http:', 'ws:') + '/api/ws'
+        url = ws_url(desc['api_origin']) + '/api/ws'
         with pytest.raises(InvalidStatus):
             async with connect(url):
                 pass

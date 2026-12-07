@@ -8,18 +8,17 @@ for ``PATCH``/``DELETE`` of that one profile, never for the gateway's launch pro
 and never for any other route. An ordinary ``native-http`` grant keeps refusing both.
 """
 import json
-import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import time
 
-import httpx
 import pytest
 
 from tests.gateway.test_normal_runtime_boot import control
 from tests.fixtures.child_env import hermes_child_env
+from tests._fixtures.gateway_dial import http_client
 
 
 @pytest.mark.platforms('linux')
@@ -72,7 +71,7 @@ def test_registry_grant_renames_and_deletes_only_its_own_served_profile(tmp_path
                     time.sleep(.05)
                 return d
 
-            with httpx.Client(base_url=descriptor['api_origin'], trust_env=False, timeout=60) as client:
+            with http_client(descriptor['api_origin'], trust_env=False, timeout=60) as client:
                 # The Desktop's request shape before this fix: a native-http grant for the profile the
                 # path names. It stays refused (a profile REST grant is not a registry operation).
                 for method, body in (('DELETE', None), ('PATCH', {'new_name': 'renamed'})):

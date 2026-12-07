@@ -5,18 +5,17 @@ always holds, so every Desktop boot logged a 409 "Exclusive maintenance refused"
 gateway the idempotent stamp runs on the owner's own store instead.
 """
 import json
-import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import time
 
-import httpx
 import pytest
 
 from tests.gateway.test_normal_runtime_boot import control
 from tests.fixtures.child_env import hermes_child_env
+from tests._fixtures.gateway_dial import http_client
 
 
 @pytest.mark.platforms('linux')
@@ -55,7 +54,7 @@ def test_owner_backfill_runs_on_the_live_owner(tmp_path):
                 return {'X-Hermes-Gateway-Ticket': control(home, 'session-ticket', {
                     'profile_id': str(profile_home.resolve()), 'instance_id': descriptor['instance_id'],
                     'purpose': 'native-http'})['ticket']}
-            with httpx.Client(base_url=descriptor['api_origin'], trust_env=False, timeout=30) as client:
+            with http_client(descriptor['api_origin'], trust_env=False, timeout=30) as client:
                 for body, owner, owner_home in (({}, 'default', home), ({'profile': 'work'}, 'work', work)):
                     response = client.post('/api/sessions/owner-backfill', json=body, headers=headers(owner_home))
                     assert response.status_code == 200, (body, response.text)

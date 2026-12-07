@@ -4,12 +4,13 @@ import json
 import sqlite3
 
 import pytest
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 from tests.gateway.test_native_http_auth import daemon, ticket
+from tests._fixtures.gateway_dial import ws_url
 
 
 async def branch_round(home, descriptor, previous=None):
-    async with connect(descriptor['api_origin'].replace('http:', 'ws:') + '/api/ws', subprotocols=[
+    async with connect(ws_url(descriptor['api_origin']) + '/api/ws', subprotocols=[
             'hermes-gateway-v1', 'hermes-gateway-ticket.' + ticket(home, descriptor, 'interactive')]) as ws:
         async def rpc(method, **params):
             await ws.send(json.dumps({'id': 1, 'method': method, 'params': params}))

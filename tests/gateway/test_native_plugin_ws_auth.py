@@ -9,14 +9,15 @@ import asyncio
 import json
 
 import pytest
-from websockets.asyncio.client import connect
+from hermes_cli.gateway_client import ws_connect as connect
 from websockets.exceptions import InvalidStatus
 
 from tests.gateway.test_native_http_auth import daemon, headers, ticket
+from tests._fixtures.gateway_dial import ws_url
 
 
 async def _upgrade(origin, path, extra=None):
-    url = origin.replace('http:', 'ws:') + path
+    url = ws_url(origin) + path
     try:
         async with connect(url, additional_headers=extra or {}, open_timeout=10):
             return 'open'
