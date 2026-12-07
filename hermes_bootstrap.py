@@ -629,4 +629,8 @@ if not _pm_repair:
             print(f"hermes: {exc}; run `hermes pm repair`", file=sys.stderr)
             raise SystemExit(unbootable_launch_exit_code(_root)) from None
 install_happy_eyeballs_socket_connect()
+from hermes_cli.newer_home_guard import refuse_newer_home  # after activation: it reads YAML
+
+# Before the scratch export writes into the home; a `-p` home is checked once main resolves it.
+refuse_newer_home(sys.argv[1:], before_profile_override=True)
 export_scratch_tmp_env()
