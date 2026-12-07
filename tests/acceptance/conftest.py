@@ -3,6 +3,7 @@
 pytest-bdd registers step definitions in the module that imports them, hence the star imports.
 """
 
+from tests.acceptance.steps.context_budget import *
 from tests.acceptance.steps.homes import *
 from tests.acceptance.steps.scope import *
 from tests.acceptance.steps.session_start import *
