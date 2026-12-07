@@ -1513,9 +1513,9 @@ _HERMES_ARGV_MARKERS = ("hermes_cli.main", "hermes-gateway", "tui_gateway")
 # `findOnPath('hermes')`) spawns the shim by handing the interpreter its path — then the
 # OS-reported argv[0] is the interpreter, not "hermes".
 _PYTHON_INTERPRETER_RE = re.compile(r"^python[\d.]*w?(\.exe)?$")
-# Console-script entry points this project ships (pyproject.toml [project.scripts]).
-# argv[1] is matched against exact names, not ``startswith("hermes")``: with a bare
-# interpreter argv[0], argv[1] can be ANY user script ("hermes-notes.py").
+# Console scripts this project ships (pyproject [project.scripts]) and the retired ``hermes-acp``, still
+# running if started before the update. argv[1] is matched against exact names, not ``startswith("hermes")``:
+# with a bare interpreter argv[0], argv[1] can be ANY user script ("hermes-notes.py").
 _HERMES_CONSOLE_SCRIPT_NAMES = frozenset({"hermes", "hermes-agent", "hermes-acp"})
 
 

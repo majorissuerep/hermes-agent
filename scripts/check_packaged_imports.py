@@ -3,8 +3,8 @@
 
 Root single-file modules reach the wheel through ``setup.py::_root_py_modules``; packages reach
 it only through ``[tool.setuptools.packages.find] include`` in ``pyproject.toml``. A module
-turned into a folder (``toolsets.py`` -> ``toolsets/``, ``acp_adapter/server.py`` ->
-``acp_adapter/server/``) leaves the first list, and unless the include patterns match the new
+turned into a folder (``toolsets.py`` -> ``toolsets/``, ``gateway/run.py`` ->
+``gateway/run/``) leaves the first list, and unless the include patterns match the new
 package, the installed wheel raises ``ModuleNotFoundError`` while a checkout keeps working.
 
 Usage: python3 scripts/check_packaged_imports.py

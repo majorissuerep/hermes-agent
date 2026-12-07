@@ -195,15 +195,15 @@ def test_known_module_prefix_does_not_launder_message_text():
     assert private_token not in repr(exceptions)
 
 
-def test_exception_check_keeps_real_classes_and_runs_no_module_code():
+def test_exception_check_keeps_real_classes_and_runs_no_module_code(monkeypatch):
     """Hermes and dependency exception classes stay named; verifying a log-derived path must not
-    import it (``acp_adapter.__main__`` starts the ACP server on import)."""
-    import acp_adapter.entry
+    import it (a module can run code on import)."""
+    import sys
     from hermes_cli.debug_summary import _exception_label
 
-    with patch.object(acp_adapter.entry, "main") as server_main:
-        assert _exception_label("acp_adapter.__main__.StartupError") == "(other)"
-    server_main.assert_not_called()
+    monkeypatch.delitem(sys.modules, "hermes_cli.uninstall", raising=False)
+    assert _exception_label("hermes_cli.uninstall.StartupError") == "(other)"
+    assert "hermes_cli.uninstall" not in sys.modules
     assert _exception_label("agent.chat_completion_helpers.ProviderStreamError") == \
         "agent.chat_completion_helpers.ProviderStreamError"
     assert _exception_label("openai.RateLimitError") == "openai.RateLimitError"

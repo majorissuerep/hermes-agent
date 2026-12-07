@@ -102,7 +102,7 @@ def test_cli_agent_commands_exit_with_the_refusal_before_startup(root, monkeypat
     monkeypatch.setitem(sys.modules, "hermes_cli.plugins", types.SimpleNamespace(
         discover_plugins=lambda: pytest.fail("plugin discovery before the refusal"),
         start_background_plugin_discovery=lambda: pytest.fail("plugin discovery before the refusal")))
-    for command, extra in ((None, {}), ("chat", {}), ("acp", {}), ("cron", {"cron_command": "tick"})):
+    for command, extra in ((None, {}), ("chat", {}), ("rl", {}), ("cron", {"cron_command": "tick"})):
         args = Namespace(accept_hooks=False, command=command, cron_command=None, gateway_command=None,
                          mcp_action=None, tui=False, yolo=False, safe_mode=False, ignore_user_config=False)
         vars(args).update(extra)

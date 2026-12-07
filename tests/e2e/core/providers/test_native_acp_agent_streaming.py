@@ -5,15 +5,12 @@ The fake agent (``tests/fakes/providers/fake_acp_agent.py``, behind the ``fake-a
 shape of a deep-reasoning tier that thinks for minutes. The contract: chunks the agent has already
 emitted reach the user's surface BEFORE the turn completes, so a long turn never looks hung.
 
-Two real surfaces, each timestamped against the fake's own clock (same host):
+The surface is the Desktop/TUI event stream (``python -m tui_gateway.entry`` over stdio), timestamped
+against the fake's own clock (same host): ``reasoning.delta`` / ``message.delta`` events carrying the
+agent's text (#120550).
 
-* the Desktop/TUI event stream (``python -m tui_gateway.entry`` over stdio): ``reasoning.delta`` /
-  ``message.delta`` events carrying the agent's text (#120550);
-* ACP composition — Hermes itself served as an ACP agent (``hermes acp``) on top of an ``external_process``
-  ACP provider: the outer client must get ``session/update`` chunks before the inner turn ends (#101507).
-
-Both are red on main (the ACP client buffers the whole response, then replays it as a stream), so
-both are ``known_gate`` cells that XFAIL only on :class:`KnownSymptom` for "no progress before the result".
+It is red on main (the ACP client buffers the whole response, then replays it as a stream), so it is a
+``known_gate`` cell that XFAILs only on :class:`KnownSymptom` for "no progress before the result".
 """
 
 from __future__ import annotations
@@ -54,8 +51,6 @@ MARKERS = (HEAD.strip(), THOUGHT, ANSWER)
 KNOWN: dict[str, tuple[str, str]] = {
     "tui_stream": (r"^tui_stream: no agent chunk reached the surface during the [\d.]+s turn",
                    "#120550 the ACP client buffers the whole turn: no reasoning/message delta reaches the UI in flight"),
-    "nested_acp": (r"^nested_acp: no agent chunk reached the surface during the [\d.]+s turn",
-                   "#101507 hermes acp over an ACP provider forwards inner ACP chunks only after the inner turn ends"),
 }
 
 
@@ -167,30 +162,14 @@ def _tui_gateway(root: Path) -> Observed:
     return _run_child([sys.executable, "-m", "tui_gateway.entry"], nh, fake, drive)
 
 
-def _nested_acp(root: Path) -> Observed:
-    nh, fake = _home(root)
-
-    def drive(rpc: _LineRpc) -> str:
-        rpc.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}}, 120)
-        sid = rpc.call("session/new", {"cwd": str(nh.project), "mcpServers": []}, 120)["sessionId"]
-        result = rpc.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "Think deeply, then answer."}]})
-        assert result.get("stopReason") == "end_turn", result
-        return "".join(_chunk_text(m) for _, m in rpc.obs.received)
-
-    return _run_child([sys.executable, "-m", "hermes_cli.main", "acp"], nh, fake, drive)
-
-
 def _chunk_text(msg: dict[str, Any]) -> str:
     params = msg.get("params") or {}
-    if msg.get("method") == "session/update":  # outer ACP surface
-        content = (params.get("update") or {}).get("content") or {}
-        return str(content.get("text") or "") if isinstance(content, dict) else ""
-    if msg.get("method") == "event" and params.get("type") in ("message.delta", "reasoning.delta"):  # TUI surface
+    if msg.get("method") == "event" and params.get("type") in ("message.delta", "reasoning.delta"):
         return str((params.get("payload") or {}).get("text") or "")
     return ""
 
 
-SURFACES: dict[str, Callable[[Path], Observed]] = {"tui_stream": _tui_gateway, "nested_acp": _nested_acp}
+SURFACES: dict[str, Callable[[Path], Observed]] = {"tui_stream": _tui_gateway}
 
 
 @pytest.fixture(scope="module")

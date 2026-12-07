@@ -170,14 +170,15 @@ async def test_discarded_lost_turn_is_closed_and_never_merged_into_the_follower_
     glue it onto the follower (consecutive-user merge): it is closed like a failed turn."""
     from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, PARTIAL_FAILED_TURN_NOTICE
     from run_agent import AIAgent
-    from tests.acp_adapter.test_failed_turn_closure import _LoopbackProvider
+    from tests.fakes.fake_llm_provider import FakeLLMServer
     monkeypatch.setenv('HERMES_DISABLE_PLUGINS', '1')
     monkeypatch.setenv('NO_PROXY', '127.0.0.1,localhost')
     store, authority, _ref, unknown, _follower = await _restarted_owner_with_unknown_head(tmp_path, monkeypatch, [])
     db = authority.persistence
     seed_messages(db, 's', {'role': 'user', 'content': 'HEAD lost in restart'})  # the lost turn's turn-start flush
     viewer = AuthorityConnection(authority, Peer(), {'user_id': 'human'})
-    provider = _LoopbackProvider()
+    provider = FakeLLMServer()
+    provider.start()
     try:
         await viewer.dispatch({'id': 1, 'method': 'session.resume', 'params': {'session_id': 's'}})
         reply = await viewer.dispatch({'id': 2, 'method': 'prompt.resolve_unknown', 'params': {
@@ -192,16 +193,15 @@ async def test_discarded_lost_turn_is_closed_and_never_merged_into_the_follower_
         # The follower's real provider request, built from the live-replay transcript.
         history = [m for m in store.load_transcript('s') if m.get('content') != 'ACK_FOLLOWER'
                    and m.get('content') != 'FOLLOWER']
-        provider.script.extend({'finish_reason': 'stop', 'content': 'ok'} for _ in range(4))
         agent = AIAgent(api_key='fixture-only', base_url=provider.base_url, provider='openai-compat',
                         model='fixture-model', max_iterations=2, enabled_toolsets=[], quiet_mode=True,
                         skip_context_files=True, skip_memory=True, save_trajectories=False, platform='cli')
         await asyncio.to_thread(agent.run_conversation, 'FOLLOWER', conversation_history=history)
-        chat = [r for r in provider.requests if 'messages' in r]
+        chat = [r['body'] for r in provider.requests if 'messages' in r['body']]
         sent = [m for m in chat[0]['messages'] if m['role'] != 'system']
         assert [m['content'] for m in sent if m['role'] == 'user'] == ['HEAD lost in restart', 'FOLLOWER'], sent
         assert sent[1] == {'role': 'assistant', 'content': PARTIAL_FAILED_TURN_NOTICE}
     finally:
-        provider.shutdown()
+        provider.stop()
         await viewer.close()
         store.close_all_db_handles()

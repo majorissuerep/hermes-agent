@@ -53,7 +53,6 @@ EXCLUDED: tuple[tuple[str, str, str], ...] = (
     ("gateway/status.py", "def _record_matches_live_gateway_pid(", IDENTITY),
     ("hermes_cli/_launchers.py", "def installation_command(", PERSISTED),
     ("hermes_cli/_launchers.py", '"hermes": ("hermes_cli.main", "main"),', PERSISTED),
-    ("hermes_cli/_launchers.py", '"hermes-acp": ("acp_adapter.entry", "main"),', PERSISTED),
     ("hermes_cli/_launchers.py", '"        from hermes_cli import _early_recovery\\n"', PERSISTED),
     ("hermes_cli/_launchers.py", '"    from hermes_cli._launchers import print_runtime_command\\n"', PERSISTED),
     ("hermes_cli/_launchers.py", '"    import hermes_bootstrap\\n"', PERSISTED),

@@ -58,7 +58,6 @@ ANCHORS: dict[str, str | tuple[str, ...]] = {
     "google": ("googleapiclient", "google.auth", "google_auth_oauthlib.flow", "google_auth_httplib2"),
     "google-chat": "google.cloud.pubsub_v1",
     "youtube": "youtube_transcript_api",
-    "acp": "acp",
     "web": "fastapi",
     "doc-extract": "anydoc",
     "documents": ("docx", "openpyxl", "pptx", "reportlab", "pypdf"),

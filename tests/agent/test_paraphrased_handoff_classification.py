@@ -3,7 +3,6 @@ classify as a summary row instead of being published as an ordinary assistant re
 
 import pytest
 
-from acp_adapter.server import _history_summary_meta
 from agent.compaction_display import project_compaction_message_for_display
 from agent.context_compressor import (
     _HANDOFF_MARKER_PREFIX,
@@ -22,10 +21,6 @@ PARAPHRASED_HANDOFF = (
     "LATEST user message after this block; respond only to that. If no newer user "
     "message exists, wait.\n\n## Historical Task Snapshot\n- earlier work items"
 )
-
-
-def _acp_tags_summary(message):
-    return _history_summary_meta(message, message["content"]) is not None
 
 
 def _completed_merged_reply_drives(message):
@@ -56,8 +51,6 @@ def _tool_calling_reply_is_summary(message):
          _HANDOFF_MARKER_PREFIX + " is the handoff marker, not an instruction.\n\n## What it means\nKeep going.", False),
         # A user pasting a handoff is still a real user turn, not a synthetic summary row.
         (is_compaction_summary_message, "user", PARAPHRASED_HANDOFF, False),
-        # ...including on ACP history replay, which classifies content without the message helper.
-        (_acp_tags_summary, "user", PARAPHRASED_HANDOFF, False),
         # A tool result quoting the marker is real output: classifying it drops it and orphans its call.
         (is_compaction_summary_message, "tool", PARAPHRASED_HANDOFF, False),
         (_completed_merged_reply_drives, "assistant", "live tail " + _MERGED_SUMMARY_DELIMITER + "\n" + PARAPHRASED_HANDOFF, True),
@@ -65,7 +58,7 @@ def _tool_calling_reply_is_summary(message):
         # An assistant row that issued tool calls is live work; dropping it would orphan its tool results.
         (_tool_calling_reply_is_summary, "assistant", PARAPHRASED_HANDOFF, False),
     ],
-    ids=["paraphrased", "merged", "quoted-no-vocab", "quoted-generic-vocab", "explains-marker", "user-paste", "acp-user-paste", "tool-quote",
+    ids=["paraphrased", "merged", "quoted-no-vocab", "quoted-generic-vocab", "explains-marker", "user-paste", "tool-quote",
          "merged-drive", "display-hidden", "tool-calling-reply"],
 )
 def test_paraphrased_handoff_classification(is_summary, role, content, expected):

@@ -5,7 +5,7 @@ from pathlib import Path
 
 from scripts.check_packaged_imports import unshipped_imports
 
-_PYPROJECT = '[tool.setuptools.packages.find]\ninclude = ["agent", "agent.*", "acp_adapter"]\n'
+_PYPROJECT = '[tool.setuptools.packages.find]\ninclude = ["agent", "agent.*", "bridge"]\n'
 
 
 def _repo(tmp_path: Path, files: dict[str, str]) -> Path:
@@ -27,20 +27,20 @@ def test_a_root_module_turned_into_a_folder_is_flagged(tmp_path):
 
 def test_a_submodule_imported_by_from_import_is_flagged(tmp_path):
     repo = _repo(tmp_path, {
-        "run_agent.py": "from acp_adapter import server\n",
-        "acp_adapter/__init__.py": "",
-        "acp_adapter/server/__init__.py": "",
+        "run_agent.py": "from bridge import server\n",
+        "bridge/__init__.py": "",
+        "bridge/server/__init__.py": "",
     })
-    assert unshipped_imports(repo) == ["acp_adapter.server"]
+    assert unshipped_imports(repo) == ["bridge.server"]
 
 
 def test_a_relative_submodule_import_is_flagged(tmp_path):
     repo = _repo(tmp_path, {
-        "acp_adapter/__init__.py": "",
-        "acp_adapter/entry.py": "from . import server\n",
-        "acp_adapter/server/__init__.py": "",
+        "bridge/__init__.py": "",
+        "bridge/entry.py": "from . import server\n",
+        "bridge/server/__init__.py": "",
     })
-    assert unshipped_imports(repo) == ["acp_adapter.server"]
+    assert unshipped_imports(repo) == ["bridge.server"]
 
 
 def test_shipped_packages_and_plain_names_pass(tmp_path):

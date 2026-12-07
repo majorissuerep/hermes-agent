@@ -74,7 +74,7 @@ TRACEBACK = "Traceback (most recent call last)"
 # requirement whose environment marker excludes this platform) — the table is re-validated
 # against pyproject.toml, so it cannot be used to hide a missing core dependency.
 _OPTIONAL_IMPORTS = {
-    "acp": "agent-client-protocol", "aiohttp_socks": "aiohttp-socks",
+    "aiohttp_socks": "aiohttp-socks",
     "aiosqlite": "aiosqlite", "anthropic": "anthropic",
     "asyncpg": "asyncpg", "azure": "azure-identity", "boto3": "boto3", "botocore": "boto3",
     "brotlicffi": "brotlicffi", "daytona": "daytona",
@@ -482,7 +482,7 @@ def test_every_shipped_module_imports_from_a_clean_first_party_graph(tmp_path):
     ids = [e["id"] for e in entries]
     # Non-vacuous: the list really is the packaging config (every root module, every package).
     assert len(ids) == len(set(ids)), "duplicate module ids in the enumeration"
-    entry_points = ("hermes_cli.main", "run_agent", "gateway.run", "tui_gateway.entry", "acp_adapter.entry")
+    entry_points = ("hermes_cli.main", "run_agent", "gateway.run", "tui_gateway.entry")
     assert {current_module(name) for name in entry_points} <= set(ids)
     find_tops = {p.split(".")[0] for p in PYPROJECT["tool"]["setuptools"]["packages"]["find"]["include"]}
     covered_tops = {i.split(".")[0] if not i.endswith(".py") else i.split("/")[0] for i in ids}
@@ -647,8 +647,6 @@ _ENTRIES = {
     "module-interactive-cli": Entry("module", (), frozenset({0}), tty=True),
     "hermes-version": Entry("hermes", ("--version",), frozenset({0}), prints_version=True),
     "hermes-help": Entry("hermes", ("--help",), frozenset({0})),
-    "hermes-acp-version": Entry("hermes-acp", ("--version",), frozenset({0}), prints_version=True),
-    "hermes-acp-help": Entry("hermes-acp", ("--help",), frozenset({0})),
     "hermes-agent-help": Entry("hermes-agent", ("--help",), frozenset({0})),
 }
 

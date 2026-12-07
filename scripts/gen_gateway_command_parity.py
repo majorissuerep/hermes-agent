@@ -4,11 +4,10 @@
 For every ``COMMAND_REGISTRY`` command it records what each local client does with it on the
 shared gateway -- the classic CLI (main's ``HermesCLI`` dispatch table, ``cli.py``), Ink
 (``ui-tui/src/app/slash/commands/*.ts``), Desktop (``apps/desktop/src/lib/desktop-slash-commands.ts``
-+ the registry's ``desktop=`` dump), ACP (``acp_adapter/gateway_commands.py``) -- and the
-gateway's own ``slash.exec`` verdict for a local session (``gateway/session_commands.py``).
-Every column is derived from source, so a verdict that changes without a regenerated table
-fails ``tests/hermes_cli/test_gateway_command_parity.py``. ``--check`` writes nothing and exits 1
-on drift.
++ the registry's ``desktop=`` dump) -- and the gateway's own ``slash.exec`` verdict for a local
+session (``gateway/session_commands.py``). Every column is derived from source, so a verdict that
+changes without a regenerated table fails ``tests/hermes_cli/test_gateway_command_parity.py``.
+``--check`` writes nothing and exits 1 on drift.
 """
 
 from __future__ import annotations
@@ -94,15 +93,6 @@ def classic_cell(cmd):
     if entry is None:
         return "messaging-only: unknown command" if cmd.gateway_only else "unknown command"
     return f"HermesCLI.{entry[0]}"
-
-
-def acp_cell(name, gateway):
-    """ACP's own route (``acp_adapter.gateway_commands.ROUTES``, the table its dispatch reads), else
-    the owner's ``slash.exec`` answer, its refusal shown as the reply."""
-    from acp_adapter.gateway_commands import ROUTES
-    if name in ROUTES:
-        return ROUTES[name][0]
-    return "slash.exec" if gateway != "refused" else "slash.exec: refused"
 
 
 def _ink_commands():
@@ -219,7 +209,7 @@ description: What each local client does with every slash command on the shared 
 
 # Gateway command parity (local sessions)
 
-Every local client (classic CLI, Ink TUI, Desktop, ACP) attaches to the one gateway that owns
+Every local client (classic CLI, Ink TUI, Desktop) attaches to the one gateway that owns
 the session. A slash command either runs in the client against a canonical verb
 (`session.mutate`, `session.create`, `prompt.receipt`, ...), or goes to the owner as
 `slash.exec`, where `gateway/session_commands.py` runs only the reviewed reads below and refuses
@@ -245,8 +235,8 @@ def render() -> str:
     from hermes_cli.commands import COMMAND_REGISTRY
     served = _served_methods()
     ink, specs = _ink_commands(), _desktop_specs()
-    rows = ["| Command | Gateway (`slash.exec`) | Classic CLI | Ink | Desktop | ACP | Notes |",
-            "|---|---|---|---|---|---|---|"]
+    rows = ["| Command | Gateway (`slash.exec`) | Classic CLI | Ink | Desktop | Notes |",
+            "|---|---|---|---|---|---|"]
     counts = {}
     for cmd in sorted(COMMAND_REGISTRY, key=lambda c: c.name):
         gateway = gateway_cell(cmd.name)
@@ -254,7 +244,7 @@ def render() -> str:
         aliases = f" ({', '.join('/' + a for a in cmd.aliases)})" if cmd.aliases else ""
         cells = [f"`/{cmd.name}`{aliases}", gateway, classic_cell(cmd),
                  ink_cell(cmd, gateway, ink, served), desktop_cell(cmd, gateway, specs, served),
-                 acp_cell(cmd.name, gateway), port_note(cmd)]
+                 port_note(cmd)]
         rows.append("| " + " | ".join(cell.replace("|", "\\|") for cell in cells) + " |")
     summary = ", ".join(f"{count} {kind}" for kind, count in sorted(counts.items()))
     return HEADER + f"{len(COMMAND_REGISTRY)} registry commands: {summary}.\n\n" + "\n".join(rows) + "\n"

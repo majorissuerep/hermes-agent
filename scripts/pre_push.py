@@ -62,7 +62,6 @@ _FOOTGUN_ROOTS = (
     "agent",
     "plugins",
     "scripts",
-    "acp_adapter",
 )
 # Blocking checks in scripts/check that the fast pre-push path covers (scoped or trigger-gated).
 # Any check in scripts/check outside this set (e.g. `ty`) is reported via `not run: ...`.

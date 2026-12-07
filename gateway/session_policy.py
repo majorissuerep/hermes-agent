@@ -126,7 +126,7 @@ def _refuse(field, detail=None):
     raise AuthorityRefusal('invalid_params', field=field, detail=detail)
 
 
-# ``acp_adapter/edit_approval.py``'s AUTO_APPROVE_* values, in main's ACP mode order.
+# Main's ACP edit approval modes, kept so stored ACP policies still restore.
 EDIT_APPROVAL_POLICIES = ('ask', 'workspace_session', 'session')
 
 
@@ -1170,9 +1170,8 @@ def restore_policy(data):
         terminal = json.loads(policy.terminal_json)
         if terminal_uses_host_cwd(terminal) and terminal.get('TERMINAL_CWD') != policy.cwd:
             raise _policy_refused('terminal_json', 'TERMINAL_CWD does not match the stored cwd')
-        # Consumers key on the creation label (``editor_scope`` installs the ACP edit approver only for
-        # ``acp``; local-interactive approval reads cli/tui/gui/acp), so a peer-refreshed ``local``
-        # receipt runs under the label its platform says it was created with.
+        # Consumers key on the creation label (local-interactive approval reads cli/tui/gui/acp), so a
+        # peer-refreshed ``local`` receipt runs under the label its platform says it was created with.
         source = _LABEL_FOR_PLATFORM[policy.platform] if policy.source == 'local' else policy.source
         return replace(policy, source=source, toolsets=tuple(policy.toolsets))
     except AuthorityRefusal:
@@ -1365,7 +1364,6 @@ def policy_scope(policy, *, authority=None, home=None):
     owner = home if home is not None else getattr(authority, 'profile_id', None)
     terminal_token = bind_terminal_policy(terminal, profile_home=owner)
     policy_token = _ACTIVE_POLICY.set(active)
-    from gateway.session_local_editor import editor_scope
     try:
         from agent.auxiliary_task_config import session_auxiliary_scope
         from gateway.session_local_mcp import editor_mcp_scope
@@ -1373,8 +1371,7 @@ def policy_scope(policy, *, authority=None, home=None):
         # session never reads the profile: its side tasks use its own saved section (code defaults only).
         aux_scope = (session_auxiliary_scope(policy.config(authority, secrets=False).get('auxiliary'))
                      if policy.ignore_user_config else contextlib.nullcontext())
-        with (editor_scope(policy), editor_mcp_scope(authority, policy), aux_scope,
-              policy.client_env_scope()):
+        with editor_mcp_scope(authority, policy), aux_scope, policy.client_env_scope():
             yield
     finally:
         _ACTIVE_POLICY.reset(policy_token)

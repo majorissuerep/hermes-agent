@@ -822,10 +822,10 @@ class TestDeleteProfile:
         assert pids == []
 
     def test_backend_scan_matches_all_known_console_script_shims(self, profile_env, monkeypatch):
-        """The other two real console-script entry points (hermes-agent,
-        hermes-acp -- see pyproject.toml [project.scripts]) must also be
-        recognized via the shebang-exec path, not just the primary "hermes"
-        shim.
+        """The other console-script entry point (hermes-agent, see pyproject.toml
+        [project.scripts]) and the retired hermes-acp, which an editor server started
+        before the update still runs as, must also be recognized via the
+        shebang-exec path, not just the primary "hermes" shim.
         """
         create_profile("coder", no_alias=True)
         profile_dir = get_profile_dir("coder")

@@ -75,7 +75,7 @@ def test_plain_chat_leaves_plugin_discovery_to_the_gateway(monkeypatch):
     assert calls == []
 
 
-def test_plugin_discovery_runs_for_acp(monkeypatch):
+def test_plugin_discovery_runs_for_an_in_process_agent_command(monkeypatch):
     calls = _install_discover_spy(monkeypatch)
-    main_mod._prepare_agent_startup(_args(tui=False, command="acp"))
+    main_mod._prepare_agent_startup(_args(tui=False, command="rl"))
     assert calls == ["discover"]

@@ -129,7 +129,7 @@ cfg = tomllib.load(open(root / "pyproject.toml", "rb"))
 tops = [p for p in cfg["tool"]["setuptools"]["packages"]["find"]["include"] if "*" not in p]
 # Import name -> the optional extra that ships it. Only these may be absent from a HEAD-added
 # module's imports; any other missing module (a core dependency, a typo) is a real failure.
-OPTIONAL_SDKS = {"acp": "acp"}
+OPTIONAL_SDKS = {}
 extras = cfg["project"].get("optional-dependencies", {})
 assert set(OPTIONAL_SDKS.values()) <= set(extras), f"stale OPTIONAL_SDKS extras: {OPTIONAL_SDKS}"
 added = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "--diff-filter=A", base, "HEAD", "--",

@@ -50,24 +50,6 @@ def _seed(home, session_id, source, **fields):
         seed_messages(db, session_id, {"role": "user", "content": "hello"})
 
 
-@pytest.mark.asyncio
-async def test_the_editor_lists_and_attaches_through_the_profile(monkeypatch, store_elsewhere):
-    from acp_adapter import gateway_session_meta
-    from acp_adapter.gateway_server import GatewayACPAgent
-    home = _home()
-    _seed(home, "s", "acp", cwd=str(home))
-
-    async def no_options(*args):
-        return []
-    monkeypatch.setattr(gateway_session_meta, "model_state", lambda info: None)
-    monkeypatch.setattr(gateway_session_meta, "session_config_options", no_options)
-    agent = GatewayACPAgent()
-    listed = await agent.list_sessions(cwd=str(home))
-    assert [row.session_id for row in listed.sessions] == ["s"]
-    fields = await agent._session_fields("s", {}, "editor")
-    assert fields["field_meta"]["hermes"]["sessionProvenance"]
-
-
 def test_a_wake_finds_the_session_in_its_profiles_store(tmp_path, store_elsewhere):
     from types import SimpleNamespace
     from gateway.wake import session_owned_by_profile

@@ -27,7 +27,7 @@ def test_launchers_forward_arguments_and_export_payload_environment(tmp_path):
         encoding="utf-8",
     )
     (tmp_path / "json.py").write_text("raise RuntimeError('cwd shadowed stdlib')\n", encoding="utf-8")
-    entries = {name: "capture_entry:main" for name in ("hermes", "hermes-agent", "hermes-acp")}
+    entries = {name: "capture_entry:main" for name in ("hermes", "hermes-agent")}
     write_launchers(payload, entries, python="venv/bin/python", repo="app",
                     site="venv/lib/python3.14/site-packages", target="linux-arm64-bionic")
     bin_dir = tmp_path / "prefix/bin"

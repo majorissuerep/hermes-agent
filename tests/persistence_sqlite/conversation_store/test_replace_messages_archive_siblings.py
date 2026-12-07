@@ -5,10 +5,10 @@ in-place-compaction rows because ``rewrite_transcript`` defaulted to a
 destructive full ``replace_messages``.  The same class existed at two more
 sites, fixed here:
 
-- ``acp_adapter/session.py`` ``_persist`` (non-owned-agent branch): probed
+- The former ACP session store's persist fallback: probed
   ``has_archived_messages`` and FAILED OPEN into the destructive replace on
   any probe error (and could race a concurrent ``archive_and_compact``).
-  Now passes ``active_only=True`` unconditionally.
+  The active-only replace it moved to is pinned below.
 - ``tui_gateway/methods_prompt.py`` edit/regenerate truncation: bare
   ``replace_messages`` deleted the archived transcript on every
   edit/regenerate of a compacted session.  Now ``active_only=True``.
@@ -66,15 +66,14 @@ def _archived_count(db, session_id: str) -> int:
     )
 
 
-class TestAcpPersistPreservesArchives:
-    def test_persist_nonowned_branch_keeps_archived_rows(self, state_db):
-        """The ACP _persist fallback replace must not delete archived rows."""
-        sid = "acp-compacted"
+class TestActiveOnlyReplacePreservesArchives:
+    def test_active_only_replace_keeps_archived_rows(self, state_db):
+        """An unconditional active-only replace must not delete archived rows."""
+        sid = "compacted"
         _seed_compacted_session(state_db, sid)
         assert _archived_count(state_db, sid) == 4
 
-        # Drive the exact replace the non-owned-agent branch of _persist now
-        # performs (active_only=True unconditionally, no probe).
+        # active_only=True unconditionally, no probe.
         new_history = [
             {"role": "user", "content": "rewritten"},
             {"role": "assistant", "content": "rewritten answer"},
@@ -93,7 +92,7 @@ class TestAcpPersistPreservesArchives:
         """On a never-compacted session active_only=True must behave exactly
         like the historical full replace (the safety claim the unconditional
         switch rests on)."""
-        sid = "acp-fresh"
+        sid = "fresh"
         create_session(state_db, sid, "test")
         append_messages_batch(
             state_db,

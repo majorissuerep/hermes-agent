@@ -35,7 +35,7 @@ METRIC_FIX = {
     "NESTING": "return early, or extract the inner block into a helper",
     "FILE_LINES": "offset the growth in the same PR: turn `<stem>.py` into a `<stem>/` package and"
     " move an existing function or class into a topic module there (moved code keeps its cap)."
-    " A root or `acp_adapter/` module's new package joins pyproject's `packages.find` include, or"
+    " A root module's new package joins pyproject's `packages.find` include, or"
     " the wheel drops it. A test file splits into `tests/<area>/<stem>/test_<topic>.py` files"
     " (with `__init__.py`). Flat siblings, tools and facades: root AGENTS.md § Packages and"
     " Python shape",
