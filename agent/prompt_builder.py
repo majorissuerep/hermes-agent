@@ -1207,12 +1207,14 @@ def _label_visible_entries(visible_entries: list[dict], skills_by_category: dict
 
 
 # The index is resent on every request; a row's description says what the skill is for, the body says how.
+# This is the stock width; a profile that widens skills.index_desc_limit gets the width it chose.
 _INDEX_DESCRIPTION_CHARS = 36
 
 
 def _index_description(description: str) -> str:
-    text = " ".join(description.split())
-    return text if len(text) <= _INDEX_DESCRIPTION_CHARS else text[:_INDEX_DESCRIPTION_CHARS - 1].rstrip() + "…"
+    configured = get_skill_desc_limit()
+    limit = _INDEX_DESCRIPTION_CHARS if configured == SKILL_PROMPT_DESC_LIMIT else configured
+    return clip_skill_description(" ".join(description.split()), limit=limit)
 
 
 def _render_skills_index(
