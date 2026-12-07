@@ -155,7 +155,9 @@ def test_ordinary_daemon_keeps_control_auth_and_loop_witness(tmp_path, layout):
                 print(json.dumps(receipt))
                 assert payload['loop_tick_socket'] is True, receipt
                 port = payload['loop_tick_tcp_port']
-                address = ('127.0.0.1', port) if port else str(get_loop_tick_socket_path(home, process.pid))
+                # The daemon publishes where its witness listens: a long home's short temp path depends on
+                # the daemon's own TMPDIR/XDG_RUNTIME_DIR, not this process's.
+                address = ('127.0.0.1', port) if port else payload['loop_tick_socket_path']
                 with socket.socket(socket.AF_INET if port else socket.AF_UNIX) as peer:
                     peer.settimeout(2)
                     peer.connect(address)
