@@ -35,6 +35,8 @@ class Home:
 class Build:
     name: str
     source: Path
+    # The interpreter whose environment holds this build's dependencies (an old fork build needs its own).
+    python: str = sys.executable
 
     def environment(self, home: Home) -> dict[str, str]:
         # A fresh environment: no session bus or runtime dir, so nothing reaches the
@@ -55,7 +57,7 @@ class Build:
         }
 
     def command(self, *args: str) -> list[str]:
-        return [sys.executable, "-m", "hermes_cli.main", *args]
+        return [self.python, "-m", "hermes_cli.main", *args]
 
     def run(self, home: Home, *args: str, timeout: float = 60.0, stdin: str = "") -> Outcome:
         """Run ``hermes *args``; past *timeout* the whole process tree is killed and reaped."""
@@ -112,8 +114,8 @@ def latest_release_tag() -> str:
     return tags[0]
 
 
-def default_package(tag: str, cache: Path) -> Build:
-    """Export the default package at release *tag* into *cache* once and return it."""
+def default_package(tag: str, cache: Path, *, python: str = sys.executable, name: str = "") -> Build:
+    """Export the tree at *tag* (a default-package release, or any build) into *cache* once and return it."""
     target = cache / tag
     if not (target / "hermes_cli" / "main.py").is_file():
         target.mkdir(parents=True, exist_ok=True)
@@ -125,4 +127,4 @@ def default_package(tag: str, cache: Path) -> Build:
         with tarfile.open(archive) as tar:
             tar.extractall(target, filter="data")
         archive.unlink()
-    return Build(f"default package {tag}", target)
+    return Build(name or f"default package {tag}", target, python)

@@ -95,6 +95,14 @@ class TerminalSession:
             raise TimeoutError(f"the session never became ready for input:\n{self.screen[-3000:]}")
         self.settle(quiet=1.0, timeout=30)
 
+    def wait_exit(self, timeout: float) -> int | None:
+        """Read until the process exits; its exit code, or None if it is still running at *timeout*."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and self._process.poll() is None:
+            self._pump(0.2)
+        self._pump(0.2)
+        return self._process.poll()
+
     def type_line(self, text: str) -> None:
         os.write(self._primary, text.encode() + b"\r")
 

@@ -131,7 +131,10 @@ class FakeLLMServer:
         api_key: str | list[str] | tuple[str, ...] | frozenset[str] | None = None,
         record_get: bool = False,
         prompt_tokens_fn: Callable[[dict[str, Any]], int] | None = None,
+        port: int = 0,
     ) -> None:
+        # A fixed port, for homes whose encrypted config names this endpoint (a committed fixture).
+        self.requested_port = port
         self._script: list[Response] = list(script) if isinstance(script, list) else []
         self._responder: Responder | None = script if callable(script) else None
         self.default_text = default_text
@@ -164,7 +167,7 @@ class FakeLLMServer:
         self.stop()
 
     def start(self) -> None:
-        server = ThreadingHTTPServer(("127.0.0.1", 0), _handler_for(self))
+        server = ThreadingHTTPServer(("127.0.0.1", self.requested_port), _handler_for(self))
         server.daemon_threads = True
         self._server = server
         self._thread = threading.Thread(target=server.serve_forever, name="fake-llm", daemon=True)

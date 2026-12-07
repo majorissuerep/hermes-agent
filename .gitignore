@@ -127,6 +127,8 @@ apps/desktop/electron/**/*.d.ts
 /sqlite_leak_fix.png
 /*.png.bak
 *.tar.gz
+# Committed acceptance fixtures (homes made by real older builds).
+!tests/acceptance/fixtures/*.tar.gz
 *.tgz
 apps/shared/src/**/*.js
 apps/shared/src/**/*.js.map
