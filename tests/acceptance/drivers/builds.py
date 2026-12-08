@@ -100,6 +100,19 @@ def _kill_tree(pid: int) -> None:
     psutil.wait_procs(tree, timeout=10)
 
 
+def home_processes(home: Home) -> list[psutil.Process]:
+    """Every live process working on *home* (its environment names the home): the build a scenario
+    started and whatever that build left running, such as its on-demand runtime."""
+    found = []
+    for proc in psutil.process_iter():
+        try:
+            if proc.environ().get("HERMES_HOME") == str(home.path):
+                found.append(proc)
+        except (psutil.Error, OSError):
+            continue
+    return found
+
+
 def this_build() -> Build:
     return Build("this build", REPO_ROOT)
 

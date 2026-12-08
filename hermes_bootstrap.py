@@ -633,4 +633,9 @@ from hermes_cli.newer_home_guard import refuse_newer_home  # after activation: i
 
 # Before the scratch export writes into the home; a `-p` home is checked once main resolves it.
 refuse_newer_home(sys.argv[1:], before_profile_override=True)
-export_scratch_tmp_env()
+from hermes_constants import get_hermes_home
+from hermes_security.detect import HomeEncryption, home_encryption  # crypto-free
+
+# An encrypted home is not written before main's gate unlocks it; main exports the scratch dir then.
+if home_encryption(get_hermes_home()) is HomeEncryption.PLAIN:
+    export_scratch_tmp_env()

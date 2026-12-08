@@ -1,0 +1,10 @@
+from pytest_bdd import scenario
+
+from tests.acceptance.drivers.builds import REPO_ROOT
+
+FEATURE = str(REPO_ROOT / "acceptance" / "features" / "vault_essentials.feature")
+
+
+@scenario(FEATURE, "a home with lost keys fails closed")
+def test_a_home_with_lost_keys_fails_closed():
+    pass

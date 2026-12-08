@@ -17,10 +17,13 @@ EXIT_NEWER_HOME = 3
 
 def _stamp(config: Path) -> int | None:
     """The ``_config_version`` a config file carries, read without loading the full config stack."""
+    from hermes_security.errors import VaultError
+    from hermes_security.io import read_text
+
     try:
-        text = config.read_text(encoding="utf-8-sig")
-    except (FileNotFoundError, UnicodeDecodeError):
-        return None
+        text = read_text(config, encoding="utf-8-sig")
+    except (FileNotFoundError, UnicodeDecodeError, VaultError):
+        return None  # sealed: checked again once the startup gate has unlocked it (or refused it)
     from ruamel.yaml import YAML
     from ruamel.yaml.error import YAMLError
 

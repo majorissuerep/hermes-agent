@@ -29,15 +29,24 @@ def plain(text: str) -> str:
 
 
 class TerminalSession:
-    def __init__(self, build: Build, home: Home, *args: str) -> None:
+    """``hermes *args`` typed at a terminal. With *stdout_to_file*, its standard output goes to a
+    file instead (``hermes chat -q ... > answer.txt``): prompts and errors still reach the screen."""
+
+    def __init__(self, build: Build, home: Home, *args: str, stdout_to_file: bool = False) -> None:
         self._primary, replica = os.openpty()
         os.set_blocking(self._primary, False)
         env = build.environment(home) | {"COLUMNS": "120", "LINES": "40"}
         env.pop("NO_COLOR", None)
-        self._process = subprocess.Popen(
-            build.command(*args), cwd=home.user_home, env=env,
-            stdin=replica, stdout=replica, stderr=replica, start_new_session=True, close_fds=True,
-        )
+        self._stdout_file = home.user_home / "terminal-stdout.txt" if stdout_to_file else None
+        stdout = open(self._stdout_file, "wb") if self._stdout_file else replica
+        try:
+            self._process = subprocess.Popen(
+                build.command(*args), cwd=home.user_home, env=env,
+                stdin=replica, stdout=stdout, stderr=replica, start_new_session=True, close_fds=True,
+            )
+        finally:
+            if self._stdout_file:
+                stdout.close()
         os.close(replica)
         self._transcript = home.user_home / "terminal-transcript.txt"
         self._raw = bytearray()
@@ -49,6 +58,13 @@ class TerminalSession:
     @property
     def screen(self) -> str:
         return plain(self._raw.decode("utf-8", "replace"))
+
+    @property
+    def stdout(self) -> str:
+        """What went to the standard output file (empty unless *stdout_to_file*)."""
+        if self._stdout_file is None or not self._stdout_file.is_file():
+            return ""
+        return self._stdout_file.read_text(encoding="utf-8", errors="replace")
 
     def _pump(self, wait: float) -> None:
         ready, _, _ = select.select([self._primary], [], [], wait)

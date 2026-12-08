@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import tarfile
 from pathlib import Path
 
 from pytest_bdd import given, parsers, then, when
 
-from tests.acceptance.drivers.builds import Home
+from tests.acceptance.drivers.builds import Home, home_processes
 from tests.acceptance.steps.compatibility import home_bytes
 from tests.acceptance.steps.unlock import unlocked_run
 from tests.acceptance.steps.world import World
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text
+from tests.waiting import wait_until
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 _ENVELOPE = b"HRMVAULT\0"
@@ -29,10 +31,24 @@ def _manifest(build: str) -> dict:
     return json.loads(_fixture(build, ".json").read_text(encoding="utf-8"))
 
 
+# Scenarios of other features run in parallel processes and serve the same fixture port: the port
+# itself is their mutex, so a scenario waits its turn (they take seconds, not minutes).
+_PORT_WAIT_S = 900
+
+
 def _serve_fixture_model(world: World, port: int) -> None:
     """The fixture's encrypted config names this port, so the fake provider must answer there."""
-    server = FakeLLMServer(prompt_tokens_fn=lambda body: len(json.dumps(body)) // 4, port=port)
-    server.start()
+    def started() -> FakeLLMServer | None:
+        server = FakeLLMServer(prompt_tokens_fn=lambda body: len(json.dumps(body)) // 4, port=port)
+        try:
+            server.start()
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
+            return None
+        return server
+
+    server = wait_until(started, timeout=_PORT_WAIT_S, interval=0.5, what=f"the fixture's model port {port}")
     world.cleanups.append(server.stop)
     world.model = server
 
@@ -49,6 +65,13 @@ def old_fork_home(world: World, build: str, passphrase: str) -> None:
     world.snapshots.update(manifest=manifest, home_bytes=home_bytes(home), session_id=manifest["session_id"],
                            **{"earlier answer": f"Billing refactor planned: {manifest['session']}"})
     _serve_fixture_model(world, manifest["provider_port"])
+    world.cleanups.append(lambda: _quit_runtime(world))
+
+
+def _quit_runtime(world: World) -> None:
+    """The user stops the runtime a scenario left serving the home (it would idle on otherwise)."""
+    if home_processes(world.home):
+        unlocked_run(world, world.snapshots["manifest"]["passphrase"], "gateway", "stop", timeout=120)
 
 
 @given(parsers.parse('in that home a session "{session}" and a memory "{memory}"'))

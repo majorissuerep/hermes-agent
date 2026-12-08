@@ -258,7 +258,7 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
-from hermes_cli import newer_home_guard, out_of_scope
+from hermes_cli import encrypted_home_gate, out_of_scope
 from hermes_cli.main_ignored_config import run_command
 from hermes_cli.main_resume_args import apply_in_dir as _apply_in_dir
 from hermes_cli.subcommands.cron import build_cron_parser
@@ -499,7 +499,7 @@ if __name__ == "__main__" and getattr(sys.modules.get("__main__"), "__file__", N
     # override on the stripped argv, and `--profile default` would fall to the sticky profile.
     sys.modules.setdefault("hermes_cli.main", sys.modules["__main__"])
 _apply_profile_override()
-newer_home_guard.refuse_newer_home(sys.argv[1:])  # the home is known now; nothing has written into it yet
+encrypted_home_gate.open_home(sys.argv[1:])  # the home is known now; nothing has written into it yet
 # ``-p``/active_profile re-homed the process after hermes_bootstrap ran: re-point the temp vars
 # at THIS home's scratch dir (a user-set TMPDIR is still left alone).
 try:
