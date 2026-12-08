@@ -185,24 +185,25 @@ def qualify_platform(report: Report, image: str, inputs: dict, model: FakeLLMSer
             container.remove()
 
 
-def old_fork_update(report: Report, commit: str, work: Path) -> None:
-    """Updating an old fork install through its own updater: ``scripts/e2e/old_fork_update.py`` when
-    this checkout has it, else a "not run" check (never a passing one)."""
+def old_fork_update(report: Report, repo: Path, commit: str, work: Path) -> None:
+    """Updating an old fork install through its own updater: ``scripts/e2e/old_fork_update.py`` (it runs
+    on this host and prints one JSON object whose ``ok`` is its verdict) when this checkout has it, else
+    a "not run" check (never a passing one)."""
     if not _UPDATE_SCRIPT.is_file():
         report.add_check("update from an old fork install through its own updater", "linux", None,
                          reason=f"{_UPDATE_SCRIPT.relative_to(REPO)} is not in this checkout")
         return
     for mode in ("--encrypted", "--plain"):
         done = subprocess.run([sys.executable, str(_UPDATE_SCRIPT), "--old", OLD_FORK_BUILD, "--candidate", commit,
-                               mode, "--work", str(work / f"old-fork-update{mode.replace('--', '-')}")],
+                               "--repo", str(repo), mode, "--work", str(work / f"old-fork-update{mode.replace('--', '-')}")],
                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=7200,
                               stdin=subprocess.DEVNULL, cwd=REPO, check=False)
         try:
             outcome = json.loads(done.stdout)
         except json.JSONDecodeError:
             outcome = {"stdout": done.stdout[-2000:], "stderr": done.stderr[-2000:]}
-        passed = done.returncode == 0 and outcome.get("status") == "passed"
-        report.add_check(f"update from an old fork install through its own updater ({mode[2:]})", "linux",
+        passed = done.returncode == 0 and outcome.get("ok") is True
+        report.add_check(f"update from an old fork install through its own updater ({mode[2:]})", "linux (this host)",
                          {"passed": passed, "detail": outcome})
 
 
@@ -252,7 +253,7 @@ def qualify(args: argparse.Namespace) -> Report:
         if f"linux/{image}" not in report.platforms:
             _not_tried(report, f"linux/{image}", "not tried in this run")
     _not_tried(report, "macos", _MACOS_REASON if "macos" in platforms else "not requested in this run")
-    old_fork_update(report, commit, work)
+    old_fork_update(report, repo, commit, work)
     return report
 
 
