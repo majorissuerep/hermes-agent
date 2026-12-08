@@ -10,13 +10,13 @@ from pytest_bdd import given, then, when
 from ruamel.yaml import YAML
 
 from tests.acceptance.drivers.builds import REPO_ROOT, Home, default_package, latest_release_tag
+from tests.acceptance.drivers.origin_homes import OLD_FORK_BUILD, fixture_manifest
 from tests.acceptance.steps.compatibility import home_bytes
 from tests.acceptance.steps.encrypted_homes import old_fork_home
 from tests.acceptance.steps.unlock import run_fork
 from tests.acceptance.steps.world import World
 from tests.fakes.fake_llm_provider import Text, write_hermes_home
 
-_FORK_BUILD = "395a0c5af1"
 _COLLIDING_VERSION = 52
 # A setting the default package's step 52 moves from .env into config.yaml, chosen by the user after
 # that step ran: a home that ran step 52 a second time would have it moved.
@@ -69,11 +69,9 @@ def _run_package(world: World, package, *args: str) -> None:
 
 @given("a fork home whose settings are stamped as version 52 by the old fork")
 def fork_home_at_52(world: World) -> None:
-    from tests.acceptance.steps.encrypted_homes import _manifest
-
-    manifest = _manifest(_FORK_BUILD)
+    manifest = fixture_manifest(OLD_FORK_BUILD)
     assert manifest["settings_version"] == _COLLIDING_VERSION, "the fixture's settings carry another stamp"
-    old_fork_home(world, _FORK_BUILD, manifest["passphrase"])
+    old_fork_home(world, OLD_FORK_BUILD, manifest["passphrase"])
     world.snapshots["passphrase"] = manifest["passphrase"]
     world.snapshots["user settings"] = {
         "model.provider": "custom", "model.base_url": f"http://127.0.0.1:{manifest['provider_port']}/v1",
