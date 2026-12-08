@@ -3473,18 +3473,18 @@ def _wait_for_external_cron_worker(
 def _launch_external_cron_worker(job: dict) -> bool:
     """Launch *job* outside the managed gateway process when required.
 
-    Returns ``False`` outside a managed systemd gateway (in-process path).  In
-    managed topology the job always goes to an external worker with the #101940
-    ownership handoff: in a transient user scope, or — when no user D-Bus
-    session exists and ``cron.require_restart_safe_scope`` is false — as a
-    direct subprocess (process separation kept, cgroup isolation lost).
-
+    Returns ``False`` outside a managed systemd gateway (in-process path), and in an encrypted home:
+    the worker's payload file would be plaintext and the worker holds no key. In managed topology
+    the job goes to an external worker with the #101940 ownership handoff: in a transient user scope,
+    or, with no user D-Bus session and ``cron.require_restart_safe_scope`` false, as a direct subprocess.
     A fire routed to a profile other than the process's own is multiplexed at THIS boundary too.
-    ``run_one_job`` switches the context on in ``_install_fire_secret_scope``, which runs AFTER
-    this handoff, so a routed desktop fire on the managed path serialized ``multiplex_active=False``
-    and built the worker environment with the launch profile's residue and no scrub (review on
-    f5f88d5058). Enable it for exactly this span; the worker then re-establishes it from the payload.
-    """
+    ``run_one_job`` switches the context on in ``_install_fire_secret_scope``, which runs AFTER this
+    handoff, so a routed desktop fire on the managed path serialized ``multiplex_active=False`` and built
+    the worker env with the launch profile's residue and no scrub (review on f5f88d5058). Enable it for
+    exactly this span; the worker then re-establishes it from the payload."""
+    from hermes_security.detect import vault_home
+    if vault_home(_get_hermes_home()) is not None:
+        return False
     execution_id = str(job["execution_id"])
     job_id = str(job["id"])
     handoff_dir = _get_hermes_home() / "cron" / "external-workers"

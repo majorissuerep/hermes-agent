@@ -529,6 +529,8 @@ def _launch_tui(
 
     notices: list[str] = []
     argv, cwd = _make_tui_argv(tui_dir, tui_dev, notices)
+    from hermes_cli.encrypted_home_gate import prepare_tui
+    prepare_tui(env)  # an encrypted home's runtime needs this process's key
     code: Optional[int] = None
     try:
         code = _run_tui(argv, cwd, env, notices)

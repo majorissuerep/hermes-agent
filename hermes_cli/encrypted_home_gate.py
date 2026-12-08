@@ -120,3 +120,22 @@ def open_home(argv: list[str]) -> None:
     guard_stdlib_connect()  # no database of this home may now be created or opened in the clear
     refuse_newer_home(argv)  # its settings version was sealed until now
 
+
+def prepare_tui(env: dict) -> None:
+    """Ready an encrypted home for the TUI this unlocked process is about to launch.
+
+    The TUI's own attach helper runs as a child of Node and holds no key, so it can only attach to
+    a runtime that is already serving: this process starts it and hands it the key
+    (``hermes_security.handoff``). A plain home is left to the TUI, as before."""
+    from hermes_constants import get_hermes_home
+    from hermes_security.detect import vault_home
+
+    home = get_hermes_home()
+    if vault_home(home) is None:
+        return
+    from hermes_cli.gateway_runtime import DEFAULT_ENSURE_TIMEOUT, attachable, ensure_gateway_runtime, gateway_profile_home
+    from hermes_cli.gateway_runtime_attach import failure_message
+
+    receipt = ensure_gateway_runtime(gateway_profile_home(home), timeout=DEFAULT_ENSURE_TIMEOUT, idle_exit=True)
+    if not attachable(receipt):
+        _refuse(f"✗ Hermes could not start the runtime for the encrypted home:\n{failure_message(receipt)}")
