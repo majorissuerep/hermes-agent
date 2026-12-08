@@ -112,18 +112,20 @@ jobs:
 
       - name: Fetch the default-package release tags from upstream
         # The mirror's own v* tags are old fork releases, not default-package releases, so they are
-        # dropped from this clone and replaced by exactly the upstream releases the specs name,
-        # each checked against the commit it was qualified with.
+        # dropped from this clone and replaced by exactly the upstream releases the specs install,
+        # each checked against the commit it was qualified with: the latest release (v1.0.0), the
+        # one this fork last merged (v0.23.6), and the first to stamp settings version 52 (v0.22.6).
         env:
           RELEASES: |
             v1.0.0 2e0157dd930767521e3f9ed1a7f61a7b59a0576d
             v0.23.6 a6d60eda2aa6d0bf59189a79647ca8e35600a141
+            v0.22.6 f0d94882e89ab8d4098b5bb2f166adfb9ee0a0ab
         run: |
           set -euo pipefail
           git for-each-ref --format='delete %(refname)' refs/tags | git update-ref --stdin
           refspecs=()
           while read -r tag _; do
-            [ -n "$tag" ] && refspecs+=("+refs/tags/$tag:refs/tags/$tag")
+            if [ -n "$tag" ]; then refspecs+=("+refs/tags/$tag:refs/tags/$tag"); fi
           done <<< "$RELEASES"
           git fetch --no-tags --no-write-fetch-head "$UPSTREAM_URL" "${refspecs[@]}"
           while read -r tag commit; do
