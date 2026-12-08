@@ -17,6 +17,7 @@ from typing import Any, Callable, Optional
 
 from persistence.sqlite._state.holders import foreign_state_db_holders, read_only_db_uri
 from hermes_cli.sqlite_safe_read import connect_tracked, read_header_bytes_preopen
+from hermes_security.sqlite import is_encrypted_database
 
 from .._backend import translated
 
@@ -316,7 +317,7 @@ def verify_sqlite_integrity(
     if size < 100:  # SQLite minimum viable size (header + 1 page)
         raw_verdict = f"too small ({size} bytes) to be a valid SQLite database"
         note = f"main file only {size} bytes, read through its WAL; "
-    elif check_header:
+    elif check_header and not is_encrypted_database(path):  # SQLCipher has no plaintext header
         # Refused when a live connection exists: close() would cancel this process's POSIX locks
         # (see sqlite_safe_read). An OSError (a Windows sharing violation) or a short read is
         # refused too. Neither is evidence of corruption, so SQLite's own probe decides below.

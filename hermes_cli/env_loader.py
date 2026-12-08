@@ -996,6 +996,18 @@ def remove_whole_dotenv_assignments(env_path: Path, key: str, write) -> bool | N
     return found
 
 
+def _sealed_and_locked(path: Path) -> bool:
+    """A sealed env file of an encrypted home this process has not unlocked. Only the commands the
+    startup gate lets through without unlocking (``--version``, ``--help``, ``pm``) reach a load with
+    one; they read no secrets, so it is not loaded rather than read as empty or failing them."""
+    from hermes_security.io import sealed_purpose
+
+    if sealed_purpose(path) is None:
+        return False
+    vault = sys.modules.get("hermes_security.vault")
+    return vault is None or vault.unlocked_for(path) is None
+
+
 def _load_user_dotenv(path: Path, *, load_pass: int, override: bool = True) -> bool:
     """Load a profile env file (``.env``, or ``.op.env`` with ``override=False``); False when it exists
     but cannot be read and managed scope pins ``terminal.backend``. A sandbox launcher withholds the
@@ -1087,7 +1099,7 @@ def load_hermes_dotenv(
     elsewhere = _home_runs_elsewhere(home_path) if home_elsewhere is None else home_elsewhere
     bootstrap_deployment(home_path, project_env_path, home_elsewhere=elsewhere)
 
-    has_user_env = not elsewhere and user_env.exists()
+    has_user_env = not elsewhere and user_env.exists() and not _sealed_and_locked(user_env)
     if has_user_env:  # normalize formatting / strip NULs before parsing
         _sanitize_env_file_if_needed(user_env)
     if project_env_path and project_env_path.exists():

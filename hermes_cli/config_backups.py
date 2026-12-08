@@ -106,11 +106,15 @@ def load_newest_good_backup(config_path: Path) -> Optional[dict]:
     newest = list_config_backups(config_path, "good")[:1]
     if not newest:
         return None
+    from hermes_security.errors import VaultLockedError
+
     try:
         from hermes_security.io import open_text
         from utils import fast_safe_load
         with open_text(newest[0], encoding="utf-8", opener=open) as f:
             data = fast_safe_load(f)
+    except VaultLockedError:
+        return None  # sealed like the config itself, in a process that did not unlock the home: not damage
     except Exception as exc:
         logger.warning("Last-known-good backup %s is unreadable: %s", newest[0], exc)
         return None
