@@ -63,7 +63,7 @@ def _tool_call_logger() -> logging.Logger:
     tool_logger = logging.getLogger("hermes.tool_calls")
     with _tool_call_logger_lock:
         if not tool_logger.handlers:
-            from logging.handlers import RotatingFileHandler
+            from hermes_logging import _ManagedRotatingFileHandler as RotatingFileHandler  # sealed when encrypted
             from agent.redact import RedactingFormatter
             from gateway.run import _hermes_home
 

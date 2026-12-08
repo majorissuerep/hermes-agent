@@ -379,10 +379,18 @@ def register_self(purpose: str, *, project_root: Optional[Path] = None, detail: 
 
         # 10 tokens: enough for `hermes serve --host X --port N --profile P` while bounding
         # pathological argv. Structured detail is canonical; argv is the human-readable fallback.
-        entry.argv = " ".join(_sys.argv[:10])
+        entry.argv = _ledger_argv(_sys.argv)
     except Exception:
         pass
     return _append_entry(entry)
+
+
+def _ledger_argv(argv: Sequence[str]) -> str:
+    """The human-readable launch line a ledger row keeps (10 tokens). Empty in an encrypted home: the
+    ledger is plain process metadata, and a launch line can carry a prompt (``chat -q ...``)."""
+    from hermes_security.detect import vault_home
+
+    return "" if vault_home(_ledger_path().parent) is not None else " ".join(list(argv)[:10])
 
 
 def is_desktop_owned_backend(argv: Optional[Sequence[str]] = None) -> bool:
@@ -533,7 +541,7 @@ def register_child(pid: int, purpose: str, *, project_root: Optional[Path] = Non
     try:
         import psutil
 
-        entry.argv = " ".join(psutil.Process(pid).cmdline()[:10])
+        entry.argv = _ledger_argv(psutil.Process(pid).cmdline())
     except Exception:
         pass
     return _append_entry(entry)

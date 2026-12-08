@@ -71,3 +71,56 @@ def read_frames(path: Path | str, *, vault, purpose: str) -> Iterator[bytes]:
     except FileNotFoundError:
         return iter(())
     return decode_stream(blob, vault=vault, purpose=purpose, where=str(path))
+
+
+class FrameStream:
+    """A text stream whose every ``write`` appends one sealed record (a log handler's stream)."""
+
+    def __init__(self, path: Path | str, *, vault, purpose: str) -> None:
+        self._fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        self._vault, self._purpose = vault, purpose
+        self.closed = False
+
+    def write(self, text: str) -> int:
+        if text:
+            os.write(self._fd, encode_frame(self._vault, text.encode("utf-8"), purpose=self._purpose))
+        return len(text)
+
+    def flush(self) -> None:
+        return None  # every record is written by its own write(2)
+
+    def tell(self) -> int:
+        return os.fstat(self._fd).st_size
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            os.close(self._fd)
+
+    def __enter__(self) -> FrameStream:
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+
+class DiscardStream:
+    """Where a locked process's records go in an encrypted home: nowhere, never in the clear."""
+
+    closed = False
+
+    def write(self, text: str) -> int:
+        return len(text)
+
+    def flush(self) -> None:
+        return None
+
+    def tell(self) -> int:
+        return 0
+
+    def close(self) -> None:
+        self.closed = True
+

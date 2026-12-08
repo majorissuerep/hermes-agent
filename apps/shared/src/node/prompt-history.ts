@@ -7,6 +7,9 @@ import { join } from 'node:path'
 const MAX = 1000
 const dir = process.env.HERMES_HOME ?? join(homedir(), '.hermes')
 const file = join(dir, '.hermes_history')
+// An encrypted home keeps prompts in memory only: this process cannot seal the file
+// (hermes_cli.encrypted_home_gate.prepare_tui sets HERMES_PROMPT_HISTORY=memory).
+const persist = process.env.HERMES_PROMPT_HISTORY !== 'memory'
 
 let cache: string[] | null = null
 
@@ -16,7 +19,7 @@ export function load() {
   }
 
   try {
-    if (!existsSync(file)) {
+    if (!persist || !existsSync(file)) {
       cache = []
 
       return cache
@@ -63,6 +66,10 @@ export function append(line: string) {
 
   if (items.length > MAX) {
     items.splice(0, items.length - MAX)
+  }
+
+  if (!persist) {
+    return
   }
 
   try {

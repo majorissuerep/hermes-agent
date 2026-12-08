@@ -15,7 +15,10 @@ def divert_session_transcript_jsonl(session_id: str, messages, *, sessions_dir: 
         return None
     make_user_dir(sessions_dir, parents=True, exist_ok=True)
     path = sessions_dir / f"{sid}.jsonl"
-    with path.open("a", encoding="utf-8") as handle:
+    from hermes_security.io import open_record_stream
+
+    # An encrypted home's transcripts are sealed record streams: one sealed record per line.
+    with open_record_stream(path, purpose="transcript") or path.open("a", encoding="utf-8") as handle:
         for msg in messages:
             if msg is not None:
                 record = msg if isinstance(msg, dict) else {"content": str(msg)}

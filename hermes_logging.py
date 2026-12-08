@@ -615,7 +615,10 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
         super().handleError(record)
 
     def _open(self):
-        stream = super()._open()
+        from hermes_security.io import open_log_stream
+
+        # An encrypted home's logs are sealed record streams (``hermes_security.frames``).
+        stream = open_log_stream(self.baseFilename) or super()._open()
         self._chmod_if_managed()
         return stream
 

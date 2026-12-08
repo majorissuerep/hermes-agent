@@ -54,6 +54,8 @@ def purpose_for(rel: str) -> str | None:
             return "state"
         return None
     top = parts[0]
+    if top in ("logs", "sessions") and len(parts) == 2 and name.startswith("request_dump_"):
+        return "state"  # a failed request's full body, conversation included
     if top == "memories" and len(parts) == 2 and not name.endswith(".lock"):
         return "memory"  # MEMORY.md, USER.md and their drift snapshots (MEMORY.md.bak.<ts>)
     if top == "backups" and parts[1] == "config":
@@ -160,3 +162,26 @@ def sealed_bytes(path: Path | str, data: bytes) -> bytes:
     return data if seal is None else seal(data)
 
 
+
+def open_record_stream(path: Path | str, *, purpose: str):
+    """An append stream of sealed records at *path* in an encrypted home (``hermes_security.frames``),
+    or None for a plain home. Raises ``VaultLockedError`` when this process cannot unlock it."""
+    if vault_home(Path(path).parent) is None:
+        return None
+    from hermes_security.frames import FrameStream
+    from hermes_security.vault import require_unlocked
+
+    return FrameStream(path, vault=require_unlocked(path), purpose=purpose)
+
+
+def open_log_stream(path: Path | str):
+    """The stream a log handler writes *path* through: sealed records in an encrypted home (dropped
+    while this process cannot unlock it), or None for a plain home, whose logs stay plain text."""
+    from hermes_security.errors import VaultLockedError
+
+    try:
+        return open_record_stream(path, purpose="log")
+    except VaultLockedError:
+        from hermes_security.frames import DiscardStream
+
+        return DiscardStream()
