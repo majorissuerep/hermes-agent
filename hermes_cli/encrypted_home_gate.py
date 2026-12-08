@@ -146,6 +146,9 @@ def open_home(argv: list[str]) -> None:
         from hermes_security.sentinel import guard
 
         guard(owner)  # an encrypted root keeps the default package out (encryption-at-rest.md §5)
+    from hermes_constants import mark_home_opened
+
+    mark_home_opened(home)  # its children's bootstraps read nothing of it again
     tell_retired_providers(argv, home)
 
 

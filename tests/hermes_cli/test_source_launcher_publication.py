@@ -23,6 +23,9 @@ BOOT_FILES = (
     "hermes_cli/_early_recovery.py", "hermes_cli/_parser.py",
     "hermes_cli/venv_sync.py", "hermes_cli/steward.py",
     "hermes_cli/stderr_timestamp.py",
+    # The home checks before the first write into it (hermes_bootstrap.prepare_home_io).
+    "hermes_cli/newer_home_guard.py", "hermes_security/__init__.py", "hermes_security/detect.py",
+    "hermes_security/errors.py", "hermes_security/io.py",
     "scripts/hermes-gateway",
 )
 
