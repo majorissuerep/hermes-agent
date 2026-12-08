@@ -51,12 +51,16 @@ def test_dynamic_channel_parser_and_per_install_round_trip(tmp_path, monkeypatch
     build_update_parser(parser.add_subparsers(), cmd_update=lambda args: None)
     root = tmp_path / "source"
     root.mkdir()
+    # Any well-formed name parses; only the channels the fork publishes can be saved.
     name = "new-preview-493"
     args = parser.parse_args(["update", "--set-channel", name])
-    set_install_channel(args.set_channel, root)
-    saved = yaml.safe_load((tmp_path / "home/config.yaml").read_text())
-    assert resolve_update_channel(saved, root) == name
+    with pytest.raises(ValueError, match="only the stable and main update channels"):
+        set_install_channel(args.set_channel, root)
+    assert not (tmp_path / "home/config.yaml").exists()
     assert parser.parse_args(["update", "--channel", name]).channel == name
+    set_install_channel("stable", root)
+    saved = yaml.safe_load((tmp_path / "home/config.yaml").read_text())
+    assert resolve_update_channel(saved, root) == "stable"
     assert resolve_update_channel(saved, tmp_path / "other") == "main"
     for invalid in (" New-preview", "PREVIEW", "preview/other", "preview--other", ""):
         with pytest.raises(ValueError):
@@ -154,7 +158,7 @@ class TestSetChannel:
         monkeypatch.setenv("HERMES_HOME", str(home))
         return home
 
-    @pytest.mark.parametrize("channel", ["stable", "canary", "main"])
+    @pytest.mark.parametrize("channel", ["stable", "main"])
     def test_set_resolve_round_trip(self, tmp_path, monkeypatch, channel):
         import hermes_yaml as yaml
 
@@ -204,6 +208,15 @@ class TestSetChannel:
         _stamp(root, "self")
         with pytest.raises(ValueError, match="Invalid channel name"):
             set_install_channel("../beta", root)
+
+    @pytest.mark.parametrize("channel", ["canary", "pm-preview"])
+    def test_a_channel_the_fork_does_not_publish_is_refused(self, tmp_path, monkeypatch, channel):
+        home = self._home(tmp_path, monkeypatch)
+        root = tmp_path / "install"
+        _stamp(root, "self")
+        with pytest.raises(ValueError, match="only the stable and main update channels"):
+            set_install_channel(channel, root)
+        assert not (home / "config.yaml").exists()
 
 
 class TestSetChannelCLI:
@@ -306,16 +319,15 @@ class TestSetChannelCLI:
 
         monkeypatch.setattr(utils, "atomic_roundtrip_yaml_update", write)
         with pytest.raises(SystemExit) as exc:
-            main.cmd_update(self._args(set_channel="canary"))
+            main.cmd_update(self._args(set_channel="main"))
         assert exc.value.code == 0
         assert writes == [(cfg, f"update.installs.{install_id(root)}")]
         expected = initial
-        expected["update"]["installs"][install_id(root)] = {"path": str(root), "channel": "canary"}
+        expected["update"]["installs"][install_id(root)] = {"path": str(root), "channel": "main"}
         assert yaml.safe_load(cfg.read_text(encoding="utf-8")) == expected
         assert cfg.read_text(encoding="utf-8").startswith("# retain user comment\n")
         output = capsys.readouterr().out
-        assert f"Update channel for {install_id(root)}: canary" in output
-        assert "forward-incompatible" in output
+        assert f"Update channel for {install_id(root)}: main" in output
         assert not (home / "logs" / "update_receipts").exists()
 
     def test_metadata_refusals_leave_config_unchanged(self, tmp_path, monkeypatch, capsys):
@@ -328,8 +340,9 @@ class TestSetChannelCLI:
         cfg.write_bytes(before)
         for mechanism, channel, message in (
             ("self", "../bogus", "Invalid channel name"),
+            ("self", "canary", "only the stable and main update channels"),
             ("external", "stable", "owned by"),
-            ("app-installer", "canary", "owned by"),
+            ("app-installer", "main", "owned by"),
         ):
             _stamp(tmp_path, mechanism)
             with pytest.raises(SystemExit) as exc:
@@ -361,13 +374,13 @@ class TestSetChannelCLI:
         from hermes_cli.main import cmd_update
 
         self._home(tmp_path, monkeypatch)
-        _stamp(tmp_path, "self", "canary.20260818T000000Z-v0.28.0")
+        _stamp(tmp_path, "self")
         with pytest.raises(SystemExit) as exc:
             cmd_update(self._args(set_channel="stable"))
         assert exc.value.code == 0
         out = capsys.readouterr().out
         assert "Back up your data" in out
-        assert "older stable release" in out
+        assert "back to the latest release" in out
         assert "Wait" not in out
 
 

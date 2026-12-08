@@ -187,6 +187,40 @@ def test_get_version_info_derives_identity_from_reachable_release_tag(tmp_path, 
     assert info.source == "git"
 
 
+def test_a_checkout_at_the_forks_v2_release_reports_2_0_0(tmp_path, monkeypatch):
+    """The fork's history carries upstream releases (annotated v0.x), its own v1 tags (one of them
+    lightweight) and CalVer tags; a checkout at its annotated v2.0.0 reports exactly 2.0.0, whatever
+    pyproject says."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        result = subprocess.run(
+            ["git", *args], cwd=repo, text=True, capture_output=True, check=True,
+            env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
+        )
+        return result.stdout.strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Hermes Test")
+    git("config", "user.email", "hermes@example.invalid")
+    git("config", "tag.gpgsign", "false")
+    (repo / "pyproject.toml").write_text('[project]\nname = "hermes-agent"\nversion = "0.0.0"\n', encoding="utf-8")
+    git("add", "pyproject.toml")
+    for message, tags in (("upstream release", [("-a", "v0.23.6")]), ("fork v1", [("-a", "v1.0.1"), ("", "v1.1.0")]),
+                          ("calver", [("", "v2026.9.24")]), ("fork v2", [("-a", "v2.0.0")])):
+        git("commit", "-q", "--allow-empty", "-m", message)
+        for kind, tag in tags:
+            git("tag", *([kind, "-m", tag] if kind else []), tag)
+
+    monkeypatch.setattr("hermes_cli.version_info._resolve_stamp_file", lambda: None)
+    monkeypatch.setattr("hermes_cli.version_info._resolve_repo_dir", lambda: repo)
+
+    info = get_version_info()
+
+    assert (info.base_version, info.derived_version, info.distance) == ("2.0.0", "2.0.0", 0)
+
+
 def test_get_version_info_takes_the_version_a_calver_only_release_shipped(tmp_path, monkeypatch):
     """Releases tagged only vYYYY.M.D resolve to their pyproject version, not "unknown"."""
     repo = tmp_path / "repo"

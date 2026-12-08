@@ -72,7 +72,7 @@ def source(tmp_path, monkeypatch):
     completed = []
     monkeypatch.setattr(update_cmd, "_complete_source_update",
                         lambda request: completed.append(deepcopy(request)))
-    return SimpleNamespace(home=home, root=checkout, release=release, installed=installed,
+    return SimpleNamespace(home=home, origin=origin, root=checkout, release=release, installed=installed,
                            parser=parser, completed=completed)
 
 
@@ -84,24 +84,16 @@ def _ledgered(home):
                                payload={"text": "x"})
 
 
-def _channel_publishes(monkeypatch, source, name):
-    record = {"schema": 1, "name": name, "repository": "NousResearch/hermes-agent", "policy": "preview",
-              "state": "active", "identity": {}, "nextSequence": 2,
-              "head": {"buildId": "build-fixture", "sequence": 1}}
-    result = SimpleNamespace(requested=deepcopy(record), terminal=record, manifest={
-        "schema": 1, "request": {"buildId": "build-fixture", "channel": name, "sequence": 1,
-        "repository": "NousResearch/hermes-agent", "commit": source.release, "sourceVersion": "1.2.3",
-        "version": "0.0.1", "identity": {}, "bundleEnv": {},
-        "publicBase": "https://hermes-assets.nousresearch.com"}, "packages": []})
-    monkeypatch.setattr(source_releases, "_resolve_channel", lambda n, repository: deepcopy(result),
-                        raising=False)
+def _release_tagged(source):
+    """Publish the release the fork's way: an annotated vX.Y.Z tag on origin."""
+    git(source.origin, "tag", "-a", "v1.2.3", source.release, "-m", "release")
 
 
 def test_a_channel_release_older_than_the_runtime_holds_the_install_and_exits_cleanly(
         source, monkeypatch, capsys):
-    name = "preview-before-runtime"
+    name = "stable"
     set_install_channel(name, source.root)
-    _channel_publishes(monkeypatch, source, name)
+    _release_tagged(source)
     _ledgered(source.home)
 
     update_cmd._cmd_update_impl(source.parser.parse_args(["update", "--yes"]), False)  # no SystemExit
@@ -117,9 +109,8 @@ def test_a_channel_release_older_than_the_runtime_holds_the_install_and_exits_cl
 
 
 def test_the_same_release_still_applies_while_no_store_holds_runtime_history(source, monkeypatch, capsys):
-    name = "preview-before-runtime"
-    set_install_channel(name, source.root)
-    _channel_publishes(monkeypatch, source, name)
+    set_install_channel("stable", source.root)
+    _release_tagged(source)
 
     update_cmd._cmd_update_impl(source.parser.parse_args(["update", "--yes"]), False)
 

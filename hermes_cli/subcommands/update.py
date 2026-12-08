@@ -85,11 +85,10 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         metavar="CHANNEL",
         help=(
             "Persist the update channel for THIS install (recorded per "
-            "install in config.yaml under update.installs). Names are resolved "
-            "from the release archive, not a built-in list. Official source "
-            "checkouts default to 'stable' (the latest published vX.Y.Z "
-            "release, exact commit); 'main' follows the source branch. "
-            "Package channels are baked into their identities."
+            "install in config.yaml under update.installs): 'stable' (the "
+            "highest annotated vX.Y.Z tag on origin, exact commit; the default "
+            "for checkouts of the fork's mirror or forge) or 'main' (origin's "
+            "branch tip). This fork publishes no other channel."
         ),
     )
     update_parser.add_argument(
@@ -108,8 +107,8 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         metavar="CHANNEL",
         help=(
             "Track CHANNEL for this run only (transient override; "
-            "--set-channel persists). 'stable' and 'canary' select published "
-            "releases, 'main' the branch tip. Source installs only."
+            "--set-channel persists). 'stable' selects origin's latest release "
+            "tag, 'main' the branch tip. Source installs only."
         ),
     )
     update_parser.add_argument(

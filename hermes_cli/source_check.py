@@ -18,7 +18,8 @@ import urllib.error
 import urllib.request
 
 from hermes_constants import get_hermes_home
-from hermes_cli.source_releases import OFFICIAL_REPOSITORY, _GITHUB_ORIGIN, resolve_source_target
+from hermes_cli.distribution import REPOSITORY, REPOSITORY_URL
+from hermes_cli.source_releases import _GITHUB_ORIGIN, resolve_source_target
 
 logger = logging.getLogger(__name__)
 UPDATE_AVAILABLE_NO_COUNT = -1
@@ -136,7 +137,7 @@ def _is_full_sha(value: Optional[str]) -> bool:
     return isinstance(value, str) and len(value) == 40 and all(c in "0123456789abcdefABCDEF" for c in value)
 
 
-def _github_compare(current_rev: str, target_rev: str, repository: str = OFFICIAL_REPOSITORY) -> Optional[dict]:
+def _github_compare(current_rev: str, target_rev: str, repository: str = REPOSITORY) -> Optional[dict]:
     # Do not memoize this separately: force must bypass failed AND successful network results.
     if not (_is_full_sha(current_rev) and _is_full_sha(target_rev)):
         return None
@@ -145,7 +146,7 @@ def _github_compare(current_rev: str, target_rev: str, repository: str = OFFICIA
     return payload if isinstance(payload, dict) else None
 
 
-def _github_compare_behind(current_rev: str, target_rev: str, repository: str = OFFICIAL_REPOSITORY) -> Optional[int]:
+def _github_compare_behind(current_rev: str, target_rev: str, repository: str = REPOSITORY) -> Optional[int]:
     payload = _github_compare(current_rev, target_rev, repository)
     ahead = payload.get("ahead_by") if payload else None
     return ahead if isinstance(ahead, int) and not isinstance(ahead, bool) and ahead >= 0 else None
@@ -289,12 +290,12 @@ def _installed_git(git: str) -> str:
 
 
 def _read_checkout(root: Path, git: str, embedded: Optional[str]) -> _Checkout:
-    # An embedded revision has no checkout to ask: it always tracks the official repository.
+    # An embedded revision has no checkout to ask: it always tracks the fork's mirror.
     head = embedded or _git_stdout(["rev-parse", "HEAD"], cwd=root, git=git)
     current_branch = None if embedded else _git_stdout(["rev-parse", "--abbrev-ref", "HEAD"], cwd=root, git=git)
     origin = "" if embedded else (_git_stdout(["remote", "get-url", "origin"], cwd=root, git=git) or "")
     match = _GITHUB_ORIGIN.fullmatch(origin)
-    repository = OFFICIAL_REPOSITORY if embedded else (match[1] if match else None)
+    repository = REPOSITORY if embedded else (match[1] if match else None)
     dirty = False if embedded else bool(_git_stdout(["status", "--porcelain"], cwd=root, git=git))
     return _Checkout(root, git, embedded, head, current_branch, origin, repository, dirty)
 
@@ -478,7 +479,7 @@ def _update_refuses(co: _Checkout, target: str, home: Path) -> bool:
         return -1 if result is None else result.returncode
 
     def remote(sha: str) -> Optional[bool]:
-        return _github_predates_runtime(co.repository or OFFICIAL_REPOSITORY, sha,
+        return _github_predates_runtime(co.repository or REPOSITORY, sha,
                                         home / "source-checks" / "release-runtime.json")
     return would_refuse(co.root, target, home, git=git, remote=remote, read=lambda args: _stdout(run(args)))
 
@@ -514,7 +515,7 @@ def _resolve_channel(result: dict, channel: str, co: _Checkout, *, forward_only:
     """
     try:
         source_target = resolve_source_target(channel, [co.git] if not co.embedded else None, co.root,
-                                              repository=co.repository or OFFICIAL_REPOSITORY,
+                                              repository=co.repository or REPOSITORY,
                                               forward_only=forward_only)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result.update(error="release-unavailable", message=f"Could not resolve the {channel} source channel: {exc}")
@@ -540,11 +541,11 @@ def _resolve_channel(result: dict, channel: str, co: _Checkout, *, forward_only:
 
 
 def _branch_remote(co: _Checkout, selected_branch: str) -> str:
-    official_ssh = (co.repository and co.repository.lower() == OFFICIAL_REPOSITORY.lower()
+    official_ssh = (co.repository and co.repository.lower() == REPOSITORY.lower()
                     and co.origin.lower().startswith(("git@", "ssh://")))
-    # The public official repo does not require the user's SSH credentials.
-    # Forks must keep their own origin, including its authentication.
-    return (f"https://github.com/{OFFICIAL_REPOSITORY}.git"
+    # The public mirror does not require the user's SSH credentials.
+    # Other origins (the forge, other forks) keep their own authentication.
+    return (REPOSITORY_URL
             if co.embedded or (official_ssh and selected_branch != "main") else "origin")
 
 

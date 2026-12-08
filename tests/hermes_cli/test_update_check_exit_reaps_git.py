@@ -1,14 +1,14 @@
 """The passive update check's remote git dies with the CLI that started it.
 
 ``hermes chat`` starts ``check_for_updates`` in a daemon thread at startup; on an official
-checkout it resolves the stable release and verifies the tag with ``git ls-remote --tags origin``,
-which forks ``git remote-https``. A ``/exit`` while that lookup waits on GitHub abandoned the
-thread, and the git process and its helper reparented to init and kept running (the 0.23.2
-release E2E caught them in ``test_terminal_transcript_pty.py[cli-turns]``).
+checkout it resolves the stable release by listing origin's tags with ``git ls-remote --tags
+origin``, which forks ``git remote-https``. A ``/exit`` while that lookup waits on the network
+abandoned the thread, and the git process and its helper reparented to init and kept running (the
+0.23.2 release E2E caught them in ``test_terminal_transcript_pty.py[cli-turns]``).
 
-Real processes, no mocks of process semantics: a child interpreter runs the real
-``resolve_source_release`` from a daemon thread against a fake ``git`` that forks a helper and
-hangs, then exits the way the CLI does. Both the git and its helper must be gone afterwards.
+Real processes, no mocks of process semantics: a child interpreter runs the real stable tag
+lookup from a daemon thread against a fake ``git`` that forks a helper and hangs, then exits the
+way the CLI does. Both the git and its helper must be gone afterwards.
 """
 
 import os
@@ -30,22 +30,14 @@ pytestmark = [
 ]
 
 REPO = Path(__file__).resolve().parents[2]
-SHA = "a" * 40
 
 _CHILD = textwrap.dedent('''
     import sys, threading
     from hermes_cli import source_releases
 
     fake_git, cwd, marker = sys.argv[1:4]
-    answers = {
-        "https://api.github.com/repos/o/r/releases/latest":
-            {"draft": False, "prerelease": False, "tag_name": "v1.2.3"},
-        "https://api.github.com/repos/o/r/commits/v1.2.3": {"sha": "@SHA@"},
-    }
-    source_releases._json = answers.__getitem__  # GitHub's answers; only git is left to wait on
-
-    threading.Thread(target=source_releases.resolve_source_release, daemon=True,
-                     args=("stable", [fake_git], cwd), kwargs={"repository": "o/r", "pointer": False}).start()
+    threading.Thread(target=source_releases.highest_stable_tag, daemon=True,
+                     args=([fake_git], "origin", cwd)).start()
     # Exit as /exit does, once the lookup's git and its helper are both running and the lookup is
     # waiting on them (its group handed to the owner-death supervisor): the marker lands from the
     # fake git before the spawning thread registers, so exiting on the marker alone races that.
@@ -58,7 +50,7 @@ _CHILD = textwrap.dedent('''
                what="the lookup's git group to be handed to the owner-death supervisor")
     with process_identity._supervisor_lock:  # the register line is written under this lock
         pass
-''').replace("@SHA@", SHA)
+''')
 
 
 

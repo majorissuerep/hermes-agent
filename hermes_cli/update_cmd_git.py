@@ -1,4 +1,4 @@
-"""Git plumbing for ``hermes update``: fork/upstream sync, trampoline-git detection, lockfile/EOL churn cleanup, orphan rescue refs, parked-branch assessment, fetch-failure classification.
+"""Git plumbing for ``hermes update``: fork-origin identity, trampoline-git detection, lockfile/EOL churn cleanup, orphan rescue refs, parked-branch assessment, fetch-failure classification.
 
 Split out of ``update_cmd.py``, which re-imports every name so ``hermes_cli.update_cmd.<name>``
 still resolves/monkeypatches. Origin helpers are imported lazily per function (no cycle;
@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 from hermes_cli._subprocess_compat import NO_LAZY_FETCH_ENV, noninteractive_git_env, windows_hide_flags
+from hermes_cli.distribution import INSTALL_PS1_URL, INSTALL_SH_URL, REPOSITORY_URL, is_official_origin
 from hermes_cli.update_cmd_common import _record_stop
 
 logger = logging.getLogger("hermes_cli.update_cmd")  # log-record parity with the origin module
@@ -29,7 +30,6 @@ _ORPHAN_RESCUE_REF_MAX_AGE_DAYS = 30
 _GIT_TEXT_KW = dict(capture_output=True, text=True, encoding="utf-8", errors="replace",
                    creationflags=windows_hide_flags())
 _BAR = "=" * 68
-_UPSTREAM_ADD_CMD = "git remote add upstream https://github.com/NousResearch/hermes-agent.git"
 
 
 def _git_ok(git_cmd, args, cwd, **kw) -> bool:
@@ -271,31 +271,14 @@ def _print_parked_branch_kept_notice(current_branch: str, target_branch: str, un
     )
 
 
-OFFICIAL_REPO_URLS = {
-    "https://github.com/NousResearch/hermes-agent.git",
-    "git@github.com:NousResearch/hermes-agent.git",
-    "https://github.com/NousResearch/hermes-agent",
-    "git@github.com:NousResearch/hermes-agent",
-}
-OFFICIAL_REPO_URL = "https://github.com/NousResearch/hermes-agent.git"
-SKIP_UPSTREAM_PROMPT_FILE = ".skip_upstream_prompt"
-
-
 def _get_origin_url(git_cmd: list[str], cwd: Path) -> Optional[str]:
     """Get the URL of the origin remote, or None if not set."""
     return _git_stdout(git_cmd, ["remote", "get-url", "origin"], cwd)
 
 
 def _is_fork(origin_url: Optional[str]) -> bool:
-    """Check if the origin remote points to a fork (not the official repo)."""
-    if not origin_url:
-        return False
-
-    def _norm(url: str) -> str:
-        url = url.rstrip("/")
-        return url.removesuffix(".git")
-
-    return _norm(origin_url) not in {_norm(official) for official in OFFICIAL_REPO_URLS}
+    """True when origin is neither the fork's GitHub mirror nor its forge (hermes_cli.distribution)."""
+    return bool(origin_url) and not is_official_origin(origin_url)
 
 
 def _has_upstream_remote(git_cmd: list[str], cwd: Path) -> bool:
@@ -304,8 +287,8 @@ def _has_upstream_remote(git_cmd: list[str], cwd: Path) -> bool:
 
 
 def _add_upstream_remote(git_cmd: list[str], cwd: Path) -> bool:
-    """Add the official repo as the 'upstream' remote. Returns True on success."""
-    return _git_ok(git_cmd, ["remote", "add", "upstream", OFFICIAL_REPO_URL], cwd)
+    """This fork never adds NousResearch/hermes-agent as a remote: nothing is added (False)."""
+    return False
 
 
 def _count_commits_between(git_cmd: list[str], cwd: Path, base: str, head: str) -> int:
@@ -318,53 +301,12 @@ def _count_commits_between(git_cmd: list[str], cwd: Path, base: str, head: str) 
 
 
 def _should_skip_upstream_prompt() -> bool:
-    """Check if user previously declined to add upstream."""
-    from hermes_constants import get_hermes_home
-    return (get_hermes_home() / SKIP_UPSTREAM_PROMPT_FILE).exists()
+    """The fork never offers an upstream remote, so the prompt is always skipped."""
+    return True
 
 
 def _mark_skip_upstream_prompt():
-    """Create marker file to skip future upstream prompts."""
-    with suppress(Exception):
-        from hermes_constants import get_hermes_home
-        (get_hermes_home() / SKIP_UPSTREAM_PROMPT_FILE).touch()
-
-
-def _sync_fork_with_upstream(git_cmd: list[str], cwd: Path) -> bool:
-    """Push updated main to origin (sync fork); True on success."""
-    return _git_ok(git_cmd, ["push", "origin", "main", "--force-with-lease"], cwd, network=True)
-
-
-def _offer_upstream_remote(git_cmd: list[str], cwd: Path, *, assume_yes: bool, input_fn) -> bool:
-    """Prompt to add ``upstream`` and add it; False when the user declined, the run is non-interactive, or add failed.
-
-    ``--yes`` means "don't block", not "mutate my remotes", so a non-interactive skip is NOT persisted."""
-    from hermes_cli.update_cmd import _add_upstream_remote, _mark_skip_upstream_prompt
-    print(
-        "\nℹ Your fork is not tracking the official Hermes repository.\n"
-        "  This means you may miss updates from NousResearch/hermes-agent.\n"
-    )
-    if assume_yes or (input_fn is None and not (sys.stdin.isatty() and sys.stdout.isatty())):
-        print(f"  Skipping upstream setup (non-interactive run).\n  Add it later with: {_UPSTREAM_ADD_CMD}")
-        return False
-    if input_fn is not None:
-        response = input_fn("Add official repo as 'upstream' remote? [y/N]", "n").strip().lower()
-    else:
-        try:
-            response = input("Add official repo as 'upstream' remote? [Y/n]: ").strip().lower()
-        except (EOFError, KeyboardInterrupt, UnicodeDecodeError):
-            print()
-            response = "n"
-    if response not in {"", "y", "yes"}:
-        print(f"  Skipped. Run '{_UPSTREAM_ADD_CMD}' to add later.")
-        _mark_skip_upstream_prompt()
-        return False
-    print("→ Adding upstream remote...")
-    if not _add_upstream_remote(git_cmd, cwd):
-        print("  ✗ Failed to add upstream remote. Skipping upstream sync.")
-        return False
-    print("  ✓ Added upstream: https://github.com/NousResearch/hermes-agent.git")
-    return True
+    """Nothing to remember: the fork never offers an upstream remote."""
 
 
 class UpstreamTargetBroken(Exception):
@@ -377,121 +319,17 @@ class UpstreamTargetBroken(Exception):
 
 def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: bool = False, input_fn=None,
                                   checkout_move=None) -> bool:
-    """Offer to add ``upstream``, compare origin/main vs upstream/main, ff-pull when strictly behind, then push origin.
+    """No upstream sync: this fork updates from its own origin only.
 
-    Returns True only when origin/main was actually verified against upstream/main; False when the check never
-    happened, so the caller never reports "up to date" on an origin-only compare. Fetches only upstream/main:
-    a bare fetch drags in thousands of auto-generated branches. ``UpstreamTargetBroken`` when the
-    upstream commit fails the startup syntax check: nothing moved, the caller rolls the update back.
-
-    ``checkout_move(target)`` is the caller's context for the one tree write (the merge): the
-    paused gateways' tree gate is bound to *target* before git writes a file.
-
-    See #97052.
+    Never offers or adds NousResearch/hermes-agent as ``upstream``, never fetches or merges from
+    it. False: origin was not compared with anything else, so a checkout whose origin is not one
+    of the fork's own is reported as up to date with that origin only.
     """
-    from hermes_cli.update_cmd import _count_commits_between, _has_upstream_remote, _no_prompt_git_kwargs, _should_skip_upstream_prompt
-    from hermes_cli.update_cmd_check import tracking_refspec
-    from hermes_cli.update_custody import run_git
-    if not _has_upstream_remote(git_cmd, cwd) and (
-        _should_skip_upstream_prompt() or not _offer_upstream_remote(git_cmd, cwd, assume_yes=assume_yes, input_fn=input_fn)
-    ):
-        return False
-    print("\n→ Fetching upstream...")
-    try:
-        run_git(git_cmd, ["fetch", "upstream", tracking_refspec("upstream", "main"), "--quiet"], cwd=cwd, capture_output=True, check=True, **_no_prompt_git_kwargs())
-    except subprocess.CalledProcessError:
-        print("  ✗ Failed to fetch upstream. Skipping upstream sync.")
-        return False
-    # One commit for the whole sync (m2): the short `upstream/main` also names a local branch of
-    # that name, so the count and the merge could each see a different commit.
-    upstream = _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", "refs/remotes/upstream/main^{commit}"], cwd)
-    origin_ahead = _count_commits_between(git_cmd, cwd, upstream, "refs/remotes/origin/main") if upstream else -1
-    upstream_ahead = _count_commits_between(git_cmd, cwd, "refs/remotes/origin/main", upstream) if upstream else -1
-    if origin_ahead < 0 or upstream_ahead < 0:
-        print("  ✗ Could not compare branches. Skipping upstream sync.")
-        return False
-    if origin_ahead > 0:
-        print(
-            f"\nℹ Your fork has {origin_ahead} commit(s) not on upstream.\n"
-            "  Skipping upstream sync to preserve your changes.\n"
-            "  If you want to merge upstream changes, run:\n    git pull upstream main"
-        )
-        return True
-    if upstream_ahead == 0:
-        print("  ✓ Fork is up to date with upstream")
-        return True
-    print(f"\n→ Fork is {upstream_ahead} commit(s) behind upstream\n→ Pulling from upstream...")
-    # A tree move like the pull itself: the marker and the owed tail are armed before git writes,
-    # and the just-fetched ref is merged (a second `git pull` fetch could move past the marker's target).
-    from hermes_cli import update_cmd_commit as _commit
-    from hermes_cli._early_recovery import interrupted_pull_marker, is_object_id
-    pre = _git_stdout(git_cmd, ["rev-parse", "HEAD"], cwd)
-    if not is_object_id(pre):
-        # The marker's ``pre`` is what a killed move is restored to: never arm ``pre=``.
-        print("  ✗ Could not resolve HEAD. Skipping upstream sync.")
-        return False
-    target = upstream  # the counted commit is the marker's target and the merge's (m2)
-    # Judged BEFORE the move, like the origin target's preflight: the marker goes on git's exit 0,
-    # so a broken target must never land on the strength of the caller's later guard (review G1).
-    from hermes_cli.update_cmd import _UPDATE_CRITICAL_FILES
-    if broken := _commit.target_syntax_error(git_cmd, cwd, target, _UPDATE_CRITICAL_FILES):
-        raise UpstreamTargetBroken(target, *broken)
-    refused = _commit.arm_commit_point(git_cmd, cwd, _commit.debt_sha_for_move(pre, target), pre=pre,
-                                       target=target, stash=None)
-    try:
-        # The fetch above already brought upstream/main: a local fast-forward (no network, so no
-        # credential helper is started under the checkout lock fd a mutator inherits) to the
-        # very commit counted above.
-        if refused:
-            raise subprocess.CalledProcessError(1, "merge", stderr=refused)  # no marker, no move
-        with (checkout_move or _no_move)(upstream):
-            run_git(git_cmd, ["merge", "--ff-only", upstream], cwd=cwd, check=True, **_no_prompt_git_kwargs())
-    except (OSError, subprocess.SubprocessError) as exc:  # CustodyRefused is an OSError; a timeout too
-        if refused or _commit.settle_failed_tree_move(cwd):
-            # Back at ``pre``; that is still new code when the origin pull moved first, and disarm
-            # then owes the restart for it instead of ``target`` (it hands obligations back only at
-            # the run's start commit).
-            _commit.disarm_commit_obligations()
-        else:
-            _commit.owe_restore_of(cwd, pre)  # torn under its marker: the restore lands on ``pre``
-        print("  ✗ Failed to pull from upstream. You may need to resolve conflicts manually.")
-        if detail := (getattr(exc, "stderr", None) or ("" if isinstance(exc, subprocess.CalledProcessError) else str(exc))):
-            print(f"    ({detail})")
-        return False
-    interrupted_pull_marker(cwd).unlink(missing_ok=True)  # git exited 0: whole at what it landed on
-    if (landed := _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", "HEAD"], cwd)) != upstream:
-        # Not the commit the debt was armed for (O3's check, here): owed for the HEAD it is on, or
-        # handed back at the run's start commit; the caller's HEAD check refuses the update.
-        _commit.disarm_commit_obligations()
-        print(f"  ✗ HEAD is on {(landed or '?')[:10]} after the upstream merge, not {(upstream or '?')[:10]}.")
-        return False
-    print("  ✓ Updated from upstream")
-    # The fork push waits for a validated update: ``_push_synced_fork`` after the syntax guard.
-    return True
+    return False
 
 
 def _push_synced_fork(git_cmd: list[str], cwd: Path) -> None:
-    """Publish an upstream sync to the fork's main once the update is validated.
-
-    Pushes only when local HEAD is upstream/main and strictly ahead of origin/main, i.e. this run
-    (or an earlier one whose push failed) fast-forwarded main from upstream.
-    """
-    head = _git_stdout(git_cmd, ["rev-parse", "HEAD"], cwd)
-    # Full ref names: a local branch called upstream/main or origin/main must not answer (m2).
-    upstream = _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", "refs/remotes/upstream/main^{commit}"], cwd)
-    origin = _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", "refs/remotes/origin/main^{commit}"], cwd)
-    if not head or head != upstream or head == origin:
-        return
-    if origin and not _git_ok(git_cmd, ["merge-base", "--is-ancestor", origin, head], cwd):
-        return
-    print("→ Syncing fork...")
-    if _sync_fork_with_upstream(git_cmd, cwd):
-        print("  ✓ Fork synced with upstream")
-    else:
-        print(
-            "  ℹ Got updates from upstream but couldn't push to fork (no write access?)\n"
-            "    Your local repo is updated, but your fork on GitHub may be behind."
-        )
+    """Never push: an update does not publish anything to the user's origin."""
 
 
 def _has_http_code(stderr: str, *codes: str) -> bool:
@@ -503,10 +341,10 @@ def _damaged_checkout_message(root: Path) -> str:
     would rebuild the default directory and leave a ``--dir`` install broken)."""
     if sys.platform == "win32":
         quoted = "'" + str(root).replace("'", "''") + "'"
-        repair = ("& ([scriptblock]::Create((irm https://hermes-agent.nousresearch.com/install.ps1)))"
+        repair = (f"& ([scriptblock]::Create((irm {INSTALL_PS1_URL})))"
                   f" -InstallDir {quoted}")
     else:
-        repair = f"curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --dir {shlex.quote(str(root))}"
+        repair = f"curl -fsSL {INSTALL_SH_URL} | bash -s -- --dir {shlex.quote(str(root))}"
     return (f"✗ This Hermes checkout's git data is damaged (git no longer recognizes {root / '.git'}),"
             " so it cannot be updated in place.\n"
             "  Run the installer again to repair it; it moves the damaged checkout aside and keeps"
@@ -563,8 +401,8 @@ _FETCH_FAILURE_RULES = (
     # to the generic message below and left an SSH-remote user with no idea their
     # key (or lack of one) was the cause (#82169).
     (lambda s: "Permission denied (publickey)" in s or "Host key verification failed" in s,
-     "✗ SSH authentication failed — check your SSH key is added to GitHub, or switch"
-     " `origin` to HTTPS: `git remote set-url origin https://github.com/NousResearch/hermes-agent.git`."),
+     "✗ SSH authentication failed — check your SSH key is registered with the remote, or switch"
+     f" `origin` to HTTPS: `git remote set-url origin {REPOSITORY_URL}`."),
 )
 
 

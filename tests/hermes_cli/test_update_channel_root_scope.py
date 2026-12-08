@@ -16,27 +16,7 @@ import pytest
 
 pytestmark = pytest.mark.real_release_channels
 
-_OFFICIAL_URL = "https://github.com/NousResearch/hermes-agent.git"
-_STABLE_CHANNEL = "/releases/channels/stable.json"
-_MAIN_CHANNEL = "/releases/channels/main.json"
-
-
-def _source_main_record() -> dict:
-    return {
-        "schema": 1, "name": "main", "repository": "NousResearch/hermes-agent",
-        "policy": "source-branch", "state": "active", "revision": 1, "nextSequence": 1,
-        "identity": None, "head": None, "delivery": {"kind": "source-branch", "branch": "main"},
-    }
-
-
-def _stable_release_record(commit: str, version: str = "0.23.6") -> dict:
-    return {
-        "schema": 1, "name": "stable", "repository": "NousResearch/hermes-agent",
-        "policy": "release", "state": "active", "revision": 1, "nextSequence": 1,
-        "identity": {"version": version, "tag": f"v{version}", "commit": commit, "buildId": "a" * 32},
-        "head": {"version": version, "tag": f"v{version}", "commit": commit, "buildId": "a" * 32},
-        "delivery": {"kind": "release", "tag": f"v{version}"},
-    }
+_OFFICIAL_URL = "https://github.com/majorissuerep/hermes-agent.git"
 
 
 def _write_yaml(path: Path, data: dict) -> None:
@@ -68,7 +48,7 @@ def isolated_profile_env(tmp_path, monkeypatch):
 @pytest.fixture
 def official_checkout(tmp_path, isolated_profile_env, monkeypatch):
     """Real official-origin git repo at commit 2 (ahead of v0.23.6 at commit 1, 1 behind origin/main at commit 3)."""
-    from hermes_cli import github_api, source_releases
+    from hermes_cli import github_api
 
     repo = tmp_path / "hermes-agent"
     repo.mkdir()
@@ -86,7 +66,7 @@ def official_checkout(tmp_path, isolated_profile_env, monkeypatch):
     git("init", "-b", "main")
     git("commit", "--allow-empty", "-m", "release v0.23.6")
     release_sha = git("rev-parse", "HEAD")
-    git("tag", "v0.23.6")
+    git("tag", "-a", "-m", "release", "v0.23.6")
     git("commit", "--allow-empty", "-m", "local post-release commit")
     installed_sha = git("rev-parse", "HEAD")
     git("commit", "--allow-empty", "-m", "upstream main commit")
@@ -107,16 +87,8 @@ def official_checkout(tmp_path, isolated_profile_env, monkeypatch):
     monkeypatch.setattr(source_check, "remote_git_run", local_remote_git_run)
 
     responses = {
-        _STABLE_CHANNEL: (200, _stable_release_record(release_sha, "0.23.6")),
-        _MAIN_CHANNEL: (200, _source_main_record()),
-        "/repos/NousResearch/hermes-agent/releases/latest": (
-            200, {"tag_name": "v0.23.6", "draft": False, "prerelease": False},
-        ),
-        "/repos/NousResearch/hermes-agent/commits/v0.23.6": (
-            200, {"sha": release_sha},
-        ),
-        "/repos/NousResearch/hermes-agent/commits/main": (200, upstream_sha),
-        f"/repos/NousResearch/hermes-agent/compare/{installed_sha}...{upstream_sha}": (
+        "/repos/majorissuerep/hermes-agent/commits/main": (200, upstream_sha),
+        f"/repos/majorissuerep/hermes-agent/compare/{installed_sha}...{upstream_sha}": (
             200,
             {
                 "ahead_by": 1,
@@ -147,12 +119,11 @@ def official_checkout(tmp_path, isolated_profile_env, monkeypatch):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    monkeypatch.setattr(source_releases, "_PUBLIC_BASE", f"http://127.0.0.1:{server.server_port}")
     original = urllib.request.urlopen
 
     def local(request, *args, **kwargs):
         url = urlsplit(request.full_url)
-        assert url.hostname in {"api.github.com", "hermes-assets.nousresearch.com", "raw.githubusercontent.com"}
+        assert url.hostname in {"api.github.com", "raw.githubusercontent.com"}
         rewritten = urllib.request.Request(
             f"http://127.0.0.1:{server.server_port}{url.path}" + (f"?{url.query}" if url.query else ""),
             headers=dict(request.header_items()),
@@ -324,11 +295,11 @@ def test_set_install_channel_and_adopt_retired_channel_write_only_root_config(of
     token = set_hermes_home_override(str(env.worker))
     try:
         assert update_channel.channel_config_path() == root_cfg
-        set_install_channel("canary", env.repo)
+        set_install_channel("stable", env.repo)
     finally:
         reset_hermes_home_override(token)
     written2 = yaml.safe_load(root_cfg.read_text(encoding="utf-8"))
-    assert written2["update"]["installs"][key]["channel"] == "canary"
+    assert written2["update"]["installs"][key]["channel"] == "stable"
     assert written2["update"]["installs"][other_key]["channel"] == "stable"
     assert worker_cfg.read_bytes() == worker_before
 
@@ -337,13 +308,13 @@ def test_set_install_channel_and_adopt_retired_channel_write_only_root_config(of
         "source": str(env.repo),
         "home": str(env.worker),
         "channel_retirement": {
-            "original": {"path": str(env.repo), "channel": "canary"},
-            "destination": "stable",
+            "original": {"path": str(env.repo), "channel": "stable"},
+            "destination": "main",
         },
     })
     assert adopted is True
     written3 = yaml.safe_load(root_cfg.read_text(encoding="utf-8"))
-    assert written3["update"]["installs"][key]["channel"] == "stable"
+    assert written3["update"]["installs"][key]["channel"] == "main"
     assert worker_cfg.read_bytes() == worker_before
 
 

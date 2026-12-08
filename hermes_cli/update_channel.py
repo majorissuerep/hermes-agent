@@ -21,8 +21,9 @@ same path, and the channel opt-in must survive that.
 * Written by ``hermes update --set-channel <x>`` from inside an install
   (it knows its own id — the user never types a sha).
 * Shown by ``hermes update --install-id`` and the desktop About page.
-* Source installs select an R2 channel name, or use an explicit branch override.
-  Unconfigured official checkouts track ``stable``; forks and mirrors keep ``main``.
+* Source installs select ``stable`` or ``main`` (the only channels this fork publishes),
+  or use an explicit branch override. Unconfigured checkouts of the fork's official
+  origins (``hermes_cli.distribution``) track ``stable``; any other origin keeps ``main``.
   Bundles derive their channel from their baked identity, never these records.
   ``external`` installs have no configurable channel; the steward owns updates.
 
@@ -47,6 +48,8 @@ logger = logging.getLogger(__name__)
 CHANNEL_MAIN = "main"
 CHANNEL_STABLE = "stable"
 CHANNEL_CANARY = "canary"
+# The channels this fork publishes: release tags on origin, and origin's main branch.
+FORK_CHANNELS = (CHANNEL_STABLE, CHANNEL_MAIN)
 
 
 # A canary tag: the build kind as a prefix, then a full UTC build timestamp, then the exact stable
@@ -183,6 +186,16 @@ def commit_tag_for_date(version: str, date_utc: str) -> str:
     return f"commit.{date_utc}-v{core}"
 
 
+def require_fork_channel(channel: Any) -> str:
+    """``channel`` when this fork publishes it (stable or main), else a ValueError naming both."""
+    channel = validate_name(channel)
+    if channel not in FORK_CHANNELS:
+        raise ValueError(
+            f"This fork publishes only the stable and main update channels, not {channel!r}. "
+            "Use `hermes update --set-channel stable` (releases) or `--set-channel main` (every commit).")
+    return channel
+
+
 def install_id(project_root: Optional[Path] = None) -> str:
     """The sha16 id of the install at ``project_root`` (default: this one).
 
@@ -245,8 +258,9 @@ def _package_channel(stamp: dict) -> bool:
 def default_channel(project_root: Optional[Path] = None) -> str:
     """The channel an unconfigured install tracks.
 
-    A source checkout of the official repository follows the latest published
-    stable release. Forks, mirrors and checkout-less trees keep following main.
+    A source checkout of one of the fork's official origins (its GitHub mirror or its
+    forge) follows the latest stable release tag. Other origins and checkout-less trees
+    keep following main.
     ``electron-updater`` and ``app-installer`` bundles report their artifact
     channel: a canary artifact tracks canary, every other bundle
     tracks stable. The stamp's ``tag`` is the authority, the same fact
@@ -270,12 +284,12 @@ def default_channel(project_root: Optional[Path] = None) -> str:
 
 
 def _tracks_official_origin(root: Path) -> bool:
-    """True when ``root`` is a git checkout whose ``remote.origin.url`` is the official repo.
+    """True when ``root`` is a git checkout whose ``remote.origin.url`` is this fork's mirror or forge.
 
     Read from the git config file (no git process: the banner and boot paths call this).
-    Forks, mirrors and local-path origins publish no official releases.
+    Other forks and local-path origins publish none of this fork's releases.
     """
-    from hermes_cli.source_releases import _GITHUB_ORIGIN, OFFICIAL_REPOSITORY
+    from hermes_cli.distribution import is_official_origin
     from hermes_cli.update_lock import _git_common_dir
 
     common = _git_common_dir(root)
@@ -289,8 +303,7 @@ def _tracks_official_origin(root: Path) -> bool:
         if text.startswith("["):
             in_origin = text == '[remote "origin"]'
         elif in_origin and text.partition("=")[0].strip() == "url":
-            match = _GITHUB_ORIGIN.fullmatch(text.partition("=")[2].strip())
-            return bool(match) and match[1].lower() == OFFICIAL_REPOSITORY.lower()
+            return is_official_origin(text.partition("=")[2].strip())
     return False
 
 
@@ -327,14 +340,14 @@ def set_install_channel(
 
     Refuses when the update source belongs to the OS or package owner,
     including Microsoft Store, rather than this configuration.
-    Raises ``ValueError`` for an invalid channel or an OS-owned install.
+    Raises ``ValueError`` for an invalid or unpublished channel or an OS-owned install.
     """
     from hermes_cli.update_contract import COMMIT_BUILD_UPDATE_MESSAGE, is_commit_build
 
     root = Path(project_root) if project_root is not None else install_root()
     if is_commit_build(root):
         raise ValueError(COMMIT_BUILD_UPDATE_MESSAGE)
-    channel = validate_name(channel)
+    channel = require_fork_channel(channel)
 
     stamp = _read_stamp(root)
     if _package_channel(stamp) or stamp.get("updateMechanism") == "external":
@@ -362,10 +375,9 @@ def handle_metadata_args(args, project_root: Path) -> bool:
         print(str(exc))
         raise SystemExit(2) from exc
     print(f"Update channel for {key}: {channel}")
-    if channel == CHANNEL_CANARY:
-        print("Canary builds can write forward-incompatible state. Back up your data before switching.")
-    elif channel == CHANNEL_STABLE:
-        print("Switching to an older stable release may not read state written by canary. Back up your data first.")
+    if channel == CHANNEL_STABLE:
+        print("The next update may move this checkout back to the latest release, which may not read"
+              " state written by newer commits. Back up your data first.")
     return True
 
 

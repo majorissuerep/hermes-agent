@@ -1330,7 +1330,7 @@ def pytest_configure(config):
         "markers", "allow_real_home_io: explicitly bypass the test-only home I/O guard."
     )
     config.addinivalue_line(
-        "markers", "real_release_channels: keep the real R2 channel reader (no local source-branch stub)."
+        "markers", "real_release_channels: keep the real ls-remote stable lookup (no local origin/stable stub)."
     )
     config.addinivalue_line(
         "markers", "real_sessions_mode: keep the real dashboard.sessions reader (no legacy stub)."

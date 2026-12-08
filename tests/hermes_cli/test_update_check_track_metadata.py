@@ -6,7 +6,6 @@ import json
 import subprocess
 import threading
 import urllib.request
-from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +16,7 @@ import pytest
 
 pytestmark = pytest.mark.real_release_channels
 
-_OFFICIAL_URL = "https://github.com/NousResearch/hermes-agent.git"
+_OFFICIAL_URL = "https://github.com/majorissuerep/hermes-agent.git"
 
 
 def _write_yaml(path: Path, data: dict) -> None:
@@ -57,7 +56,7 @@ def _rest_client(repo: Path, root: Path, worker: Path, monkeypatch):
 @pytest.fixture
 def checkout_env(tmp_path, monkeypatch):
     import hermes_constants
-    from hermes_cli import github_api, source_check, source_releases
+    from hermes_cli import github_api, source_check
 
     fake_home = tmp_path / "userhome"
     root = fake_home / ".hermes"
@@ -87,7 +86,7 @@ def checkout_env(tmp_path, monkeypatch):
     git("init", "-b", "main")
     git("commit", "--allow-empty", "-m", "release v0.23.6")
     release_sha = git("rev-parse", "HEAD")
-    git("tag", "v0.23.6")
+    git("tag", "-a", "-m", "release", "v0.23.6")
     git("commit", "--allow-empty", "-m", "post-release main tip")
     main_tip = git("rev-parse", "HEAD")
     git("checkout", "-b", "feat/custom")
@@ -108,12 +107,8 @@ def checkout_env(tmp_path, monkeypatch):
     monkeypatch.setattr(source_check, "remote_git_run", local_remote_git_run)
 
     responses = {
-        "/repos/NousResearch/hermes-agent/releases/latest": (
-            200, {"tag_name": "v0.23.6", "draft": False, "prerelease": False},
-        ),
-        "/repos/NousResearch/hermes-agent/commits/v0.23.6": (200, {"sha": release_sha}),
-        "/repos/NousResearch/hermes-agent/commits/main": (200, main_tip),
-        "/repos/NousResearch/hermes-agent/commits/feat%2Fcustom": (200, custom_tip),
+        "/repos/majorissuerep/hermes-agent/commits/main": (200, main_tip),
+        "/repos/majorissuerep/hermes-agent/commits/feat%2Fcustom": (200, custom_tip),
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -129,12 +124,11 @@ def checkout_env(tmp_path, monkeypatch):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    monkeypatch.setattr(source_releases, "_PUBLIC_BASE", f"http://127.0.0.1:{server.server_port}")
     original = urllib.request.urlopen
 
     def local_open(request, *args, **kwargs):
         url = urlsplit(request.full_url)
-        assert url.hostname in {"api.github.com", "hermes-assets.nousresearch.com", "raw.githubusercontent.com"}
+        assert url.hostname in {"api.github.com", "raw.githubusercontent.com"}
         rewritten = urllib.request.Request(
             f"http://127.0.0.1:{server.server_port}{url.path}" + (f"?{url.query}" if url.query else ""),
             headers=dict(request.header_items()),
@@ -163,8 +157,6 @@ def checkout_env(tmp_path, monkeypatch):
 
 
 def test_up_to_date_rest_check_exposes_root_track_across_channels_for_named_profile(checkout_env, monkeypatch):
-    from hermes_cli import source_releases
-
     env = checkout_env
     client = _rest_client(env.repo, env.root, env.worker, monkeypatch)
 
@@ -217,45 +209,6 @@ def test_up_to_date_rest_check_exposes_root_track_across_channels_for_named_prof
     assert body["branch"] == "feat/custom"
     assert body["source_version"] is None
     assert body["ahead_of_release"] is None
-
-    # 5. Root configured to canary (pinned R2 release manifest), checkout at canary commit.
-    env.git("checkout", "--detach", env.main_tip)
-    _write_yaml(env.root / "config.yaml", _install_config(env.repo, "canary"))
-    canary_record = {
-        "schema": 1, "name": "canary", "repository": "NousResearch/hermes-agent",
-        "policy": "preview", "state": "active", "identity": {}, "nextSequence": 2,
-        "head": {"buildId": "canary-build", "sequence": 1},
-    }
-    canary_resolved = SimpleNamespace(
-        requested=canary_record,
-        terminal=canary_record,
-        manifest={
-            "schema": 1,
-            "request": {
-                "buildId": "canary-build",
-                "channel": "canary",
-                "sequence": 1,
-                "repository": "NousResearch/hermes-agent",
-                "commit": env.main_tip,
-                "sourceVersion": "0.24.0",
-                "version": "0.24.0+canary.20261204T000000Z",
-                "identity": {},
-                "bundleEnv": {},
-                "publicBase": "https://hermes-assets.nousresearch.com",
-            },
-            "packages": [],
-        },
-    )
-    monkeypatch.setattr(source_releases, "_resolve_channel", lambda name, repository: deepcopy(canary_resolved))
-    resp = client.get("/api/hermes/update/check?profile=worker&force=true")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["behind"] == 0
-    assert body["update_available"] is False
-    assert body["channel"] == "canary"
-    assert body["branch"] is None
-    assert body["source_version"] == "0.24.0"
-    assert body["ahead_of_release"] is False
 
 
 def test_default_stable_pin_without_proof_is_not_reported_ahead(checkout_env, monkeypatch, tmp_path):
