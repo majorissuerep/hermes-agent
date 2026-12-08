@@ -20,11 +20,15 @@ set -u
 # hygiene can't break the locked sync the way it used to before pm owned it.
 export UV_NO_CONFIG=1
 
-REPO_URL="${HERMES_REPO_URL:-https://github.com/NousResearch/hermes-agent.git}"
+# The fork's distribution identity, as hermes_cli/distribution.py holds it: the GitHub mirror
+# (the default source) and the development forge are both official origins.
+FORK_MIRROR_URL="https://github.com/majorissuerep/hermes-agent.git"
+FORK_FORGE_URL="git@git.theincompetent.dev:unpossible/hermes-agent.git"
+REPO_URL="${HERMES_REPO_URL:-$FORK_MIRROR_URL}"
 BRANCH="main"
 INSTALL_COMMIT=""
-# The update channel to install: stable (the latest published release, the default for the
-# official repository's main line) or main (every commit). An explicit choice is persisted.
+# The update channel to install: stable (the highest annotated vX.Y.Z release tag, the default
+# for the fork's official origins' main line) or main (every commit). An explicit choice is persisted.
 CHANNEL="${HERMES_INSTALL_CHANNEL:-}"
 INSTALL_DIR="${HERMES_INSTALL_DIR:-}"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
@@ -75,7 +79,7 @@ while [ $# -gt 0 ]; do
             echo "                  [--non-interactive] [--include-desktop] [--verbose]"
             echo "                  [--skip-browser] [--skip-computer-use]"
             echo
-            echo "  --channel       stable (default): the latest published release, then release"
+            echo "  --channel       stable (default): the latest release tag, then release"
             echo "                  to release. main: every commit. Also HERMES_INSTALL_CHANNEL;"
             echo "                  an explicit choice is saved like 'hermes update --set-channel'."
             echo "  --skip-browser  Do not install the browser (Chromium). Alias: --no-playwright."
@@ -685,31 +689,29 @@ chosen_channel() {
         }' "$config" | grep -E '^[a-z0-9]+(-[a-z0-9]+)*$' || :
 }
 
-# Forks and mirrors publish no official releases; they keep following their branch, as
-# hermes_cli.update_channel.default_channel decides.
+# The fork's official origins (mirror and forge, https or ssh, with or without .git) track
+# stable; any other origin keeps following its branch, as hermes_cli.update_channel.default_channel
+# decides.
 is_official_repo() {
-    printf '%s' "$1" | tr '[:upper:]' '[:lower:]' \
-        | grep -Eq '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)nousresearch/hermes-agent(\.git)?/?$'
+    local location
+    location="$(repo_location "$1")"
+    [ -n "$location" ] && { [ "$location" = "$(repo_location "$FORK_MIRROR_URL")" ] \
+        || [ "$location" = "$(repo_location "$FORK_FORGE_URL")" ]; }
+}
+# host/owner/repository of a remote URL (lowercased, no .git or trailing slash), or nothing.
+repo_location() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -nE \
+        -e 's#^(https://|ssh://git@)([^/:@]+)/(.+)$#\2/\3#p' \
+        -e 's#^git@([^/:]+):(.+)$#\1/\2#p' | sed -E 's#/+$##; s#\.git$##'
 }
 
-# The latest published stable release (vX.Y.Z), the release `hermes update` resolves for the
-# stable channel. github.com's /releases/latest redirect answers when the API quota is spent, and
-# origin's highest vX.Y.Z tag (final tags are pushed by the publication run) when github.com's web
-# endpoints are unreachable but git is not. $1 is the origin URL. Prints nothing when none answers.
+# The stable release (vX.Y.Z) `hermes update` resolves for the stable channel: the highest
+# ANNOTATED vX.Y.Z tag $1 (the origin URL) advertises, read with git alone. Lightweight tags
+# have no peeled ^{} line and never qualify. Prints nothing when none answers.
 latest_stable_release() {
     local tag
-    tag="$(curl -fsSL --connect-timeout 5 --max-time 20 -H 'Accept: application/vnd.github+json' \
-        https://api.github.com/repos/NousResearch/hermes-agent/releases/latest 2>/dev/null \
-        | sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-    if ! valid_stable_tag "$tag"; then
-        tag="$(curl -fsSI --connect-timeout 5 --max-time 20 \
-            https://github.com/NousResearch/hermes-agent/releases/latest 2>/dev/null \
-            | tr -d '\r' | sed -n 's#^[Ll]ocation:.*/releases/tag/\([^/]*\)$#\1#p' | tail -n 1)"
-    fi
-    if ! valid_stable_tag "$tag"; then
-        tag="$(git ls-remote --tags --refs "$1" 'refs/tags/v*' 2>/dev/null | sed 's#.*refs/tags/##' \
-            | grep -E '^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -n 1)"
-    fi
+    tag="$(git ls-remote --tags "$1" 'refs/tags/v*' 2>/dev/null | sed -n 's#^[0-9a-f]*[[:space:]]refs/tags/\(.*\)^{}$#\1#p' \
+        | grep -E '^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -n 1)"
     if valid_stable_tag "$tag"; then printf '%s' "$tag"; fi
 }
 # Same shape as hermes_cli.update_channel.STABLE_TAG_RE.
