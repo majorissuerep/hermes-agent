@@ -47,7 +47,9 @@ class VideoGenProvider(CatalogProviderBase):
     def capabilities(self) -> dict[str, Any]:
         """Supported features (keys below, all optional) used for soft validation,
         capability-gated params in the dynamic ``video_generate`` schema, and the
-        picker. Default fails closed: text-only, no optional features."""
+        picker. Default fails closed: text-only, no optional features. Optional
+        ``description_notes`` (list of str) are appended to the ``video_generate``
+        description as ``- <note>`` lines, for backend-specific usage the model needs."""
         return {
             "modalities": ["text"], "aspect_ratios": list(COMMON_ASPECT_RATIOS),
             "resolutions": list(COMMON_RESOLUTIONS), "max_duration": 10, "min_duration": 1,
@@ -73,12 +75,12 @@ _GENERATED_VIDEO_KIND = f"{provider_media.GENERATED_SUBDIR}/videos"
 
 
 def save_b64_video(b64_data: str,*, prefix: str="video", extension: str="mp4") -> Path:
-    """Retain base64 output in this profile's durable encrypted video artifacts."""
+    """Decode base64 video data into ``$HERMES_HOME/cache/generated/videos/``; return the path."""
     return provider_media.save_b64(_GENERATED_VIDEO_KIND, b64_data, prefix=prefix, extension=extension)
 
 
 def save_bytes_video(raw: bytes,*, prefix: str="video", extension: str="mp4") -> Path:
-    """Retain video bytes (e.g. an HTTP download body) as authenticated ciphertext."""
+    """Write raw video bytes (e.g. an HTTP download body) to the cache."""
     return provider_media.save_bytes(_GENERATED_VIDEO_KIND, raw, prefix=prefix, extension=extension)
 
 
@@ -97,7 +99,7 @@ def save_url_video(
     require_video_content_type: bool = False,
     trusted_origin: bool = False,
 ) -> Path:
-    """Download an (often ephemeral) video URL into durable encrypted artifacts;
+    """Download an (often ephemeral) video URL into ``$HERMES_HOME/cache/generated/videos/``;
     raises on network / HTTP / oversize / empty errors so callers can fall back to the URL.
     ``trusted_origin`` is only for URLs built from the operator's configured provider
     ``base_url`` (see ``provider_media.save_url``)."""

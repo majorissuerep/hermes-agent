@@ -3,7 +3,7 @@
 A suggestion is a ready-to-run cron job spec the user accepts (creates the real job) or dismisses
 (latched by ``dedup_key`` so it is never re-offered). Every proposal flows through here regardless
 of source: ``catalog`` (curated starters), ``blueprint`` (skill ``blueprint:`` blocks, see
-``tools/blueprints.py``), ``usage`` (self-improvement review), ``integration`` (connected account).
+``cron/skill_blueprints.py``), ``usage`` (self-improvement review), ``integration`` (connected account).
 Accepting calls ``cron.jobs.create_job`` with the stored ``job_spec`` — no second job engine;
 nothing auto-creates (consent-first). Storage mirrors ``cron/jobs.py`` (atomic replace, 0600).
 """
@@ -172,13 +172,20 @@ def accept_suggestion(ref: str, *, origin: Optional[dict[str, Any]] = None) -> O
     if not s or s.get("status") != _STATUS_PENDING:
         return None
 
-    from cron.jobs import create_job
+    from cron.scheduler import (
+        CronSchedulerRegistrationError, create_job_with_scheduler_registration,
+    )
 
     spec = dict(s.get("job_spec") or {})
     if origin is not None and "origin" not in spec:
         spec["origin"] = origin
 
-    job = create_job(**spec)
+    try:
+        job = create_job_with_scheduler_registration(**spec)
+    except CronSchedulerRegistrationError:
+        # The job is already durable: resolve the suggestion so a retry cannot create a second copy.
+        _set_status(s["id"], _STATUS_ACCEPTED)
+        raise
     _set_status(s["id"], _STATUS_ACCEPTED)
     return job
 

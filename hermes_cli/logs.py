@@ -9,6 +9,8 @@ Usage examples::
     hermes logs                    # last 50 lines of agent.log
     hermes logs -f                 # follow agent.log in real time
     hermes logs errors             # last 50 lines of errors.log
+    hermes logs gateway -n 100    # last 100 lines of gateway.log
+    hermes logs gui -f            # follow gui.log (dashboard/pty/ws)
     hermes logs desktop -f        # follow desktop.log (Electron app boot/backend)
     hermes logs update            # last 50 lines of update.log (hermes update mirror)
     hermes logs handoff           # last 50 lines of desktop-update-handoff.log
@@ -27,18 +29,34 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from hermes_constants import display_hermes_home, get_default_hermes_root, get_hermes_home
+from hermes_logging import canonical_logger_name
 
 # Known log files (name → filename)
 LOG_FILES = {
     "agent": "agent.log",
     "errors": "errors.log",
-    "update": "update.log",  # Native updater's durable stdout/stderr mirror.
-    "mcp": "mcp-stderr.log",  # Outgoing stdio MCP subprocess diagnostics.
+    "gateway": "gateway.log",
+    "gui": "gui.log",
+    "desktop": "desktop.log",
+    # Full stdout/stderr mirror of the last `hermes update` runs (written by
+    # hermes_cli.main's _UpdateOutputStream; append-only across runs). When a
+    # Desktop-driven update fails at the Electron rebuild the ONLY artifacts
+    # holding the root cause are this file and the hand-off log below, so
+    # `hermes logs list` (a directory scan) showing them without readable
+    # keys was an inconsistency of its own.
+    "update": "update.log",
+    # Desktop-driven update hand-off (scripts/desktop-update/windows.ps1 +
+    # posix.sh): stage log including the `desktop --force-build --build-only`
+    # retry stderr.
+    "handoff": "desktop-update-handoff.log",
+    # Every stdio MCP subprocess's stderr (tools/mcp/client.py redirects it
+    # here, with per-server session markers) — the "MCP output channel".
+    "mcp": "mcp-stderr.log",
 }
 
 # Written to the ROOT home whatever profile is active: ``hermes update`` mutates the checkout every
 # profile shares, and its mirror (main_dashboard) + the Desktop hand-off scripts write <root>/logs.
-ROOT_HOME_LOGS = frozenset({"update"})
+ROOT_HOME_LOGS = frozenset({"update", "handoff"})
 
 
 def log_file_path(log_name: str) -> Optional[Path]:
@@ -92,7 +110,7 @@ def _extract_logger_name(line: str) -> Optional[str]:
 
 def _line_matches_component(line: str, prefixes: Sequence[str]) -> bool:
     name = _extract_logger_name(line)
-    return name is not None and name.startswith(tuple(prefixes))
+    return name is not None and canonical_logger_name(name).startswith(tuple(prefixes))
 
 
 def _matches_filters(
@@ -151,7 +169,8 @@ def tail_log(
     Parameters
     ----------
     log_name
-        Which log to read: ``"agent"``, ``"errors"``, ``"update"``, or ``"mcp"``.
+        Which log to read: ``"agent"``, ``"errors"``, ``"gateway"``, ``"gui"``,
+        ``"desktop"``, ``"update"``, ``"handoff"``.
     num_lines
         Number of recent lines to show (before follow starts).
     follow
@@ -163,7 +182,7 @@ def tail_log(
     since
         Relative time string (e.g. ``"1h"``, ``"30m"``).
     component
-        Component name to filter by (e.g. ``"tui"``, ``"tools"``).
+        Component name to filter by (e.g. ``"gateway"``, ``"tools"``).
     """
     filename = LOG_FILES.get(log_name)
     if filename is None:
@@ -239,24 +258,42 @@ def _read_tail(path: Path, num_lines: int, *, has_filters: bool = False, **filte
 
 
 def _read_all_lines(path: Path) -> list:
-    from hermes_security.io import _home_for
-
-    if _home_for(path) is not None:
-        from hermes_security import frames
-
-        text = b"".join(frames.read_frames(path, purpose="log")).decode("utf-8", errors="replace")
-        return [line if line.endswith("\n") else line + "\n" for line in text.splitlines(True)]
     with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
         return f.readlines()
 
 
-def _read_last_n_lines(path: Path, n: int) -> list:
-    """Read the last N lines; large plaintext files use backwards chunked reads."""
-    from hermes_security.io import _home_for
+def _sealed_log(path: Path):
+    """``(vault, offset after the last whole record)`` when *path* is a sealed log of an encrypted
+    home (``hermes_security.frames``), else None: its bytes are ciphertext, never lines."""
+    from hermes_security.detect import vault_home
 
-    # Authenticated frames must be read from their boundaries, never arbitrary byte offsets.
-    if _home_for(path) is not None:
-        return _read_all_lines(path)[-n:]
+    if vault_home(path.parent) is None:
+        return None
+    from hermes_security.errors import VaultIntegrityError
+    from hermes_security.frames import read_from
+    from hermes_security.vault import require_unlocked
+
+    vault = require_unlocked(path)
+    try:
+        read_from(path, 0, vault=vault, purpose="log")
+    except VaultIntegrityError:
+        return None  # written in the clear by a child process (an MCP server's stderr): read as text
+    return vault
+
+
+def _sealed_lines(path: Path, vault, offset: int = 0) -> tuple[list, int]:
+    """The lines of the sealed log *path* from record offset *offset*, and the offset after them."""
+    from hermes_security.frames import read_from
+
+    data, end = read_from(path, offset, vault=vault, purpose="log")
+    return data.decode("utf-8", errors="replace").splitlines(keepends=True), end
+
+
+def _read_last_n_lines(path: Path, n: int) -> list:
+    """Read the last N lines; files over 1MB are read in growing chunks from the end."""
+    vault = _sealed_log(path)
+    if vault is not None:
+        return _sealed_lines(path, vault)[0][-n:]
     try:
         size = path.stat().st_size
         if size == 0:
@@ -289,32 +326,10 @@ def _read_last_n_lines(path: Path, n: int) -> list:
 def _follow_log(path: Path, **filters) -> None:
     """Poll a log file for new content and print matching lines."""
     keep = _LineFilter(**filters)
-    from hermes_security.io import _home_for
-
-    home = _home_for(path)
-    if home is not None:
-        from hermes_security import frames
-        from hermes_security.profile_binding import for_file
-
-        vault = for_file(path)
-        with open(path, "rb") as stream:
-            existing = stream.read()
-            _, consumed = frames.split_stream(existing, vault=vault, purpose="log", strict=True)
-            pending = existing[consumed:]
-            del existing
-            while True:
-                chunk = stream.read(65536)
-                if not chunk:
-                    time.sleep(0.3)
-                    continue
-                pending += chunk
-                payloads, consumed = frames.split_stream(pending, vault=vault, purpose="log", strict=True)
-                pending = pending[consumed:]
-                for payload in payloads:
-                    for line in payload.decode("utf-8", errors="replace").splitlines(keepends=True):
-                        if keep(line):
-                            print(line, end="")
-                            sys.stdout.flush()
+    vault = _sealed_log(path)
+    if vault is not None:
+        _follow_sealed_log(path, vault, keep)
+        return
     with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
         # Seek to end
         f.seek(0, 2)
@@ -325,6 +340,19 @@ def _follow_log(path: Path, **filters) -> None:
             elif keep(line):
                 print(line, end="")
                 sys.stdout.flush()
+
+
+def _follow_sealed_log(path: Path, vault, keep) -> None:
+    """Print the records appended to a sealed log, as they arrive."""
+    offset = _sealed_lines(path, vault)[1]
+    while True:
+        lines, offset = _sealed_lines(path, vault, offset)
+        if not lines:
+            time.sleep(0.3)
+        for line in lines:
+            if keep(line):
+                print(line, end="")
+        sys.stdout.flush()
 
 
 def _size_label(size: int) -> str:

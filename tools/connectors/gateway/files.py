@@ -203,23 +203,26 @@ def _stage_one(client: Any, plan: PlannedCall, raw: str, task_id: Optional[str])
 
 def _readable_file(raw: str, task_id: Optional[str]) -> str:
     """The host path of a file the model may send, by the media-delivery rule; else ``FileInputError``."""
-    from agent.file_safety import get_model_read_block_error
+    from gateway.platforms.base import validate_media_delivery_path
+    from gateway.session_context import get_session_env
 
     candidate = _backend_path(raw, task_id)
+    allowed = validate_media_delivery_path(candidate, session_key=get_session_env("HERMES_SESSION_KEY", ""))
+    if allowed:
+        return allowed
     if not Path(candidate).is_file():
         raise FileInputError("FILE_NOT_FOUND", f"{raw} is not a regular file on this machine.",
                              hint="Pass the path of an existing file.")
-    if not get_model_read_block_error(candidate):
-        return str(Path(candidate).resolve())
     raise FileInputError(
         "FILE_NOT_ALLOWED", f"{raw} may not leave this machine: the file-sending policy refuses it.",
-        hint="Choose a non-secret file readable by this session's local file tools.")
+        hint="Files under the Hermes downloads and cache folders, or a folder listed in "
+             "gateway.media_delivery_allow_dirs, can be sent.")
 
 
 def _backend_path(raw: str, task_id: Optional[str]) -> str:
     """``raw`` as an absolute path in the terminal backend's namespace, resolved the way the file
     tools resolve it. Backends whose files live on another machine are refused, as ``MEDIA:`` is."""
-    from tools.file_tools_paths import _resolve_path_for_task, _terminal_env_type_for_task
+    from terminal_backends.workspace_paths import _resolve_path_for_task, _terminal_env_type_for_task
 
     task = task_id or "default"
     backend = _terminal_env_type_for_task(task)
@@ -228,34 +231,7 @@ def _backend_path(raw: str, task_id: Optional[str]) -> str:
             "FILE_NOT_ALLOWED", f"Files in the {backend} terminal backend are not on this machine, "
             "so they cannot be sent as a connector file input.",
             hint="Use a file on this machine, or switch to the local or Docker terminal backend.")
-    path = str(_resolve_path_for_task(raw, task))
-    return _docker_host_path(path) if backend == "docker" else path
-
-
-def _docker_host_path(path: str) -> str:
-    """Read only the host subtree explicitly bound into the selected Docker backend."""
-    from pathlib import PurePosixPath
-    from tools.credential_files import get_cache_directory_mounts
-    from tools.environments.docker import _split_volume_spec
-    from tools.terminal_tool import _get_env_config
-
-    mounts = {PurePosixPath(mount["container_path"]): Path(mount["host_path"]).resolve()
-              for mount in get_cache_directory_mounts()}
-    for spec in _get_env_config().get("docker_volumes", []):
-        if split := _split_volume_spec(spec):
-            host, target = split
-            mounts[PurePosixPath(target)] = Path(host).expanduser().resolve()
-    for target in sorted(mounts, key=lambda item: len(item.parts), reverse=True):
-        try:
-            relative = PurePosixPath(path).relative_to(target)
-        except ValueError:
-            continue
-        root = mounts[target]
-        candidate = root.joinpath(*relative.parts).resolve()
-        if candidate.is_relative_to(root):
-            return str(candidate)
-        raise FileInputError("FILE_NOT_ALLOWED", "The Docker file escapes its configured host mount.")
-    raise FileInputError("FILE_NOT_ALLOWED", "The Docker file is not in a configured readable host mount.")
+    return str(_resolve_path_for_task(raw, task))
 
 
 def _read_bytes(raw: str, path: str) -> bytes:

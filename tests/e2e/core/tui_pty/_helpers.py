@@ -16,6 +16,7 @@ the tmux server and every process of the pane's session by session id, never by 
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import shlex
@@ -23,6 +24,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import termios  # windows-footgun: ok — tmux/pty suite, skipped off Linux
 import time
@@ -36,7 +38,8 @@ import pytest
 from tests.e2e.core._pending_fixes import known_failure
 from tests.e2e.core.terminal._pty import cmdline, poll, session_members
 from tests.e2e.core.terminal._vt import Screen
-from tests.e2e.vault_home import connect_state, fixture_password, prepare_fixture_tui, write_encrypted_home
+from tests.fakes.fake_llm_provider import write_hermes_home
+from tests.fixtures.child_env import hermes_child_env, prebuilt_tui_env
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 TITLE = "Scripted session title"
@@ -73,6 +76,26 @@ def require_tui() -> None:
     if os.environ.get("HERMES_E2E_REQUIRE_TUI") == "1" and missing != ["tmux"]:
         pytest.fail(f"{missing} missing but HERMES_E2E_REQUIRE_TUI=1")
     pytest.skip(f"needs {missing}")
+
+
+def private_tui_dir(root: Path) -> Path:
+    """A private copy of the prebuilt bundle for ``HERMES_TUI_DIR``.
+
+    A checkout launch of ``hermes --tui`` re-runs esbuild on ``ui-tui/dist/entry.js`` every
+    time, non-atomically, so a TUI started by another worker (or another e2e suite) while it
+    rebuilds dies with a Node ``SyntaxError`` on a half-written bundle. The prebuilt-bundle path
+    runs the same file without rebuilding; a copy that ``node --check`` accepts is immune to
+    concurrent rebuilds of the shared one.
+    """
+    src = REPO_ROOT / "ui-tui" / "dist" / "entry.js"
+    dest = root / "tui" / "dist" / "entry.js"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(20):
+        shutil.copyfile(src, dest)
+        if subprocess.run(["node", "--check", str(dest)], capture_output=True, timeout=60, check=False).returncode == 0:
+            return dest.parent.parent
+        time.sleep(0.5)  # caught a rebuild mid-write; take another copy
+    raise AssertionError(f"{src} never parsed (a rebuild kept rewriting it?)")
 
 
 def words(tag: str, n: int, start: int = 0) -> list[str]:
@@ -202,7 +225,8 @@ class TmuxTui:
 
     def __init__(self, root: Path, base_url: str, *, cols: int = 120, rows: int = 50,
                  extra_config: str = "", args: Iterable[str] = ("--yolo",), inline: bool = False,
-                 env_extra: dict[str, str] | None = None, write_home: bool = True) -> None:
+                 env_extra: dict[str, str] | None = None, write_home: bool = True,
+                 tui_dir: Path | None = None) -> None:
         self.root = root
         self.home = root / "home"
         self.hermes_home = self.home / ".hermes"
@@ -215,7 +239,7 @@ class TmuxTui:
             sock = Path(self._sock_dir) / "s"
         self.sock = str(sock)
         if write_home:
-            write_encrypted_home(self.hermes_home, base_url, extra_config=BASE_CONFIG + extra_config)
+            write_hermes_home(self.hermes_home, base_url, extra_config=BASE_CONFIG + extra_config)
         for sub in ("tmp", "work"):
             (root / sub).mkdir(parents=True, exist_ok=True)
         conf = root / "tmux.conf"
@@ -223,19 +247,14 @@ class TmuxTui:
             # window-size manual must be set after the session exists (tmux 3.3 dies on it here).
             "set -g history-limit 100000\nset -g status off\nset -g remain-on-exit on\n"
             "set -g default-terminal tmux-256color\nset -g escape-time 10\n", encoding="utf-8")
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("HERMES_", "TMUX", "OPENAI_", "OPENROUTER_", "ANTHROPIC_"))}
+        env = hermes_child_env(lambda k: not k.startswith(("HERMES_", "TMUX", "OPENAI_", "OPENROUTER_", "ANTHROPIC_")))
         env.update(HOME=str(self.home), HERMES_HOME=str(self.hermes_home), PYTHONPATH=str(REPO_ROOT),
                    TMPDIR=str(root / "tmp"), LANG="C.UTF-8", LC_ALL="C.UTF-8", PYTHONUNBUFFERED="1",
-                   HERMES_STATE_DB_GUARD_BYPASS="1", HERMES_TUI_INLINE="1" if inline else "0")
+                   HERMES_STATE_DB_GUARD_BYPASS="1", HERMES_TUI_INLINE="1" if inline else "0",
+                   **prebuilt_tui_env(tui_dir or private_tui_dir(root)))
         env.update(env_extra or {})
-        for tool_env in ("HERMES_RUNTIME_DIR",):
-            if tool_env in os.environ:
-                env[tool_env] = os.environ[tool_env]
-        prepare_fixture_tui(Path(env["HERMES_HOME"]), REPO_ROOT)
-        from hermes_cli._launchers import runtime_command
-
-        argv = [*runtime_command(REPO_ROOT), "chat", *args]
+        self._gateway_home = env["HERMES_HOME"]  # env_extra may point several TUIs at one home
+        argv = [sys.executable, "-m", "hermes_cli.main", "--tui", *args]
         subprocess.run(["tmux", "-S", self.sock, "-f", str(conf), "new-session", "-d", "-s", "p",
                         "-x", str(cols), "-y", str(rows), "-c", str(root / "work"), *argv],
                        env=env, check=True, timeout=30)
@@ -250,13 +269,6 @@ class TmuxTui:
         self._zombie_since = self._reap_nudged = 0.0
         self.reap_nudges = 0
         self.seen: set[int] = set()
-        password = fixture_password(Path(env["HERMES_HOME"]))
-        poll(lambda: "Unlock master password:" in "\n".join(self.rows()),
-             timeout=60, what="public vault unlock prompt")
-        subprocess.run(["tmux", "-S", self.sock, "load-buffer", "-b", "vault-unlock", "-"],
-                       input=password.encode(), check=True, timeout=10, capture_output=True)
-        self.tmux("paste-buffer", "-b", "vault-unlock", "-d", "-t", "p")
-        self.tmux("send-keys", "-t", "p", "Enter")
 
     # -- tmux ------------------------------------------------------------------------------------
 
@@ -514,6 +526,13 @@ class TmuxTui:
                     os.kill(pid, signal.SIGKILL)  # windows-footgun: ok — Linux-only suite
                 except (ProcessLookupError, PermissionError):
                     pass
+        # The TUI's auto-spawned gateway daemon detaches from the pane's session: stop it too, so
+        # nothing outlives the test and the next TUI on this home starts cold.
+        with contextlib.suppress(OSError, ValueError, KeyError, ProcessLookupError):
+            lock = json.loads(Path(self._gateway_home, "gateway.lock").read_text())
+            if lock["hermes_home"] == self._gateway_home:
+                os.kill(int(lock["pid"]), signal.SIGTERM)  # windows-footgun: ok — Linux-only suite
+                poll(lambda: not _alive(int(lock["pid"])), timeout=15, what="sandbox gateway exit")
         return survivors
 
     # -- persisted state -------------------------------------------------------------------------
@@ -522,7 +541,7 @@ class TmuxTui:
         db = self.hermes_home / "state.db"
         if not db.exists():
             return []
-        conn = connect_state(db)
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
         try:
             return conn.execute(sql, args).fetchall()
         except sqlite3.OperationalError:

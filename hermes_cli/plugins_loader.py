@@ -1,4 +1,4 @@
-"""Plugin loading: directory/entry-point module import, portable packages,
+"""Plugin loading: directory/entry-point module import, deferred bundled platforms, portable packages,
 dependency/config-schema warnings. Mixed into :class:`hermes_cli.plugins.PluginManager`.
 
 Origin-internal names (``PluginContext``, ``LoadedPlugin``, ``_PLUGINS_DEBUG`` …) are imported lazily
@@ -47,6 +47,8 @@ _MAX_ABANDONED_LOADERS = 8
 _LOADER_THREAD_PREFIX = "plugin-load:"  # names each deadline-bounded load worker; the re-arm guard matches it
 _ABANDONED_LOADERS: list[threading.Thread] = []
 _ABANDONED_LOADERS_LOCK = threading.Lock()
+# Guards creating a manager's plugin host, so concurrent first callers share one host process.
+_PLUGIN_HOST_CREATE_LOCK = threading.Lock()
 # PluginContexts of the outermost deadline-bounded load; set only inside its worker.
 _IN_PLUGIN_LOAD: contextvars.ContextVar[Optional[list[PluginContext]]] = contextvars.ContextVar(
     "hermes_plugin_load_scope", default=None,
@@ -152,10 +154,20 @@ def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[],
 
 
 def _evict_modules(module_name: str) -> None:
-    """Drop ``module_name`` and every ``module_name.*`` submodule from ``sys.modules``."""
+    """Drop ``module_name`` and every ``module_name.*`` submodule from ``sys.modules``.
+
+    ``sys.modules`` is process-global, so any concurrent import — another profile's plugin
+    load, a lazy import on a worker thread — mutates it while this runs. The ``list()`` is
+    load-bearing, not a style choice: it is one atomic C-level copy, where iterating the live
+    mapping raises ``RuntimeError: dictionary changed size during iteration`` and
+    ``PluginLoaderMixin._load_plugin_scoped`` degrades that to a warning that loses the whole
+    plugin. ``pop`` (not ``del``) keeps the snapshot-to-delete window tolerant of a key another
+    evictor already removed.
+    """
     prefix = f"{module_name}."
-    for name in [n for n in sys.modules if n == module_name or n.startswith(prefix)]:
-        del sys.modules[name]
+    for name in list(sys.modules):  # snapshot first — never iterate the live mapping
+        if name == module_name or name.startswith(prefix):
+            sys.modules.pop(name, None)
 
 
 def _serialized_replacement(method):
@@ -166,6 +178,13 @@ def _serialized_replacement(method):
             return method(*args, **kwargs)
 
     return wrapped
+
+
+class PluginHomeMoved(RuntimeError):
+    """No profile name leads to a plugin manager's directory any more: a linked profile was repointed, renamed out of
+    its root or removed while the process ran (``PluginManager.owner_home``). Its plugin work is refused until a
+    restart opens the profile again: the directory alone reads as an unmarked profile, so a marked profile's
+    run-elsewhere marker would go unseen and its own launcher and files would be used."""
 
 
 @contextmanager
@@ -185,18 +204,164 @@ def _load_error_text(exc: BaseException) -> str:
     return str(exc)
 
 
-def _dist_installed(req: str) -> Optional[bool]:
-    """Best-effort presence probe on a requirement's distribution name; ``None`` when unprobeable."""
-    dist = re.split(r"[<>=!~\[;\s]", req, maxsplit=1)[0].strip()
+def _dist_name(req: str) -> str:
+    return re.split(r"[<>=!~\[;\s]", req, maxsplit=1)[0].strip()
+
+
+def _dist_installed(req: str, path: Optional[list[str]] = None,
+                    walked: Optional[set[tuple[str, str]]] = None) -> Optional[bool]:
+    """Best-effort probe: a distribution the requirement accepts is installed (on ``path`` when given,
+    else this process's ``sys.path``); ``None`` when unprobeable. The version counts: a running
+    process holding ``x 1.2`` cannot serve a plugin that now requires ``x>=1.3``. So do its extras:
+    ``httpcore[http2]`` with ``h2`` absent fails the plugin's imports just the same. ``walked`` is
+    the (distribution, extra) pairs already followed in this check."""
+    walked = set() if walked is None else walked
+    dist = _dist_name(req)
     if not dist:
         return None
     try:
-        importlib.metadata.version(dist)
-        return True
-    except importlib.metadata.PackageNotFoundError:
-        return False
+        found = next(iter(importlib.metadata.distributions(name=dist, path=path) if path
+                          else importlib.metadata.distributions(name=dist)), None)
     except Exception:
         return None
+    if found is None:
+        return False
+    try:
+        from packaging.requirements import Requirement
+        from packaging.utils import canonicalize_name
+        parsed = Requirement(req)
+        if not parsed.specifier.contains(found.version, prereleases=True):
+            return False
+    except (ImportError, ValueError):  # no packaging, or an unparseable requirement/version: presence decides
+        return True
+    for extra in sorted(parsed.extras):
+        # *walked* ends cycles between extras, within one distribution or across several
+        # (``alpha[x]`` -> ``beta[y]`` -> ``alpha[x]``), as ``pm.nix_admission._unmet`` does.
+        edge = (canonicalize_name(parsed.name), canonicalize_name(extra))
+        if edge in walked:
+            continue
+        walked.add(edge)
+        if any(_dist_installed(dep, path, walked) is False for dep in _extra_requirements(found, extra)):
+            return False
+    return True
+
+
+def _extra_requirements(found: importlib.metadata.Distribution, extra: str) -> list[str]:
+    """What ``found`` requires only for ``extra`` (the marker holds with it, not without it), as
+    requirement strings without their marker; its base requirements were the installer's job."""
+    from packaging.requirements import InvalidRequirement, Requirement
+
+    wanted = []
+    for line in found.requires or ():
+        try:
+            dep = Requirement(line)
+            if dep.marker is not None and dep.marker.evaluate({"extra": extra}) \
+                    and not dep.marker.evaluate({"extra": ""}):
+                dep.marker = None
+                wanted.append(str(dep))
+        except (InvalidRequirement, ValueError, KeyError):
+            continue
+    return wanted
+
+
+def missing_python_dependencies(manifest: Any) -> list[str]:
+    """The plugin's effective Python requirements (:func:`_declared_requirements`) this process
+    cannot import.
+
+    A requirement whose environment marker excludes this interpreter is never missing: PM does not
+    install it here, so reporting it would ask for a restart or repair that can never help."""
+    return unsatisfied_python_requirements(_declared_requirements(manifest))
+
+
+def missing_dependencies_in(plugin_dir: Path) -> list[str]:
+    """:func:`missing_python_dependencies` for a plugin directory, read without a manifest (a memory
+    provider resolved by name)."""
+    return unsatisfied_python_requirements(_directory_requirements(Path(plugin_dir)))
+
+
+def unsatisfied_python_requirements(requirements: tuple[str, ...]) -> list[str]:
+    return [req for req in requirements if _applies_here(req) and _dist_installed(req) is False]
+
+
+def _declared_requirements(manifest: Any) -> tuple[str, ...]:
+    """What PM installs into Hermes's environment for this plugin: its declaration read the way
+    admission reads it (``pm.plugin_declarations.read_python_declaration`` — an authored
+    ``pyproject.toml`` first, then ``python_dependencies`` / ``pip_dependencies``; nothing for a
+    ``python_runtime: external`` sidecar). A plugin with no directory (an entry point) has only its
+    manifest list."""
+    path = getattr(manifest, "path", None)
+    if not path or not Path(path).is_dir():
+        return tuple(getattr(manifest, "python_dependencies", None) or ())
+    return _directory_requirements(Path(path))
+
+
+def _directory_requirements(path: Path) -> tuple[str, ...]:
+    from pm.plugin_declarations import read_python_declaration
+    try:
+        return read_python_declaration(path).install_requirements
+    except (OSError, ValueError):  # a declaration PM cannot read is refused at admission, not ours to report
+        return ()
+
+
+def hermes_fit_error(manifest: Any) -> Optional[str]:
+    """Why this Hermes is not one the plugin accepts: ``requires_hermes``, then the plugin's own
+    requirement on ``hermes-agent``. PM's build leaves such a plugin out by the same gate
+    (``pm.workspace.hermes_fit_error``), so it is skipped here rather than imported without its
+    dependencies, and loads again once Hermes fits."""
+    from hermes_cli.plugins_manifest import requires_hermes_error
+
+    reason = requires_hermes_error(manifest)
+    path = getattr(manifest, "path", None)
+    if reason or not path or not Path(path).is_dir():
+        return reason
+    from pm.plugin_declarations import read_python_declaration
+    from pm.workspace import core_requirement_error
+    try:
+        return core_requirement_error(read_python_declaration(Path(path)))
+    except (OSError, ValueError):  # a declaration PM cannot read is refused at admission, not ours to report
+        return None
+
+
+def _applies_here(req: str) -> bool:
+    if ";" not in req:
+        return True
+    try:
+        from packaging.requirements import InvalidRequirement, Requirement
+    except ImportError:
+        return True
+    try:
+        marker = Requirement(req).marker
+        return marker is None or marker.evaluate()
+    except (InvalidRequirement, ValueError, KeyError):  # unparseable: keep reporting it
+        return True
+
+
+def installed_in_selected_environment(requirements: list[str]) -> bool:
+    """Whether every one of *requirements* is in the dependency environment PM currently selects.
+
+    Activation is a boot decision (``pm.environments.activate_dependencies``): a gateway or dashboard
+    that was running when ``hermes plugins enable`` committed a new generation keeps the old one. A
+    requirement it cannot import that the selected generation carries therefore needs a restart, not
+    a repair. False when unknown."""
+    try:
+        from pm.environments import selected_venv, site_packages
+        from pm.paths import repo_root
+
+        site = str(site_packages(selected_venv(repo_root())))
+        return bool(requirements) and all(_dist_installed(req, [site]) for req in requirements)
+    except (OSError, RuntimeError, ValueError):  # unreadable or invalid selection record
+        return False
+
+
+def adopt_published_dependencies() -> bool:
+    """Whether this process just moved onto a dependency generation published after it booted."""
+    from pm.environments_adopt import adopt_published
+    from pm.paths import repo_root
+    try:
+        return adopt_published(repo_root())
+    except (OSError, RuntimeError, ValueError):  # unreadable selection: keep the restart remedy
+        logger.debug("dependency generation adoption failed", exc_info=True)
+        return False
 
 
 class PluginLoaderMixin:
@@ -204,13 +369,14 @@ class PluginLoaderMixin:
         """Subscribe to "a discovery sweep loaded plugins this process did not have": fires from INSIDE
         :meth:`discover_and_load` (never emitted by an install RPC) with one
         ``{name, key, activated_now, deferred}`` summary per NEWLY loaded plugin — every plugin at boot,
-        just the newcomer after a native install-enable-update or a tool-triggered forced discovery
-        (which runs ``discover_plugins(force=True)``; a non-forced call
+        just the newcomer after a mid-run ``hermes plugins install/enable``, Desktop / dashboard /
+        ``plugins.manage`` install-enable-update, a tool-triggered force re-discovery or the gateway's
+        ``reload-plugins`` verb (all of which run ``discover_plugins(force=True)``; a non-forced call
         short-circuits on ``_discovered`` and never fires). See
         :func:`hermes_cli.plugins_activation.plugin_activation_summary` for the payload: ``activated_now``
-        (native commands/hooks, live at once) vs ``deferred`` (``tools``/``prompt``
+        (gateway commands/transforms/hooks/callbacks, live at once) vs ``deferred`` (``tools``/``prompt``
         until the next session, ``mcp_servers`` — the plugin's mcp.json server names — until ``mcp.reload``).
-        Listeners belong to the native runtime, not to a plugin, so ``unload()``
+        Listeners belong to the process (gateway runner, TUI server), not to a plugin, so ``unload()``
         never clears them. Returns an unsubscribe callable. Fires on the discovering thread with the
         discovery lock released; marshal onto your own loop."""
         if not callable(callback):
@@ -240,30 +406,217 @@ class PluginLoaderMixin:
             except Exception:
                 logger.warning("plugin-loaded listener %r raised", callback, exc_info=True)
 
+    @staticmethod
+    def _platform_name_from_manifest(manifest: PluginManifest) -> str:
+        """Derive the platform name without importing the adapter: strip a trailing ``-platform`` from the
+        manifest name, else the directory basename (the bundled convention)."""
+        name = manifest.name or ""
+        if name.endswith("-platform"):
+            return name[: -len("-platform")]
+        return Path(manifest.path).name if manifest.path else name
 
+    def _register_deferred_platform(self, manifest: PluginManifest) -> None:
+        """Register a lazy loader for a bundled platform: the adapter imports only when the
+        ``platform_registry`` is first asked for it; a placeholder ``LoadedPlugin`` keeps it visible in
+        ``hermes plugins list`` until then."""
+        from hermes_cli.plugins import LoadedPlugin
+        lookup_key = manifest_key(manifest)
+        loaded = LoadedPlugin(manifest=manifest, enabled=True, deferred=True)
+        self._plugins[lookup_key] = loaded
+        if not self._lease_deferred_platform(manifest, lookup_key):
+            # Fall back to eager loading so the platform is never silently lost. Runs outside the
+            # replacement transaction: the eager load's register() executes on a deadline worker, whose
+            # registrations need the coordinator lock this thread would otherwise still hold.
+            self._load_plugin(manifest)
+            return
+        self._register_deferred_platform_tools(manifest, loaded)
 
+    def rearm_failed_platform(self, platform_name: str) -> bool:
+        """Re-lease the deferred loader of a platform plugin whose load failed, so the next registry lookup
+        retries the import. A failed load disposes its lease (the registry forgets the platform), so without
+        this a load that raised or overran its deadline at startup stays down until a forced re-discovery
+        (#126356). True when a loader was re-armed."""
+        from hermes_cli.plugins_discovery import _get_disabled_plugins, _get_enabled_plugins, gate_manifest
+        with self._discovery_lock, _plugin_home_scope(self.owner_home):
+            failed = next((p.manifest for p in self._plugins.values()
+                           if p.error and not p.enabled and p.manifest.kind == "platform"
+                           and self._platform_name_from_manifest(p.manifest) == platform_name), None)
+            # Re-gate: a placeholder (disabled, not enabled, catalog-removed) or a requires_hermes mismatch
+            # carries the same error-set shape as a failed load but must never be imported.
+            if failed is None or hermes_fit_error(failed) or gate_manifest(
+                    failed, _get_disabled_plugins(), _get_enabled_plugins()).action not in ("defer", "load"):
+                return False
+            with _ABANDONED_LOADERS_LOCK:  # its hung import is still running: another retry only leaks a thread
+                if any(t.is_alive() and t.name == f"{_LOADER_THREAD_PREFIX}{manifest_key(failed)}" for t in _ABANDONED_LOADERS):
+                    return False
+            logger.info("Re-arming failed platform plugin load: %s", platform_name)
+            self._register_deferred_platform(failed)
+            return True
 
+    def failed_loads(self) -> list[LoadedPlugin]:
+        """The plugins whose import or ``register()`` raised or overran its deadline in the last sweep."""
+        return [p for p in list(self._plugins.values()) if p.load_failed]
 
+    def ran(self) -> list[LoadedPlugin]:
+        """The plugins whose import ran in the last sweep: loaded, or failed (see ``failed_loads``)."""
+        return [p for p in list(self._plugins.values()) if p.load_failed or (p.enabled and not p.deferred)]
+
+    @_serialized_replacement
+    def _lease_deferred_platform(self, manifest: PluginManifest, lookup_key: str) -> bool:
+        """Publish the deferred loader as a ledger-owned lease; False when the registry refused it."""
+        platform_name = self._platform_name_from_manifest(manifest)
+        try:
+            from gateway.platform_registry import platform_registry
+            scope = self.scope_key
+
+            def _loader(_manifest: PluginManifest = manifest) -> None:
+                # Lock before checking cancellation: if an unload won the race it restored the predecessor
+                # and this loader must publish nothing; if loading won, unload waits and disposes the set.
+                with self._discovery_lock, _plugin_home_scope(self.owner_home):
+                    if platform_registry.is_deferred_load_cancelled(platform_name, scope=scope):
+                        return
+                    self._load_plugin_scoped(_manifest)
+
+            previous = platform_registry.snapshot_registration(platform_name, scope=scope)
+            platform_registry.register_deferred(platform_name, _loader, scope=scope)
+            # Lets the gateway config pass recognise an env-only setup (sms: TWILIO_*) without
+            # importing the adapter; see gateway.platform_activation.
+            platform_registry.note_activation_env(
+                platform_name, [e.get("name") if isinstance(e, dict) else e for e in manifest.requires_env or ()])
+            current = platform_registry.snapshot_registration(platform_name, scope=scope)
+            if current[0] is None and current[1] is _loader:
+                self._plugin_platform_names.add(platform_name)
+                self._track_scoped_registration(
+                    manifest, "platform", platform_name, platform_registry, current, previous,
+                    finalize=lambda: self._remove_platform_name_if_unowned(platform_name),
+                )
+            logger.debug("Registered deferred platform loader: %s (plugin=%s)", platform_name, lookup_key)
+        except Exception:
+            logger.debug(
+                "Deferred platform registration failed for '%s'; eager-loading", lookup_key, exc_info=True)
+            return False
+        return True
+
+    def _register_deferred_platform_tools(self, manifest: PluginManifest, loaded: LoadedPlugin) -> None:
+        """Register a deferred platform's *client* tools without its adapter. Deferring the plugin would
+        otherwise defer its outbound tools too, so CLI/TUI processes (which never materialize platforms)
+        would miss them in ``hermes tools`` / ``platform_toolsets``. Opt-in is explicit via ``provides_tools``;
+        tools live in a ``tools`` submodule so ``__init__`` stays import-light.
+
+        A platform plugin can ship two independent things: an inbound adapter (heavy — it imports the
+        platform SDK) and outbound client tools the agent calls like any other tool. Deferring the plugin
+        defers both, so in a CLI/TUI process the client tools never register at all: ``resolve_toolset()``
+        returns ``[]``, the toolset is missing from the ``hermes tools`` checklist, and even an explicit
+        ``platform_toolsets`` entry is dropped because the key is unknown. The same tools work in
+        gateway/web processes only because those materialize every platform at startup (issue #78050).
+        Opting in is explicit: the manifest must declare ``provides_tools`` (the field the plugin list and
+        web server already read to name a plugin's tools, per #78538). Keying off the mere presence of a
+        ``tools.py`` would opt a plugin in by accident — a platform is free to put internal helpers there —
+        and would leave the contract invisible to anyone reading the manifest. ``tools.py`` remains where
+        the code is imported from; ``provides_tools`` is what asks for it. A platform that does not declare
+        the field is untouched and stays fully deferred.
+        """
+        from hermes_cli.plugins import PluginContext, _PLUGINS_DEBUG
+        if not manifest.provides_tools:
+            return
+        lookup_key = manifest_key(manifest)
+        # Never let a client-tool import break discovery — the platform stays deferred and behaves exactly
+        # as it did before. But a broken tools.py produces the #78050 symptom itself (declared tools missing
+        # from the session), so this has to be visible without turning on debug logging to find it. Where it
+        # failed is the first thing an operator needs: nothing registered points at the import or the module
+        # body, a partial run points at one tool's definition, and a full run that still raised points past
+        # the registrations entirely.
+        declared = list(manifest.provides_tools)
+        plugin_dir = Path(manifest.path) if manifest.path else None
+        if plugin_dir is None or not (plugin_dir / "tools.py").is_file():
+            # Declared but undeliverable — staying quiet reproduces the very symptom this fixes.
+            logger.warning(
+                # Staying quiet here reproduces the exact symptom this path exists to fix — tools the
+                # manifest promises, silently absent from the session (#78050) — so say so.
+                "Plugin '%s' declares provides_tools %s but has no tools.py; "
+                "those tools will not be available in CLI/TUI sessions.", lookup_key, declared,
+            )
+            return
+        before = set(self._plugin_tool_names)  # lets the failure path credit partial registrations
+
+        def _credit() -> list[str]:
+            """Attribute every tool registered since ``before`` to this plugin."""
+            registered = [t for t in self._plugin_tool_names if t not in before]
+            if registered:
+                loaded.tools_registered = registered
+                self._predeclared_tools[lookup_key] = registered
+            return registered
+
+        try:
+            module = self._load_directory_module(manifest)
+            # Record the module even if nothing registers: the package body has run, so materializing the
+            # adapter later must reuse it rather than execute it twice.
+            loaded.module = module
+            self._predeclared_modules[lookup_key] = module
+            tools_module = importlib.import_module(f"{module.__name__}.tools")
+            register_tools = getattr(tools_module, "register_tools", None)
+            if register_tools is None:
+                logger.warning(
+                    "Plugin '%s' declares provides_tools %s but its tools.py "
+                    "has no register_tools(ctx); those tools will not be "
+                    "available in CLI/TUI sessions.", lookup_key, declared,
+                )
+                return
+            register_tools(PluginContext(manifest, self))
+            registered = _credit()
+            logger.debug(
+                "Deferred platform '%s': pre-registered %d client tool(s) %s", lookup_key, len(registered),
+                registered,
+            )
+        except (Exception, SystemExit) as exc:
+            # Tools registered before the raise are live: credit them or `hermes plugins list` under-reports
+            # (and _load_plugin's later diff would miss them too). Never break discovery (the platform stays
+            # deferred), but a broken tools.py IS the symptom, so warn — and say where it failed first.
+            partial, total = _credit(), len(declared)
+            complete = len(partial) >= total
+            scope = (
+                f"before registering any of its {total} declared tool(s)" if not partial
+                else f"after registering all {total} declared tool(s)" if complete
+                else f"after registering {len(partial)} of {total} declared tool(s)"
+            )
+            logger.warning(
+                "Plugin '%s': client-tool pre-registration failed %s (%s).%s", lookup_key, scope, exc,
+                "" if complete else " The remainder will be missing from CLI/TUI sessions.",
+                exc_info=_PLUGINS_DEBUG,
+            )
 
     def _warn_python_dependencies(self, manifest: PluginManifest) -> None:
         """Report missing dependencies without installing during discovery.
 
-        Plugin admission and PM repair own dependency changes.
+        Plugin admission and PM repair own dependency changes. When the generation PM selected since this
+        process booted carries them (a platform plugin installed at gateway start, or by Desktop while the
+        gateway runs), this process adopts it first (``pm.environments_adopt.adopt_published``: only when
+        nothing it already imported would change), so the plugin loads now instead of after a restart.
         """
-        deps = manifest.python_dependencies
-        if not deps:
+        missing = missing_python_dependencies(manifest)
+        if not missing:
             return
         key = manifest_key(manifest)
-        missing = [req for req in deps if _dist_installed(req) is False]
-        if missing:
+        if installed_in_selected_environment(missing) and adopt_published_dependencies():
+            missing = missing_python_dependencies(manifest)
+            if not missing:
+                logger.info("Plugin %s: loaded its Python dependencies from the dependency environment "
+                            "published after this process started.", key)
+                return
+        if installed_in_selected_environment(missing):
+            logger.warning(
+                "Plugin %s's Python dependencies were installed after this process started: %s. "
+                "A running process never switches dependency environments; restart Hermes "
+                "(hermes gateway restart for the gateway) to load them.",
+                key, ", ".join(missing),
+            )
+        else:
             logger.warning(
                 "Plugin %s declares Python dependencies that are not "
                 "installed: %s. For an enabled plugin, run hermes pm repair, "
                 "then restart Hermes. Discovery does not install dependencies.",
                 key, ", ".join(missing),
             )
-        else:
-            logger.debug("Plugin %s python_dependencies satisfied: %s", key, ", ".join(deps))
 
     def _validate_plugin_config_schema(self, manifest: PluginManifest) -> None:
         """Warn (never block) on plugins.entries.<id> settings that violate config_schema.
@@ -288,7 +641,7 @@ class PluginLoaderMixin:
 
     def _load_plugin(self, manifest: PluginManifest) -> None:
         """Import a plugin module and call its ``register(ctx)`` function."""
-        with self._discovery_lock, _plugin_home_scope(self.home_path):
+        with self._discovery_lock, _plugin_home_scope(self.owner_home):
             self._load_plugin_scoped(manifest)
 
     def _load_plugin_scoped(self, manifest: PluginManifest) -> None:
@@ -303,9 +656,8 @@ class PluginLoaderMixin:
         if manifest.portable:
             self._load_portable_plugin(manifest, loaded)
             return
-        # requires_hermes gate: skip cleanly (no import, no traceback) on a version mismatch.
-        from hermes_cli.plugins_manifest import requires_hermes_error
-        reason = requires_hermes_error(manifest)
+        # Version gate: skip cleanly (no import, no traceback) on a version mismatch.
+        reason = hermes_fit_error(manifest)
         if reason:
             loaded.error = reason
             logger.warning("Plugin '%s' skipped: %s", plugin_key, reason)
@@ -326,7 +678,9 @@ class PluginLoaderMixin:
                 self._plugin_host().load(manifest, ctx, module_name=module_name,
                                          entrypoint=manifest.source not in {"user", "project"})
                 return True
-            module = None
+            # Reuse a deferred platform's already-imported package so its body doesn't run twice.
+            # See #78050.
+            module = self._predeclared_modules.pop(plugin_key, None)
             if module is None and manifest.source in {"user", "project", "bundled"}:
                 if self._is_manifest_only_language_pack(manifest):
                     return True  # pure pack: locales/ is the whole plugin, no register() to run
@@ -352,6 +706,7 @@ class PluginLoaderMixin:
         try:
             if run_with_load_deadline(plugin_key, ctx, _import_and_register):
                 self._attribute_registrations(loaded, plugin_key, registration_start)
+                self._publish_staged_registrations(ctx)
                 loaded.enabled = True
                 from hermes_cli.plugins_ledger import _hook_source_of
 
@@ -365,10 +720,18 @@ class PluginLoaderMixin:
             self._dispose_registrations(owned)
             self._forget_registrations(owned)
             loaded.error = _load_error_text(exc)
+            loaded.load_failed = True
             # register() may have subscribed before raising; a failed plugin must leave no callable reachable
             # from later event dispatch.
             self._remove_plugin_subscriptions(plugin_key)
             logger.warning("Failed to load plugin '%s': %s", manifest.name, _load_error_text(exc), exc_info=_PLUGINS_DEBUG)
+        # The failure path swept this plugin's whole ledger (not just the registration_start slice), so
+        # discovery-time pre-registrations are gone too.
+        # There is no live tool left to credit — attribution and the registry agree at zero. Only the
+        # success path pops _predeclared_tools, so drop the entry here rather than let the bookkeeping
+        # outlive the load attempt (#78050).
+        if not loaded.enabled:
+            self._predeclared_tools.pop(plugin_key, None)
         self._plugins[plugin_key] = loaded
 
     @staticmethod
@@ -397,12 +760,22 @@ class PluginLoaderMixin:
         return manifest.source != "bundled" and isolation_mode() == ISOLATION_HOST
 
     def _plugin_host(self) -> Any:
-        """This manager's plugin host (one process per profile home), created on first use."""
+        """This manager's plugin host (one process per profile home), created on first use. Creation
+        is atomic, so concurrent first callers share one host (which starts its process once); a
+        failed creation stores nothing, and the next caller tries again."""
         host = getattr(self, "_plugin_host_instance", None)
         if host is None:
             from hermes_cli.plugin_host import PluginHost
-            host = self._plugin_host_instance = PluginHost(self)
+            with _PLUGIN_HOST_CREATE_LOCK:
+                host = getattr(self, "_plugin_host_instance", None)
+                if host is None:
+                    host = self._plugin_host_instance = PluginHost(self)
         return host
+
+    def _running_plugin_host(self) -> Any:
+        """This manager's plugin host when its process is running, else None (never creates one)."""
+        host = getattr(self, "_plugin_host_instance", None)
+        return host if host is not None and host.alive else None
 
     def _track_tool_override_policy(self, manifest: PluginManifest, module_name: str) -> None:
         """Install the plugin's tool-override policy in tools.registry as a ledger-owned lease."""
@@ -435,7 +808,10 @@ class PluginLoaderMixin:
         def _keys(kind: str) -> list[str]:
             return [r.key for r in registrations if r.kind == kind]
 
-        loaded.tools_registered = _keys("tool")
+        # Discovery-time tools predate registration_start; credit them back or `hermes plugins list`
+        # under-reports once the deferred adapter materializes.
+        predeclared = [t for t in self._predeclared_tools.pop(plugin_key, []) if t in self._plugin_tool_names]
+        loaded.tools_registered = predeclared + [k for k in _keys("tool") if k not in predeclared]
         loaded.hooks_registered = _keys("hook")
         loaded.middleware_registered = _keys("middleware")
         loaded.commands_registered = _keys("command")
@@ -453,7 +829,7 @@ class PluginLoaderMixin:
         try:
             from hermes_cli.agent_plugins import load_agent_plugin
             package = load_agent_plugin(
-                Path(manifest.path), get_hermes_home() / "plugin-data" / manifest.skill_namespace)
+                Path(manifest.path), get_hermes_home() / "plugin-data" / manifest.data_namespace)
             ctx = PluginContext(manifest, self)
             for diagnostic in package.diagnostics:
                 logger.warning("Agent Plugin '%s' [%s]: %s", lookup_key, diagnostic.scope, diagnostic.message)

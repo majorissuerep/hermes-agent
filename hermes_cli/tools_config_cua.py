@@ -170,8 +170,10 @@ def _ps_single_quote(value: str) -> str:
 
 def _cua_driver_autostart_registered_windows(binary: Optional[str] = None) -> bool:
     """A task targeting a previous PM version is not a ready registration."""
-    return False
-    from xml.etree import ElementTree
+    if sys.platform != "win32":
+        return False
+    from defusedxml import ElementTree as SafeET  # call-time: an old process's env may predate the dependency
+    from defusedxml.common import DefusedXmlException
 
     binary = binary or _resolved_cua_driver_cmd()
     if not binary:
@@ -183,11 +185,11 @@ def _cua_driver_autostart_registered_windows(binary: Optional[str] = None) -> bo
         if result.returncode:
             return False
         # Parse bytes: schtasks' XML declaration carries the output encoding.
-        task = ElementTree.fromstring(result.stdout)
+        task = SafeET.fromstring(result.stdout)
         commands = task.findall(".//{*}Exec/{*}Command")
         return any(os.path.normcase((node.text or "").strip().strip('"')) == os.path.normcase(binary)
                    for node in commands)
-    except (OSError, subprocess.SubprocessError, ElementTree.ParseError):
+    except (OSError, subprocess.SubprocessError, SafeET.ParseError, DefusedXmlException):
         return False
 
 
@@ -222,7 +224,8 @@ def _repair_cua_driver_autostart_windows(driver_cmd: str, *, verbose: bool) -> b
     nothing, silently — returning True (nothing to repair) keeps callers from
     printing "auto-start was not registered" warnings for an intentional
     absence."""
-    return True
+    if sys.platform != "win32":
+        return True
     if not _cua_autostart_opt_in():
         # On-demand default (#97389): the per-boot cua-driver-serve task is opt-in
         # via computer_use.autostart. Registering here would recreate, on every

@@ -75,13 +75,14 @@ sys.exit(0)
             f"stderr: {result.stderr}"
         )
 
-    def test_update_check_no_cryptography(self, tmp_path) -> None:
+    def test_update_check_no_cryptography(self) -> None:
         """Running hermes update --check should NOT load cryptography._rust."""
-        # Probe scripts belong to the test, never the immutable installed source.
+        # Write a small script in the repo root so hermes_cli is importable,
+        # and use a filename that doesn't trigger the live-system guard.
         repo_root = Path(__file__).parent.parent.parent
-        script = tmp_path / "lazy_secrets_check.py"
+        script = repo_root / "_test_lazy_secrets_check.py"
         script.write_text(
-            "import sys; sys.path.insert(0, " + repr(str(repo_root)) + ")\n" + """
+            """
 import sys
 sys.argv = ['hermes', 'update', '--check']
 
@@ -97,10 +98,10 @@ sys.exit(0)
         )
         try:
             result = subprocess.run(
-                [sys.executable, str(script)],
+                [sys.executable, script.name],
                 capture_output=True,
                 text=True,
-                cwd=str(tmp_path),
+                cwd=str(repo_root),
                 env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
                 check=False,
             )

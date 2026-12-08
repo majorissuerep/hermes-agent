@@ -49,7 +49,7 @@ def resolve_relay_scope_cwds(
 
     if not session_cwd:
         try:
-            from agent.session_context import get_session_env
+            from gateway.session_context import get_session_env
 
             session_key = get_session_env("HERMES_SESSION_KEY", "")
             for key in dict.fromkeys(key for key in (session_key, session_id) if key):
@@ -65,7 +65,7 @@ def resolve_relay_scope_cwds(
     backend = ""
     if not session_cwd:
         try:
-            from tools.terminal_scope import terminal_env
+            from terminal_backends.terminal_scope import terminal_env
 
             backend = terminal_env("TERMINAL_ENV", "local").strip().lower()
             session_cwd = _clean_cwd(terminal_env("TERMINAL_CWD", ""))

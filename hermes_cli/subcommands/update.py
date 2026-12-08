@@ -12,14 +12,18 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         "update", help="Update Hermes Agent to the latest version",
         description="Pull the latest changes from git and reinstall dependencies")
     update_parser.add_argument(
+        "--gateway", action="store_true", default=False,
+        help="Gateway mode: use file-based IPC for prompts instead of stdin (used internally by /update)",
+    )
+    update_parser.add_argument(
         "--check", action="store_true", default=False,
         help="Check whether an update is available without installing anything")
     update_parser.add_argument(
         "--plan", action="store_true", default=False,
         help="Show the update plan and exit without changing anything: install "
-            "kind (git/docker/nix), local terminal sessions across "
-            "profiles and their running code version, and how "
-            "each adopts the update on relaunch. Read-only.")
+            "kind (git/docker/nix), every running Hermes service across all "
+            "profiles with its supervisor and running code version, and how "
+            "each will be restarted. Read-only; safe on a live fleet.")
     update_parser.add_argument(
         "--list-venv-holders", action="store_true", default=False,
         help="Print the processes the Windows venv-holder guard would refuse on as a JSON list "
@@ -63,7 +67,12 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
             "Still refuses to touch a dirty tree.")
     update_parser.add_argument(
         "--force", action="store_true", default=False,
-        help="Windows: proceed with the update even when another hermes.exe is detected. The concurrent process will likely cause WinError 32 warnings. Does NOT bypass the venv-process guard (see --force-venv).",
+        help="Linux/macOS: stop every gateway this update owns NOW instead of waiting for in-flight work "
+            "to finish: running turns are interrupted, background subagents and tool/background processes "
+            "are stopped (anything still alive after ~12s is killed), then the update runs and the gateways "
+            "restart on the new code. Choose it when starting the update; it cannot interrupt another update "
+            "that is already waiting. Windows: proceed when another hermes.exe is detected (the Windows "
+            "pause keeps its drain). Does NOT bypass the Windows venv-process guard (see --force-venv).",
     )
     update_parser.add_argument(
         "--force-venv", action="store_true", default=False,
@@ -76,11 +85,10 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         metavar="CHANNEL",
         help=(
             "Persist the update channel for THIS install (recorded per "
-            "install in config.yaml under update.installs). Names are resolved "
-            "from the release archive, not a built-in list. Official source "
-            "checkouts default to 'stable' (the latest published vX.Y.Z "
-            "release, exact commit); 'main' follows the source branch. "
-            "Package channels are baked into their identities."
+            "install in config.yaml under update.installs): 'stable' (the "
+            "highest annotated vX.Y.Z tag on origin, exact commit; the default "
+            "for checkouts of the fork's mirror or forge) or 'main' (origin's "
+            "branch tip). This fork publishes no other channel."
         ),
     )
     update_parser.add_argument(
@@ -99,8 +107,13 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         metavar="CHANNEL",
         help=(
             "Track CHANNEL for this run only (transient override; "
-            "--set-channel persists). 'stable' and 'canary' select published "
-            "releases, 'main' the branch tip. Source installs only."
+            "--set-channel persists). 'stable' selects origin's latest release "
+            "tag, 'main' the branch tip. Source installs only."
         ),
+    )
+    update_parser.add_argument(
+        "--no-gateway-restart", action="store_true", default=False,
+        help="Update code and dependencies but defer the fleet restart. Use for updates "
+             "running inside a gateway cgroup, then restart gateways separately.",
     )
     update_parser.set_defaults(func=cmd_update)

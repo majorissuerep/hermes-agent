@@ -15,55 +15,8 @@ tools, or the bare name for native tools) so the dispatcher is unaffected.
 
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 from unittest.mock import patch
-
-import pytest
-
-
-@pytest.mark.parametrize("oauth", [False, True])
-@pytest.mark.parametrize("form", ["list", "object", "json", "legacy"])
-def test_bridge_name_slots_decode_without_changing_opaque_arguments(oauth, form):
-    from copy import deepcopy
-    from agent.transports.anthropic import AnthropicTransport
-
-    describe = {"names": ["chat_history_lookup", "mcp__context_notes", "unknown_tool"]}
-    entry = {"name": "chat_history_lookup", "arguments": {"query": "chat_history_lookup"}}
-    calls = {"calls": {"list": [entry], "object": entry, "json": json.dumps([entry])}.get(form)}
-    if form == "legacy":
-        calls = entry
-    scalar = {"names": "chat_history_lookup"}
-    original = deepcopy([describe, calls, scalar])
-    response = _make_response(_make_tool_use_block("mcp__tool_describe", input_data=describe),
-                              _make_tool_use_block("mcp__tool_call", input_data=calls),
-                              _make_tool_use_block("mcp__tool_describe", input_data=scalar))
-    registry = _FakeRegistry({"session_search", "memory"})
-    with patch("tools.registry.registry", registry):
-        result = AnthropicTransport().normalize_response(response, strip_tool_prefix=oauth)
-    assert [call.name for call in result.tool_calls] == (
-        ["tool_describe", "tool_call", "tool_describe"] if oauth else
-        ["mcp__tool_describe", "mcp__tool_call", "mcp__tool_describe"])
-    arguments = [json.loads(call.arguments) for call in result.tool_calls]
-    mapped = {"name": "session_search", "arguments": {"query": "chat_history_lookup"}}
-    expected_call = {"calls": {"list": [mapped], "object": mapped, "json": json.dumps([mapped])}.get(form)}
-    if form == "legacy":
-        expected_call = mapped
-    expected = [{"names": ["session_search", "memory", "unknown_tool"]}, expected_call,
-                {"names": "session_search"}]
-    assert arguments == (expected if oauth else original)
-    assert [describe, calls, scalar] == original
-
-
-def test_bridge_registered_alias_name_keeps_registry_precedence():
-    from agent.transports.anthropic import AnthropicTransport
-
-    response = _make_response(_make_tool_use_block("mcp__tool_describe",
-                                                  input_data={"names": ["chat_history_lookup"]}))
-    registry = _FakeRegistry({"session_search", "chat_history_lookup"})
-    with patch("tools.registry.registry", registry):
-        result = AnthropicTransport().normalize_response(response, strip_tool_prefix=True)
-    assert json.loads(result.tool_calls[0].arguments) == {"names": ["chat_history_lookup"]}
 
 
 # ---------------------------------------------------------------------------
@@ -126,6 +79,37 @@ class TestAnthropicMcpPrefixStrip:
         assert len(result.tool_calls) == 1
         assert result.tool_calls[0].name == "read_file"
 
+    def test_strips_prefix_for_offered_tools_outside_the_registry(self):
+        """The tool_search bridge (and memory/context-engine tools) are sent on the request but never
+        registered: ``mcp__tool_call`` must come back as ``tool_call``, not fall through to repair."""
+        transport = self._get_transport()
+        response = _make_response(_make_tool_use_block("mcp__tool_call"),
+                                  _make_tool_use_block("mcp__read_file", block_id="tc_2"))
+        with patch("tools.registry.registry", _FakeRegistry({"read_file"})):
+            result = transport.normalize_response(response, strip_tool_prefix=True,
+                                                  tool_names={"tool_call", "tool_search", "read_file"})
+        assert [tc.name for tc in result.tool_calls] == ["tool_call", "read_file"]
+
+    def test_offered_tool_names_reach_the_transport_from_the_agent(self):
+        """The agent's live tool surface is what the main loop resolves against."""
+        from types import SimpleNamespace as NS
+        from agent.turn_truncation import normalize_response_for_agent
+        agent = NS(api_mode="anthropic_messages", _is_anthropic_oauth=True,
+                   valid_tool_names={"tool_call"}, _get_transport=self._get_transport)
+        with patch("tools.registry.registry", _FakeRegistry(set())):
+            result = normalize_response_for_agent(agent, _make_response(_make_tool_use_block("mcp__tool_call")))
+        assert result.tool_calls[0].name == "tool_call"
+
+    def test_offered_bridge_wins_over_gated_registered_mcp_name(self):
+        """A registered but unavailable MCP tool cannot steal an offered bridge call."""
+        transport = self._get_transport()
+        response = _make_response(_make_tool_use_block("mcp__tool_call"))
+        # get_entry still finds this registered name after check_fn withheld its schema.
+        with patch("tools.registry.registry", _FakeRegistry({"mcp_tool_call"})):
+            result = transport.normalize_response(
+                response, strip_tool_prefix=True, tool_names={"tool_call"},
+            )
+        assert result.tool_calls[0].name == "tool_call"
 
     def test_no_strip_when_flag_false(self):
         """When strip_tool_prefix=False, names are never modified."""

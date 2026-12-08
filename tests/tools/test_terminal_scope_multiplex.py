@@ -4,7 +4,7 @@ One multiplexed process serves several profiles, but terminal.* used to
 resolve through the process-global ``TERMINAL_*`` env vars bridged once at
 startup — so every routed profile inherited the launch profile's backend,
 cwd, docker mounts and shared-container key (#68559, #94200, #101132,
-#95470). ``tools.terminal_scope`` installs the routed profile's COMPLETE
+#95470). ``terminal_backends.terminal_scope`` installs the routed profile's COMPLETE
 terminal policy as a ContextVar at each profile boundary; readers resolve
 ONLY from it (omitted key → defined default, never ``os.environ``) and an
 unresolvable policy fails closed.
@@ -15,7 +15,7 @@ import os
 
 import pytest
 
-from tools.terminal_scope import (
+from terminal_backends.terminal_scope import (
     TerminalPolicyRefusal,
     TerminalPolicyUnavailable,
     get_terminal_scope,
@@ -24,7 +24,7 @@ from tools.terminal_scope import (
     set_terminal_scope,
     terminal_env,
 )
-from tools import browser_tool_cloud as bt_cloud
+from browser import session_cloud as bs_cloud
 
 _LAUNCH_CWD = "/home/launch-user/private"
 _LAUNCH_VOLUMES = '["/host/secret:/data:rw"]'
@@ -91,10 +91,13 @@ def test_routed_turn_reads_every_terminal_consumer_from_profile(
     terminal_tool config, container key resolution, docker media translation,
     file_tools/runtime_cwd cwd anchors, and the browser/env_probe backend
     checks — with none of launch profile A's docker policy showing through."""
-    from tui_runtime.server import _session_profile_runtime_scope
+    import gateway.run as gw
     import tools.terminal_tool as tt
     from agent import runtime_cwd
-    from tools import browser_tool, env_probe, file_tools_paths
+    from gateway.platforms import base as gbase
+    from gateway.platforms.docker_media_paths import _docker_sandbox_dir_candidates
+    from agent import environment_probe as env_probe
+    from terminal_backends import workspace_paths as file_tools_paths
 
     b_cwd = tmp_path / "b-work"
     b_cwd.mkdir()
@@ -103,7 +106,7 @@ def test_routed_turn_reads_every_terminal_consumer_from_profile(
         config_yaml.format(cwd=b_cwd), dotenv.format(cwd=b_cwd),
     )
 
-    with _session_profile_runtime_scope({"profile_home": str(home)}):
+    with gw._profile_runtime_scope(home):
         cfg = tt._get_env_config()
         assert cfg["env_type"] == "local"
         assert cfg["cwd"] == str(b_cwd)
@@ -112,9 +115,13 @@ def test_routed_turn_reads_every_terminal_consumer_from_profile(
         # Session-less (cron) work for routed B keys B's own environment, never the launch
         # profile's shared "default" one (which carries A's env and terminal policy).
         assert tt._resolve_container_task_id(None) == f"home:{os.path.realpath(home)}"
+        assert gbase._parse_docker_volume_mounts() == []
+        assert not any(
+            "alpha-shared" in c for c in _docker_sandbox_dir_candidates("agent:bee:x")
+        )
         assert file_tools_paths._configured_terminal_cwd() == str(b_cwd)
         assert runtime_cwd.resolve_agent_cwd() == b_cwd
-        assert bt_cloud._is_local_backend() is True
+        assert bs_cloud.is_local_backend() is True
         # env_probe bails out with "" for remote backends; a local profile
         # must not be treated as remote just because the launch env is docker.
         assert env_probe._resolve_terminal_backend() == "local"
@@ -126,11 +133,11 @@ def test_routed_turn_reads_every_terminal_consumer_from_profile(
 def test_profile_omitting_keys_gets_defaults_not_launch_values(tmp_path):
     """#101132/#95470: a docker profile that does NOT set docker_volumes or
     docker_shared_container_key must not inherit the launch profile's."""
-    from tui_runtime.server import _session_profile_runtime_scope
+    import gateway.run as gw
     import tools.terminal_tool as tt
 
     home = _profile(tmp_path, "bee", "terminal:\n  backend: docker\n")
-    with _session_profile_runtime_scope({"profile_home": str(home)}):
+    with gw._profile_runtime_scope(home):
         cfg = tt._get_env_config()
         assert cfg["env_type"] == "docker"
         assert cfg["docker_volumes"] == []
@@ -143,15 +150,15 @@ def test_profile_omitting_keys_gets_defaults_not_launch_values(tmp_path):
 def test_persistent_docker_routed_profile_keeps_one_container(tmp_path):
     """Persistent Docker is profile-scoped: a routed profile's session-less (cron) work must key the
     SAME container as its session-bound work, and never another profile's."""
-    from tui_runtime.server import _session_profile_runtime_scope
+    import gateway.run as gw
     import tools.terminal_tool as tt
-    from agent.session_context import clear_session_vars, reset_session_vars, set_session_vars
+    from gateway.session_context import clear_session_vars, reset_session_vars, set_session_vars
 
     docker = "terminal:\n  backend: docker\n  container_persistent: true\n"
     keys = {}
     for name in ("bee", "wasp"):
         home = _profile(tmp_path, name, docker)
-        with _session_profile_runtime_scope({"profile_home": str(home)}):
+        with gw._profile_runtime_scope(home):
             cron_key = tt._resolve_container_task_id(None)
             tokens = set_session_vars(session_key=f"agent:{name}:chat", profile=name)
             try:
@@ -182,19 +189,19 @@ def test_malformed_profile_config_refuses_execution(tmp_path):
 
 
 def test_gateway_runtime_scope_resets_on_error(tmp_path):
-    from tui_runtime.server import _session_profile_runtime_scope
+    import gateway.run as gw
 
     home = _profile(tmp_path, "qa", "terminal:\n  backend: local\n")
     with pytest.raises(RuntimeError):
-        with _session_profile_runtime_scope({"profile_home": str(home)}):
+        with gw._profile_runtime_scope(home):
             assert terminal_env("TERMINAL_ENV") == "local"
             raise RuntimeError("turn blew up")
     assert get_terminal_scope() is None
 
 
 def test_tui_and_cron_boundaries_bind_and_reset(tmp_path):
-    from tui_runtime import server
-    from tools.terminal_scope import install_and_reset_profile_terminal_scope
+    from tui_gateway import server
+    from terminal_backends.terminal_scope import install_and_reset_profile_terminal_scope
 
     home = _profile(tmp_path, "dash", "terminal:\n  backend: local\n")
     with server._session_profile_runtime_scope({"profile_home": str(home)}):
@@ -209,7 +216,7 @@ def test_tui_and_cron_boundaries_bind_and_reset(tmp_path):
 def test_config_list_and_dict_values_are_json_not_repr(tmp_path):
     """config.yaml list/dict terminal keys must be JSON so terminal_tool's
     json.loads path succeeds. str() produces Python repr and drops the tool."""
-    from tools.terminal_scope import build_profile_terminal_scope
+    from terminal_backends.terminal_scope import build_profile_terminal_scope
 
     home = _profile(
         tmp_path,
@@ -236,10 +243,10 @@ def test_config_list_and_dict_values_are_json_not_repr(tmp_path):
     assert json.loads(scope["TERMINAL_DOCKER_ENV"]) == {"FOO": "bar"}
     assert json.loads(scope["TERMINAL_DOCKER_EXTRA_ARGS"]) == ["--network=host"]
 
-    from tui_runtime.server import _session_profile_runtime_scope
+    import gateway.run as gw
     import tools.terminal_tool as tt
 
-    with _session_profile_runtime_scope({"profile_home": str(home)}):
+    with gw._profile_runtime_scope(home):
         cfg = tt._get_env_config()
         assert cfg["docker_forward_env"] == ["EMAIL_HOME_ADDRESS"]
         assert cfg["docker_volumes"] == ["/tmp/a:/data"]
@@ -249,7 +256,7 @@ def test_config_list_and_dict_values_are_json_not_repr(tmp_path):
 
 def test_dotenv_json_strings_stay_json_strings(tmp_path):
     """The .env path already stores JSON text; str() must keep that payload."""
-    from tools.terminal_scope import build_profile_terminal_scope
+    from terminal_backends.terminal_scope import build_profile_terminal_scope
 
     home = _profile(
         tmp_path,
@@ -270,7 +277,7 @@ def test_launch_turn_binds_terminal_scope_once_multiplexing_is_active(
     own terminal policy (mirrors ``prompt_turn._prepare_turn_input``'s
     ``elif _served_profile_homes`` branch) so poisoned ambient os.environ is
     never the authority."""
-    from tools.terminal_scope import (
+    from terminal_backends.terminal_scope import (
         get_terminal_scope,
         install_profile_terminal_scope,
         reset_terminal_scope,

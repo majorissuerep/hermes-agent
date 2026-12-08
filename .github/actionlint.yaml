@@ -1,5 +1,0 @@
-self-hosted-runner:
-  labels:
-    - ubuntu-latest-96-core
-    - ubuntu-latest-32-core
-    - ubuntu-latest-32-arm-core

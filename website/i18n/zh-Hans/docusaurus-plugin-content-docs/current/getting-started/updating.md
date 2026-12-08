@@ -14,13 +14,27 @@ description: "如何将 Hermes Agent 更新至最新版本或将其卸载"
 hermes update
 ```
 
-在本 fork 中，此命令从 `majorissuerep/hermes-agent` 的 `main` 分支拉取最新代码、更新依赖项，并提示你配置新增选项。上游变更只有经过整合后才会进入本 fork 的更新渠道。更新需要解锁 vault；无人值守更新所需的私钥设置见[加密状态初始化](./installation.md#initialize-encrypted-state)。
+官方仓库的源码安装默认跟踪 **stable** 渠道：最新正式发布的 `vX.Y.Z` GitHub 版本（不含草稿、预发布或 canary 标签），并检出其确切提交。`hermes update` 和桌面应用的更新按钮只会在正式版本之间升级，不再逐个提交跟进。Fork 和镜像仍跟踪各自的 `main` 分支。此命令还会更新依赖项，并提示你配置自上次更新以来新增的选项。
 
-从上游版本切换到本 fork 时，请先按[迁移说明](./installation.md#switch-existing-installation)操作。
+```bash
+hermes update --set-channel main     # 改为跟踪 main 上的每个提交
+hermes update --set-channel stable   # 恢复为仅正式版本
+```
+
+从未选择渠道的安装只会向前更新：已经比最新正式版本更新的检出（例如此前跟踪 `main` 的安装）会保持不动，直到发布更新的版本。显式运行 `--set-channel stable` 会把检出固定到该版本的确切提交，即使它更旧。Windows 应用商店、MSIX 和捆绑桌面安装不受影响。
 
 :::tip
 `hermes update` 会自动检测新的配置选项并提示你添加。如果跳过了该提示，可手动运行 `hermes config check` 查看缺失的选项，再运行 `hermes config migrate` 以交互方式添加。
 :::
+
+### 捆绑桌面应用更新 {#bundled-desktop-updates}
+
+自包含桌面软件包要求 **macOS 13 Ventura 或更新版本（Apple Silicon `arm64`，`Hermes Agent.app`）** 或 **Windows 11 22H2 或更新版本（`10.0.22621.0`，x64 或 ARM64，涵盖 Microsoft Store 与 `.appinstaller` MSIX）**。Intel Mac 和 macOS 12 及更早版本请使用源码安装脚本（`install.sh`）；Windows 10 和低于 22H2 的 Windows 11 请使用 `install.ps1` 或 [WSL2](../user-guide/windows-wsl-quickstart.md)。
+
+桌面软件包的更新耗时由**网络下载时间**（取决于带宽）与**本地校验和替换时间**两部分组成。以下体积为近似值，会随版本变化：
+
+- **macOS：** 首次安装的 DMG 约 948 MB。在应用内选择**更新**后，应用会下载签名更新 ZIP（完整大小约 983 MB）。下载完成后，Squirrel.Mac 在本地解压、校验代码签名并替换应用约需 **50 秒**（在 Apple Silicon M4 上实测），随后自动重启应用。
+- **Windows：** 分架构完整 MSIX 包约为 1.89 GB（ARM64）至 2.86 GB（x64）。Windows App Installer 和 Microsoft Store 仅下载当前主机架构并支持版本间差分块更新，因此常规增量下载量小于完整安装包，随后执行本地包部署。
 
 ### 更新过程
 
@@ -59,6 +73,42 @@ updates:
 - `off` 禁用更新前备份。`--no-backup` 为单次运行选择此模式。
 
 旧版布尔值仍然有效：`true` 等同于 `full`，`false` 等同于 `off`。
+
+### Windows：另一个 `hermes.exe` 正在运行
+
+在 Windows 上，如果 `hermes update` 检测到另一个 `hermes.exe` 进程持有 venv 入口点可执行文件的句柄，它将拒绝运行 — 最常见的情况是 Hermes Desktop 应用启动的后端进程、另一个终端中打开的 `hermes` REPL，或正在运行的 gateway：
+
+```
+$ hermes update
+✗ Another hermes.exe is running:
+    PID 12345  hermes.exe
+
+  Updating now would fail to overwrite ...\venv\Scripts\hermes.exe because
+  Windows blocks REPLACE on a running executable.
+
+  Close Hermes Desktop, exit any open `hermes` REPLs, and
+  stop the gateway (`hermes gateway stop`) before retrying.
+  Override with `hermes update --force` if you've already
+  confirmed those processes will not write to the venv.
+```
+
+关闭列出的进程后重试。如果你确定并发进程不会造成干扰（极少见 — 通常仅在杀毒软件 shim 被误判时有用），可传入 `--force` 跳过检查。此时更新程序仍会以指数退避方式重试 `.exe` 重命名操作，对于顽固的文件锁，会通过 `MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT)` 将替换操作安排在下次重启时执行，以确保更新能够完成。
+
+预期输出如下：
+
+```
+$ hermes update
+Updating Hermes Agent...
+📥 Pulling latest code...
+Already up to date.  (or: Updating abc1234..def5678)
+📦 Updating dependencies...
+✅ Dependencies updated
+🔍 Checking for new config options...
+✅ Config is up to date  (or: Found 2 new options — running migration...)
+🔄 Restarting gateways...
+✅ Gateway restarted
+✅ Hermes Agent updated successfully!
+```
 
 ### 更新后建议的验证步骤
 

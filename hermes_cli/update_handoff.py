@@ -13,6 +13,7 @@ without regenerating the frozen surface and proving no shipped release loads it.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import subprocess
@@ -52,7 +53,8 @@ def post_swap_python() -> Path:
     under) the project's Windows console shim — the shim can never be re-executed on Windows
     because it holds itself open for the whole process lifetime (#88838, #89599) — else the
     running interpreter."""
-    return Path(sys.executable)
+    if sys.platform != "win32":
+        return Path(sys.executable)
     from hermes_cli._launchers import _is_windows
     from hermes_constants import project_venv_dir
     from pm.environments import venv_python
@@ -119,8 +121,45 @@ def _continue_legacy_post_swap(handoff_path: str | Path, *, argv_tail: list[str]
         pass
     from hermes_cli._old_updater import _run_child
 
-    code, _completed = _run_child(_takeover_request(payload, argv_tail))
+    with _home_key_for_takeover() as key_fds:
+        code, _completed = _run_child(_takeover_request(payload, argv_tail), pass_fds=key_fds)
     return int(code)
+
+
+@contextmanager
+def _home_key_for_takeover():
+    """The ``pass_fds`` handing the takeover the key of this encrypted home; ``()`` for a plain one.
+
+    A release from before the fork's key handoff (v1.0.1) gives its post-swap child no key. This child
+    has the user's terminal and that release's crypto stack, so it unlocks the home (the passphrase is
+    asked once more, as that release's own post-swap child did): PM's sync needs the sealed plugin
+    selection read, and the finish child's maintenance needs the home open. A home that stays locked
+    leaves both owed to the next unlocked launch."""
+    from hermes_constants import get_hermes_home
+    from hermes_security.detect import vault_home
+
+    home = get_hermes_home()
+    if vault_home(home) is None:
+        yield ()
+        return
+    from hermes_cli.encrypted_home_gate import unlock_for_update
+
+    if not unlock_for_update(home):
+        yield ()
+        return
+    from hermes_security.handoff import KEY_FD_ENV, prepare_child_key
+
+    handoff = prepare_child_key(home)
+    if handoff is None:  # unreachable: the home was just unlocked
+        yield ()
+        return
+    read_fd, additions = handoff
+    os.environ.update(additions)  # _run_child gives the takeover this process's environment
+    try:
+        yield (read_fd,)
+    finally:
+        os.close(read_fd)
+        os.environ.pop(KEY_FD_ENV, None)
 
 
 def continue_update_in_fresh_interpreter(payload: dict[str, Any], *, argv_tail: list[str] | None = None) -> int | None:

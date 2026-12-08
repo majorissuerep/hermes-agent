@@ -17,6 +17,8 @@ reasoning_effort into a live one that OpenAI 400s on the chat_completions path.
 
 from unittest.mock import patch
 
+import pytest
+
 from hermes_cli.model_switch import switch_model
 from hermes_cli.providers import host_mandated_api_mode
 
@@ -27,17 +29,28 @@ _MOCK_VALIDATION = {
     "message": None,
 }
 
+# models.dev as the live catalog serves it: Meta's Model API is keyed ``meta``, the id the
+# bundled ``meta-ai`` plugin also claims as an alias. Tests seed the registry instead of
+# fetching it, so provider resolution never depends on the network or today's catalog.
+_MODELS_DEV_WITH_META = {
+    "meta": {"id": "meta", "name": "Meta", "env": ["META_MODEL_API_KEY"],
+             "api": "https://api.meta.ai/v1", "models": {}},
+}
+
 
 def _run_openai_switch(
     raw_input: str,
-    current_provider: str = "ai-gateway",
+    current_provider: str = "openrouter",
     current_model: str = "anthropic/claude-opus-4.8",
     explicit_provider: str = "openai-api",
     runtime_api_mode: str = "chat_completions",
     runtime_base_url: str = "https://api.openai.com/v1",
+    models_dev_registry: dict | None = None,
 ):
     """Run switch_model with OpenAI-direct mocks and return the result."""
+    registry = _MODELS_DEV_WITH_META if models_dev_registry is None else models_dev_registry
     with (
+        patch("agent.models_dev.fetch_models_dev", lambda *a, **k: registry),
         patch("hermes_cli.model_switch.resolve_alias", return_value=None),
         patch("hermes_cli.model_switch.list_provider_models", return_value=[]),
         patch(
@@ -73,7 +86,7 @@ def test_stale_chat_completions_overridden_on_openai_direct():
     """
     result = _run_openai_switch(
         raw_input="gpt-5.6-sol",
-        current_provider="ai-gateway",
+        current_provider="openrouter",
         current_model="anthropic/claude-opus-4.8",
         explicit_provider="openai-api",
         runtime_api_mode="chat_completions",  # stale value carried over
@@ -100,6 +113,30 @@ def test_generic_endpoint_keeps_explicit_api_mode():
     assert host_mandated_api_mode("https://api.openai.com/v1") == "codex_responses"
     assert host_mandated_api_mode("https://api.anthropic.com") == "anthropic_messages"
 
+@pytest.mark.parametrize("models_dev_registry", [_MODELS_DEV_WITH_META, {}], ids=["catalog", "offline"])
+def test_stale_chat_overridden_on_meta_direct(models_dev_registry):
+    """Stale chat_completions on api.meta.ai → codex_responses (like openai direct).
+
+    Switching from openrouter/chat_completions to muse-spark on meta's
+    endpoint must flip to Responses API for caching (0% vs 93-99%). ``meta`` is an
+    alias of the bundled ``meta-ai`` plugin, so the switch lands on ``meta-ai``
+    whether or not models.dev (which keys the same API ``meta``) is reachable.
+    """
+    result = _run_openai_switch(
+        models_dev_registry=models_dev_registry,
+        raw_input="muse-spark-1.2",
+        current_provider="openrouter",
+        current_model="anthropic/claude-opus-4.8",
+        explicit_provider="meta",
+        runtime_api_mode="chat_completions",  # stale
+        runtime_base_url="https://api.meta.ai/v1",
+    )
+    assert result.success, f"switch_model failed: {result.error_message}"
+    assert result.target_provider == "meta-ai"
+    assert result.new_model == "muse-spark-1.2"
+    assert result.api_mode == "codex_responses"
+
+
 def test_generic_relay_not_clobbered_on_meta_switch():
     """Generic relay does not pick up Meta mandate."""
     assert host_mandated_api_mode("https://generic.example.com/v1") is None
@@ -107,7 +144,7 @@ def test_generic_relay_not_clobbered_on_meta_switch():
         raw_input="some-model",
         current_provider="meta",
         current_model="muse-spark-1.2",
-        explicit_provider="ai-gateway",
+        explicit_provider="openrouter",
         runtime_api_mode="chat_completions",
         runtime_base_url="https://generic.example.com/v1",
     )
@@ -126,7 +163,7 @@ def test_openai_runtime_codex_app_server_survives_host_mandate():
     """
     result = _run_openai_switch(
         raw_input="gpt-5.6-sol",
-        current_provider="ai-gateway",
+        current_provider="openrouter",
         current_model="anthropic/claude-opus-4.8",
         explicit_provider="openai-api",
         runtime_api_mode="codex_app_server",

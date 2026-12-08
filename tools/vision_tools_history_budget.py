@@ -16,7 +16,7 @@ import re
 import threading
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Generator, Optional
 
 from tools.registry import tool_error
 
@@ -85,7 +85,7 @@ def _image_key(image_url: str) -> str:
 
 
 def _count_key(image_url: str) -> tuple[str, str]:
-    from agent.session_context import get_session_env
+    from gateway.session_context import get_session_env
     return get_session_env("HERMES_SESSION_ID", ""), _image_key(image_url)
 
 
@@ -156,7 +156,7 @@ def _native_turn_keys(user_message: Any) -> frozenset[str]:
 
 
 @contextlib.contextmanager
-def native_turn_images(user_message: Any) -> Iterator[None]:
+def native_turn_images(user_message: Any) -> Generator[None, None, None]:
     """Scope the images natively attached to ``user_message`` to the running turn."""
     token = _native_turn_images.set(_native_turn_keys(user_message))
     try:

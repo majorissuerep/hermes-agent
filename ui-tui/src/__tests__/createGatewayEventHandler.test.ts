@@ -17,8 +17,6 @@ import { ZERO } from '../domain/usage.js'
 import { estimateTokensRough } from '../lib/text.js'
 import type { Msg } from '../types.js'
 
-import { buildGatewayEventContext as buildCtx } from './gatewayEventFixture.js'
-
 // Mock the external-URL opener so the billing.step_up.verification test can
 // assert it's invoked without spawning a real browser process.
 const openExternalUrlMock = vi.fn((_url: string) => true)
@@ -26,7 +24,49 @@ vi.mock('../lib/openExternalUrl.js', () => ({
   openExternalUrl: (url: string) => openExternalUrlMock(url)
 }))
 
-/** Deliver one server→client request (`tui_runtime/server_requests.py`) to the TUI's request handler. */
+const ref = <T>(current: T) => ({ current })
+
+const buildCtx = (appended: Msg[]) =>
+  ({
+    composer: {
+      dequeue: () => undefined,
+      queueEditRef: ref<null | number>(null),
+      sendQueued: vi.fn(),
+      setInput: vi.fn()
+    },
+    gateway: {
+      gw: { request: vi.fn(async () => null) },
+      rpc: vi.fn(async () => null)
+    },
+    session: {
+      STARTUP_RESUME_ID: '',
+      colsRef: ref(80),
+      newSession: vi.fn(),
+      resetSession: vi.fn(),
+      resumeById: vi.fn(),
+      setCatalog: vi.fn()
+    },
+    submission: {
+      submitRef: { current: vi.fn() }
+    },
+    system: {
+      bellOnComplete: false,
+      sys: vi.fn()
+    },
+    transcript: {
+      appendMessage: (msg: Msg) => appended.push(msg),
+      panel: (title: string, sections: any[]) =>
+        appended.push({ kind: 'panel', panelData: { sections, title }, role: 'system', text: '' }),
+      setHistoryItems: vi.fn()
+    },
+    voice: {
+      setProcessing: vi.fn(),
+      setRecording: vi.fn(),
+      setVoiceEnabled: vi.fn()
+    }
+  }) as any
+
+/** Deliver one server→client request (`tui_gateway/server_requests.py`) to the TUI's request handler. */
 const serverRequest = (method: string, params: Record<string, unknown>, id = `srq-${method}`) => {
   const respond = vi.fn()
 
@@ -55,7 +95,7 @@ describe('createGatewayEventHandler', () => {
     patchUiState({ showReasoning: true })
   })
 
-  it('settles a native turn on its terminal error', () => {
+  it('displays generic errors without settling versioned execution', () => {
     const ctx = buildCtx([])
     const onEvent = createGatewayEventHandler(ctx)
     patchUiState({
@@ -66,7 +106,7 @@ describe('createGatewayEventHandler', () => {
     })
     onEvent({ type: 'error', session_id: 'owner', payload: { message: 'build failed' } } as any)
     expect(ctx.system.sys).toHaveBeenCalledWith('error: build failed')
-    expect(getUiState().busy).toBe(false)
+    expect(getUiState()).toMatchObject({ busy: true, status: 'running…' })
     onEvent({
       type: 'error',
       session_id: 'owner',
@@ -98,6 +138,51 @@ describe('createGatewayEventHandler', () => {
     expect(getTurnState().streamSegments).toEqual([])
   })
 
+  it('fences restarted owner lifecycle events until resume establishes the new epoch', () => {
+    const appended: Msg[] = []
+    const onEvent = createGatewayEventHandler(buildCtx(appended))
+
+    const info = {
+      model: 'test',
+      skills: {},
+      tools: {},
+      running: true,
+      execution_epoch: 'old-owner',
+      execution_generation: 9
+    }
+
+    patchUiState({ sid: 'focused', info, busy: true })
+    const emit = (type: string, payload: any) => onEvent({ type, payload, session_id: 'focused' } as any)
+    emit('session.info', { execution_epoch: 'new-owner', execution_generation: 1, running: false })
+    expect(getUiState().busy).toBe(true)
+    // session.resume replaces info with the authoritative attachment snapshot.
+    patchUiState({ info: { ...info, execution_epoch: 'new-owner', execution_generation: 1 } })
+
+    for (const payload of [
+      {},
+      { execution_epoch: 'old-owner', execution_generation: 99 },
+      { execution_epoch: 'new-owner', execution_generation: 0 }
+    ]) {
+      emit('message.complete', { ...payload, text: 'stale' })
+      emit('error', { ...payload, message: 'stale' })
+      emit('session.info', { ...payload, running: false })
+      expect(getUiState().busy).toBe(true)
+    }
+
+    expect(appended).toEqual([])
+    emit('message.complete', { execution_epoch: 'new-owner', execution_generation: 1, text: 'fresh' })
+    expect(getUiState().busy).toBe(false)
+    expect(appended.some(m => m.text === 'fresh')).toBe(true)
+    emit('message.start', { execution_epoch: 'new-owner', execution_generation: 2 })
+    emit('message.complete', { execution_epoch: 'new-owner', execution_generation: 1, text: 'late' })
+    expect(getUiState().busy).toBe(true)
+    expect(getUiState().info?.execution_generation).toBe(2)
+    emit('message.complete', { execution_epoch: 'new-owner', execution_generation: 4, text: 'missed start' })
+    emit('message.start', { execution_epoch: 'new-owner', execution_generation: 3 })
+    expect(getUiState().busy).toBe(false)
+    expect(getUiState().info?.execution_generation).toBe(4)
+  })
+
   it('heals missed completion and blocking prompts only from the focused authoritative idle snapshot', () => {
     patchUiState({ sid: 'focused' })
     const ctx = buildCtx([])
@@ -118,6 +203,23 @@ describe('createGatewayEventHandler', () => {
     expect(getUiState().status).toBe('ready')
     expect(getOverlayState().approval).toBeNull()
     expect(getTurnState().tools).toEqual([])
+    onEvent({
+      session_id: 'focused',
+      payload: { ...snapshot, running: true, execution_generation: 2 },
+      type: 'session.info'
+    } as any)
+    onEvent({
+      session_id: 'focused',
+      payload: { running: false, execution_generation: 1 },
+      type: 'session.info'
+    } as any)
+    expect(getUiState().busy).toBe(true)
+    onEvent({
+      session_id: 'focused',
+      payload: { running: false, execution_generation: 2 },
+      type: 'session.info'
+    } as any)
+    expect(getUiState().busy).toBe(false)
     expect(getUiState().info?.model).toBe('test')
 
     const target: ConnectionOperationTarget = { action: 'install', kind: 'mcp', name: 'asana', state: 'pending' }
@@ -137,13 +239,7 @@ describe('createGatewayEventHandler', () => {
 
     onEvent({
       session_id: 'focused',
-      payload: {
-        deadline_at: 11,
-        op_id: 'op-1',
-        seq: 1,
-        settled: false,
-        targets: [{ ...target, state: 'failed' }]
-      },
+      payload: { deadline_at: 11, op_id: 'op-1', owner: { type: 'session', session_id: 'focused' }, seq: 1, settled: false, targets: [{ ...target, state: 'failed' }] },
       type: 'connection.update'
     })
     expect($connectionOperation.get()).toMatchObject({ seq: 2, targets: [target] })
@@ -166,13 +262,7 @@ describe('createGatewayEventHandler', () => {
 
     onEvent({
       session_id: 'focused',
-      payload: {
-        deadline_at: 12,
-        op_id: 'op-1',
-        seq: 3,
-        settled: true,
-        targets: [{ ...target, state: 'connected' }]
-      },
+      payload: { deadline_at: 12, op_id: 'op-1', owner: { type: 'session', session_id: 'focused' }, seq: 3, settled: true, targets: [{ ...target, state: 'connected' }] },
       type: 'connection.update'
     })
     expect(ctx.system.sys.mock.calls.map((call: unknown[]) => call[0])).toEqual(['asana: connected'])
@@ -252,7 +342,7 @@ describe('createGatewayEventHandler', () => {
     const { confirm } = getOverlayState()
 
     confirm!.onConfirm()
-    expect(ctx.submission.submitRef.current).toHaveBeenCalledWith('/topup')
+    expect(ctx.submission.submitRef.current).toHaveBeenCalledWith('/billing topup')
   })
 
   it('deep-links a third-party provider billing page from the confirm dialog', () => {
@@ -658,7 +748,7 @@ describe('createGatewayEventHandler', () => {
     expect(ctx.system.sys).toHaveBeenCalledWith('Chromium-family browser launched and listening on port 9222')
   })
 
-  it('annotates runtime.start_timeout with stderr tail lines so users can diagnose without /logs', () => {
+  it('annotates gateway.start_timeout with stderr tail lines so users can diagnose without /logs', () => {
     const appended: Msg[] = []
     const onEvent = createGatewayEventHandler(buildCtx(appended))
 
@@ -669,7 +759,7 @@ describe('createGatewayEventHandler', () => {
         stderr_tail:
           '[startup] timed out\nModuleNotFoundError: No module named openai\nFileNotFoundError: ~/.hermes/config.yaml'
       },
-      type: 'runtime.start_timeout'
+      type: 'gateway.start_timeout'
     } as any)
 
     const messages = getTurnState().activity.map(a => a.text)
@@ -948,7 +1038,7 @@ describe('createGatewayEventHandler', () => {
     expect(ctx.gateway.rpc).not.toHaveBeenCalled()
   })
 
-  it('picks the polarity-matching paired palette from runtime.ready skins', async () => {
+  it('picks the polarity-matching paired palette from gateway.ready skins', async () => {
     const appended: Msg[] = []
 
     const skin = {
@@ -1023,7 +1113,7 @@ describe('createGatewayEventHandler', () => {
   it('claims wake-word ownership when the gateway becomes ready', () => {
     const ctx = buildCtx([])
 
-    createGatewayEventHandler(ctx)({ payload: {}, type: 'runtime.ready' } as any)
+    createGatewayEventHandler(ctx)({ payload: {}, type: 'gateway.ready' } as any)
 
     expect(ctx.gateway.rpc).toHaveBeenCalledWith('wake.start', { surface: 'tui' })
   })
@@ -1144,7 +1234,7 @@ describe('createGatewayEventHandler', () => {
     expect(ctx.gateway.rpc).not.toHaveBeenCalledWith('voice.record', expect.anything())
   })
 
-  it('on runtime.ready with no STARTUP_RESUME_ID and auto_resume off, forges a new session', async () => {
+  it('on gateway.ready with no STARTUP_RESUME_ID and auto_resume off, forges a new session', async () => {
     const appended: Msg[] = []
     const newSession = vi.fn()
     const resumeById = vi.fn()
@@ -1161,13 +1251,46 @@ describe('createGatewayEventHandler', () => {
       return null
     })
 
-    createGatewayEventHandler(ctx)({ payload: {}, type: 'runtime.ready' } as any)
+    createGatewayEventHandler(ctx)({ payload: {}, type: 'gateway.ready' } as any)
 
     await vi.waitFor(() => expect(newSession).toHaveBeenCalled())
     expect(resumeById).not.toHaveBeenCalled()
   })
 
-  it('on runtime.ready with auto_resume on and a recent session, resumes it', async () => {
+  it('on gateway.ready after a crash, resumes the recovered session once and skips forge', async () => {
+    const appended: Msg[] = []
+    const newSession = vi.fn()
+    const resumeById = vi.fn()
+    let resolveResumed!: () => void
+    const resumed = { promise: new Promise<void>(r => { resolveResumed = r }), resolve: () => resolveResumed() }
+    const ctx = buildCtx(appended)
+
+    ctx.session.newSession = newSession
+    // Mimic resumeById's synchronous status write so the test proves the
+    // "recovering session…" label is applied *after* (and survives) it.
+    ctx.session.resumeById = resumeById.mockImplementation(() => {
+      patchUiState({ status: 'resuming…' })
+
+      return resumed.promise.then(() => patchUiState({ sid: 'sess-recovered', status: 'ready' }))
+    })
+    ctx.session.STARTUP_RESUME_ID = ''
+    ctx.session.recoverSidRef = ref<null | string>('sess-crashed')
+
+    const onEvent = createGatewayEventHandler(ctx)
+
+    onEvent({ payload: {}, type: 'gateway.ready' } as any)
+
+    await vi.waitFor(() => expect(resumeById).toHaveBeenCalledWith('sess-crashed'))
+    expect(newSession).not.toHaveBeenCalled()
+    expect(ctx.session.recoverSidRef.current).toBe('sess-crashed')
+    expect(getUiState().status).not.toBe('resuming…')
+
+    resumed.resolve()
+    await vi.waitFor(() => expect(ctx.session.recoverSidRef.current).toBeNull())
+    expect(getUiState().sid).toBe('sess-recovered')
+  })
+
+  it('on gateway.ready with auto_resume on and a recent session, resumes it', async () => {
     const appended: Msg[] = []
     const newSession = vi.fn()
     const resumeById = vi.fn()
@@ -1188,13 +1311,13 @@ describe('createGatewayEventHandler', () => {
       return null
     })
 
-    createGatewayEventHandler(ctx)({ payload: {}, type: 'runtime.ready' } as any)
+    createGatewayEventHandler(ctx)({ payload: {}, type: 'gateway.ready' } as any)
 
     await vi.waitFor(() => expect(resumeById).toHaveBeenCalledWith('sess-most-recent'))
     expect(newSession).not.toHaveBeenCalled()
   })
 
-  it('on runtime.ready with auto_resume on but no eligible session, falls back to new', async () => {
+  it('on gateway.ready with auto_resume on but no eligible session, falls back to new', async () => {
     const appended: Msg[] = []
     const newSession = vi.fn()
     const resumeById = vi.fn()
@@ -1215,13 +1338,13 @@ describe('createGatewayEventHandler', () => {
       return null
     })
 
-    createGatewayEventHandler(ctx)({ payload: {}, type: 'runtime.ready' } as any)
+    createGatewayEventHandler(ctx)({ payload: {}, type: 'gateway.ready' } as any)
 
     await vi.waitFor(() => expect(newSession).toHaveBeenCalled())
     expect(resumeById).not.toHaveBeenCalled()
   })
 
-  it('on runtime.ready when config.get rejects, falls back to new session', async () => {
+  it('on gateway.ready when config.get rejects, falls back to new session', async () => {
     const appended: Msg[] = []
     const newSession = vi.fn()
     const resumeById = vi.fn()
@@ -1238,13 +1361,13 @@ describe('createGatewayEventHandler', () => {
       return null
     })
 
-    createGatewayEventHandler(ctx)({ payload: {}, type: 'runtime.ready' } as any)
+    createGatewayEventHandler(ctx)({ payload: {}, type: 'gateway.ready' } as any)
 
     await vi.waitFor(() => expect(newSession).toHaveBeenCalled())
     expect(resumeById).not.toHaveBeenCalled()
   })
 
-  it('on runtime.ready when session.most_recent rejects, falls back to new session', async () => {
+  it('on gateway.ready when session.most_recent rejects, falls back to new session', async () => {
     const appended: Msg[] = []
     const newSession = vi.fn()
     const resumeById = vi.fn()
@@ -1265,13 +1388,13 @@ describe('createGatewayEventHandler', () => {
       return null
     })
 
-    createGatewayEventHandler(ctx)({ payload: {}, type: 'runtime.ready' } as any)
+    createGatewayEventHandler(ctx)({ payload: {}, type: 'gateway.ready' } as any)
 
     await vi.waitFor(() => expect(newSession).toHaveBeenCalled())
     expect(resumeById).not.toHaveBeenCalled()
   })
 
-  it('on runtime.ready with STARTUP_RESUME_ID set, the env wins over config auto_resume', async () => {
+  it('on gateway.ready with STARTUP_RESUME_ID set, the env wins over config auto_resume', async () => {
     const appended: Msg[] = []
     const newSession = vi.fn()
     const resumeById = vi.fn()
@@ -1284,7 +1407,7 @@ describe('createGatewayEventHandler', () => {
       config: { display: { tui_auto_resume_recent: true } }
     }))
 
-    createGatewayEventHandler(ctx)({ payload: {}, type: 'runtime.ready' } as any)
+    createGatewayEventHandler(ctx)({ payload: {}, type: 'gateway.ready' } as any)
 
     await vi.waitFor(() => expect(resumeById).toHaveBeenCalledWith('env-explicit'))
     expect(newSession).not.toHaveBeenCalled()
@@ -1299,10 +1422,10 @@ describe('createGatewayEventHandler', () => {
 
     const onEvent = createGatewayEventHandler(ctx)
 
-    onEvent({ payload: { line: 'INFO hermes.mcp: 3 servers discovered' }, type: 'runtime.stderr' } as any)
-    onEvent({ payload: { preview: 'bad framing' }, type: 'runtime.protocol_error' } as any)
+    onEvent({ payload: { line: 'INFO hermes.mcp: 3 servers discovered' }, type: 'gateway.stderr' } as any)
+    onEvent({ payload: { preview: 'bad framing' }, type: 'gateway.protocol_error' } as any)
     serverRequest('approval', { command: 'rm -rf /tmp/nope', description: 'dangerous command' })
-    onEvent({ payload: {}, type: 'runtime.ready' } as any)
+    onEvent({ payload: {}, type: 'gateway.ready' } as any)
 
     await Promise.resolve()
     await Promise.resolve()
@@ -1502,7 +1625,7 @@ describe('createGatewayEventHandler', () => {
 
     // Config fetch starts once the gateway is ready; let it resolve before any
     // spawn (mirrors real usage — config lands well before first delegation).
-    onEvent({ payload: {}, type: 'runtime.ready' } as any)
+    onEvent({ payload: {}, type: 'gateway.ready' } as any)
     await Promise.resolve()
     await Promise.resolve()
 
@@ -1512,6 +1635,191 @@ describe('createGatewayEventHandler', () => {
     } as any)
 
     expect(getTurnState().activity.filter(a => a.text.includes('/agents'))).toHaveLength(0)
+  })
+
+  it('keeps a canonical turn live when interrupt is pending or rejected, without retrying', async () => {
+    vi.useFakeTimers()
+
+    try {
+      for (const error of [new Error('stale_generation'), new Error('transport disconnected')]) {
+        turnController.fullReset()
+        const appended: Msg[] = []
+        const ctx = buildCtx(appended)
+        let reject!: (error: Error) => void
+        ctx.gateway.gw.isCanonical = true
+        ctx.gateway.gw.request = vi.fn(
+          () =>
+            new Promise((_, fail) => {
+              reject = fail
+            })
+        )
+        const onEvent = createGatewayEventHandler(ctx)
+        const info = { model: 'test', tools: {}, skills: {}, execution_epoch: 'owner', execution_generation: 2 }
+        patchUiState({ sid: 'sess-1', info })
+
+        const emit = (type: string, payload = {}) =>
+          onEvent({ type, session_id: 'sess-1', payload: { ...info, ...payload } } as any)
+
+        emit('message.start')
+        emit('reasoning.delta', { text: 'working' })
+        emit('tool.start', { name: 'search', tool_id: 't-1' })
+        emit('message.delta', { text: 'partial' })
+        emit('approval.request', { request_id: 'approval', command: 'test' })
+        const live = getTurnState()
+        const overlay = getOverlayState().approval
+
+        const pending = turnController.interruptTurn(
+          {
+            appendMessage: ctx.transcript.appendMessage,
+            gw: ctx.gateway.gw,
+            sid: 'sess-1',
+            sys: ctx.system.sys
+          },
+          { keepBusy: true }
+        )
+
+        expect(turnController.interrupted).toBe(false)
+        expect(getUiState().busy).toBe(true)
+        expect(getTurnState()).toEqual(live)
+        expect(getOverlayState().approval).toBe(overlay)
+        expect(appended).toEqual([])
+        reject(error)
+        await pending
+
+        expect(ctx.gateway.gw.request).toHaveBeenCalledExactlyOnceWith('session.interrupt', {
+          session_id: 'sess-1',
+          execution_generation: info.execution_generation
+        })
+        expect(ctx.system.sys).toHaveBeenCalledExactlyOnceWith(`interrupt failed: ${error.message}`)
+        expect(turnController.interrupted).toBe(false)
+        expect(getUiState()).toMatchObject({ sid: 'sess-1', busy: true, info })
+        expect(getTurnState()).toEqual(live)
+        expect(getOverlayState().approval).toBe(overlay)
+        emit('message.delta', { text: ' continues' })
+        expect(turnController.bufRef).toBe('partial continues')
+        emit('message.complete', { text: 'legitimate completion' })
+        expect(getUiState().busy).toBe(false)
+        expect(appended.some(msg => msg.text === 'legitimate completion')).toBe(true)
+        expect(appended.some(msg => msg.text.includes('[interrupted]'))).toBe(false)
+      }
+    } finally {
+      turnController.fullReset()
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
+  })
+
+  it('applies canonical interrupt acknowledgement only to the still-active turn, letting completion win', async () => {
+    vi.useFakeTimers()
+
+    try {
+      for (const race of [
+        'none',
+        'completion',
+        'idle snapshot',
+        'settled acknowledgement',
+        'session',
+        'generation',
+        'epoch'
+      ]) {
+        for (const keepBusy of [false, true]) {
+          turnController.fullReset()
+          const appended: Msg[] = []
+          const ctx = buildCtx(appended)
+          let resolve!: (result: unknown) => void
+          ctx.gateway.gw.isCanonical = true
+          ctx.gateway.gw.request = vi.fn(
+            () =>
+              new Promise(done => {
+                resolve = done
+              })
+          )
+          const onEvent = createGatewayEventHandler(ctx)
+          const info = { model: 'test', tools: {}, skills: {}, execution_epoch: 'owner', execution_generation: 2 }
+          patchUiState({ sid: 'sess-1', info })
+
+          const emit = (type: string, payload = {}) =>
+            onEvent({ type, session_id: 'sess-1', payload: { ...info, ...payload } } as any)
+
+          emit('message.start')
+          emit('message.delta', { text: 'partial' })
+
+          const pending = turnController.interruptTurn(
+            {
+              appendMessage: ctx.transcript.appendMessage,
+              gw: ctx.gateway.gw,
+              sid: 'sess-1',
+              sys: ctx.system.sys
+            },
+            { keepBusy }
+          )
+
+          expect(turnController.interrupted).toBe(false)
+          expect(getUiState().busy).toBe(true)
+          expect(appended).toEqual([])
+
+          if (race === 'completion') {
+            emit('message.complete', { text: 'completed before acknowledgement' })
+            expect(appended).toContainEqual({ role: 'assistant', text: 'completed before acknowledgement' })
+          } else if (race === 'idle snapshot') {
+            emit('session.info', { running: false })
+          } else if (race !== 'none' && race !== 'settled acknowledgement') {
+            patchUiState({
+              sid: race === 'session' ? 'sess-2' : 'sess-1',
+              info: {
+                ...info,
+                execution_epoch: race === 'epoch' ? 'replacement' : info.execution_epoch,
+                execution_generation: race === 'generation' ? 3 : info.execution_generation
+              }
+            })
+            turnController.startMessage()
+            turnController.hydrateStreamingText('new active turn')
+          }
+
+          const beforeAck = { ui: getUiState(), turn: getTurnState(), messages: [...appended] }
+          // Canonical success is a SessionHandle, not the legacy {ok: true}.
+          resolve({
+            ref: { profile_id: 'default', session_id: 'sess-1' },
+            instance_id: 'instance',
+            authority_epoch: 1,
+            revision: 3,
+            execution_generation: 2,
+            execution_state: race === 'settled acknowledgement' ? 'idle' : 'running'
+          })
+          await pending
+
+          expect(ctx.gateway.gw.request).toHaveBeenCalledTimes(1)
+          expect(ctx.system.sys).not.toHaveBeenCalled()
+
+          if (race === 'none') {
+            expect(turnController.interrupted).toBe(true)
+            expect(getUiState()).toMatchObject({ busy: keepBusy, status: keepBusy ? 'interrupting…' : 'interrupted' })
+            expect(appended).toEqual([{ role: 'assistant', text: 'partial\n\n*[interrupted]*' }])
+            emit('message.complete', { text: 'cancelled turn response' })
+            expect(getUiState().busy).toBe(false)
+            expect(appended).toHaveLength(1)
+          } else {
+            expect(turnController.interrupted).toBe(false)
+            expect({ ui: getUiState(), turn: getTurnState(), messages: appended }).toEqual(beforeAck)
+          }
+
+          if (race === 'settled acknowledgement') {
+            emit('message.complete', { text: 'completed before the interrupt reached the server' })
+            // The streamed tail the user watched is kept as its own segment when the final
+            // text does not carry it (#61520); the final lands once, after it.
+            expect(appended).toEqual([
+              { role: 'assistant', text: 'partial' },
+              { role: 'assistant', text: 'completed before the interrupt reached the server' }
+            ])
+            expect(getUiState().busy).toBe(false)
+          }
+        }
+      }
+    } finally {
+      turnController.fullReset()
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
   })
 
   it('drops stale reasoning/tool/todos events after ctrl-c until the next message starts', () => {
@@ -1814,6 +2122,15 @@ describe('createGatewayEventHandler', () => {
     expect(appended.some(m => m.role === 'assistant' && m.text === 'Here is the first half')).toBe(true)
   })
 
+  it('shows the reconnect countdown from gateway.reconnecting in the status bar', () => {
+    const onEvent = createGatewayEventHandler(buildCtx([]))
+
+    onEvent({ payload: { attempt: 2, delay_ms: 4000 }, type: 'gateway.reconnecting' } as any)
+
+    expect(getUiState().status).toMatch(/\b4s\b/)
+    expect(getUiState().status).toMatch(/\b2\b/)
+  })
+
   it('glosses a version-skew error event as an /update pointer', () => {
     const ctx = buildCtx([])
     const onEvent = createGatewayEventHandler(ctx)
@@ -1848,6 +2165,29 @@ describe('createGatewayEventHandler', () => {
     expect(clarify?.questions?.[0]?.qid).toBe('q0')
     expect(clarify?.questions?.[1]?.choices).toBeNull()
     expect(clarify?.answers).toEqual({})
+  })
+
+  it('maps a canonical one-card clarify.request onto the one-question card with its shared control', () => {
+    const onEvent = createGatewayEventHandler(buildCtx([]))
+
+    onEvent({
+      payload: {
+        choices: ['a', 'b'],
+        execution_generation: 3,
+        multi_select: true,
+        prompt_id: 'p-9',
+        question: ' Pick? '
+      },
+      session_id: 'sid-c',
+      type: 'clarify.request'
+    } as any)
+
+    expect(getOverlayState().clarify).toEqual({
+      answers: {},
+      questions: [{ choices: ['a', 'b'], multiSelect: true, qid: 'p-9', question: 'Pick?' }],
+      requestId: 'p-9',
+      sharedControl: { execution_generation: 3, prompt_id: 'p-9', session_id: 'sid-c' }
+    })
   })
 
   it('seeds locked answers from a reconnect-replayed batch clarify request', () => {
@@ -1891,7 +2231,7 @@ describe('createGatewayEventHandler', () => {
   })
 
   describe('session.usage', () => {
-    it('merges a live usage tick into uiState (payload.usage shape, see tui_runtime _start_usage_ticker)', () => {
+    it('merges a live usage tick into uiState (payload.usage shape, see tui_gateway _start_usage_ticker)', () => {
       patchUiState({ sid: 'sess-1' })
       const onEvent = createGatewayEventHandler(buildCtx([]))
 

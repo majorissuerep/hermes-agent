@@ -11,7 +11,7 @@ import pytest
 import hermes_yaml as yaml
 
 from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
-from tools import approval_context, approval_prompt
+from approval import context as approval_context, prompt as approval_prompt
 
 
 def _manifest(name: str = "fixture-approval") -> PluginManifest:
@@ -252,7 +252,7 @@ def test_host_caps_hung_transport_workers():
 def _configure_manual_guard(monkeypatch, approval_module, manager, *, fallback=None):
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
     monkeypatch.setattr(approval_module, "_is_interactive_cli", lambda: True)
-    monkeypatch.setattr(approval_module, "_is_session_approval_context", lambda: False)
+    monkeypatch.setattr(approval_module, "_is_gateway_approval_context", lambda: False)
     monkeypatch.setattr(approval_module, "detect_hardline_command", lambda command: (False, ""))
     monkeypatch.setattr(approval_module, "_check_sudo_stdin_guard", lambda command: (False, ""))
     monkeypatch.setattr(approval_module, "_match_user_deny_rule", lambda command: None)
@@ -269,7 +269,7 @@ def _configure_manual_guard(monkeypatch, approval_module, manager, *, fallback=N
 
 
 def test_cli_selected_transport_replaces_builtin_prompt(monkeypatch):
-    from tools import approval
+    from approval import gate as approval
 
     manager = PluginManager()
     seen = []
@@ -293,8 +293,8 @@ def test_cli_selected_transport_replaces_builtin_prompt(monkeypatch):
 
 
 def test_gateway_selected_transport_does_not_require_gateway_notifier(monkeypatch):
-    from tools import approval
-    import tools.approval_context as tools_approval_context
+    from approval import gate as approval
+    import approval.context as tools_approval_context
 
     manager = PluginManager()
     seen = []
@@ -303,9 +303,9 @@ def test_gateway_selected_transport_does_not_require_gateway_notifier(monkeypatc
     )
     _configure_manual_guard(monkeypatch, approval, manager)
     monkeypatch.setattr(approval, "_is_interactive_cli", lambda: False)
-    monkeypatch.setattr(approval, "_is_session_approval_context", lambda: True)
-    monkeypatch.setattr(tools_approval_context, "_is_session_approval_context", lambda: True)
-    monkeypatch.setattr(approval, "_session_notify_cbs", {})
+    monkeypatch.setattr(approval, "_is_gateway_approval_context", lambda: True)
+    monkeypatch.setattr(tools_approval_context, "_is_gateway_approval_context", lambda: True)
+    monkeypatch.setattr(approval, "_gateway_notify_cbs", {})
 
     result = approval.check_all_command_guards("rm -rf /tmp/example", "local")
 
@@ -315,8 +315,8 @@ def test_gateway_selected_transport_does_not_require_gateway_notifier(monkeypatc
 
 
 def test_execute_code_gateway_uses_selected_transport(monkeypatch):
-    from tools import approval
-    import tools.approval_context as tools_approval_context
+    from approval import gate as approval
+    import approval.context as tools_approval_context
 
     manager = PluginManager()
     seen = []
@@ -324,8 +324,8 @@ def test_execute_code_gateway_uses_selected_transport(monkeypatch):
         "phone", lambda request: seen.append(request) or request.respond("once")
     )
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
-    monkeypatch.setattr(approval, "_is_session_approval_context", lambda: True)
-    monkeypatch.setattr(tools_approval_context, "_is_session_approval_context", lambda: True)
+    monkeypatch.setattr(approval, "_is_gateway_approval_context", lambda: True)
+    monkeypatch.setattr(tools_approval_context, "_is_gateway_approval_context", lambda: True)
     monkeypatch.setattr(approval, "_is_cron_approval_context", lambda: False)
     monkeypatch.setattr(tools_approval_context, "_is_cron_approval_context", lambda: False)
     monkeypatch.setattr(
@@ -339,7 +339,7 @@ def test_execute_code_gateway_uses_selected_transport(monkeypatch):
     monkeypatch.setattr(
         approval_context, "_get_approval_transport_config", lambda: ("phone", None)
     )
-    monkeypatch.setattr(approval, "_session_notify_cbs", {})
+    monkeypatch.setattr(approval, "_gateway_notify_cbs", {})
 
     result = approval.check_execute_code_guard("print('ok')", "local")
 
@@ -350,7 +350,7 @@ def test_execute_code_gateway_uses_selected_transport(monkeypatch):
 
 
 def test_transport_failure_denies_without_builtin_fallback(monkeypatch):
-    from tools import approval
+    from approval import gate as approval
 
     manager = PluginManager()
     _context(manager).register_approval_transport("phone", lambda request: {"choice": "once"})
@@ -369,7 +369,7 @@ def test_transport_failure_denies_without_builtin_fallback(monkeypatch):
 
 
 def test_transport_resolution_error_does_not_log_plugin_exception(monkeypatch, caplog):
-    from tools import approval
+    from approval import gate as approval
 
     monkeypatch.setattr(
         approval_context, "_get_approval_transport_config", lambda: ("phone", None)
@@ -398,7 +398,7 @@ def test_transport_resolution_error_does_not_log_plugin_exception(monkeypatch, c
 
 def test_redaction_failure_denies_before_transport_callback(monkeypatch):
     import agent.redact
-    from tools import approval
+    from approval import gate as approval
 
     manager = PluginManager()
     calls = []
@@ -423,7 +423,7 @@ def test_redaction_failure_denies_before_transport_callback(monkeypatch):
 
 
 def test_explicit_builtin_fallback_uses_existing_surface(monkeypatch):
-    from tools import approval
+    from approval import gate as approval
 
     manager = PluginManager()
     _context(manager).register_approval_transport("phone", lambda request: {"choice": "once"})
@@ -445,7 +445,7 @@ def test_live_temp_home_fixture_plugin_routes_and_hardline_stays_core_owned(
 ):
     """Real discovery + config + guard path under an isolated HERMES_HOME."""
     import hermes_cli.plugins as plugins_module
-    from tools import approval
+    from approval import gate as approval
 
     home = tmp_path / "hermes-home"
     plugin_dir = home / "plugins" / "fixture-approval"
@@ -513,6 +513,14 @@ def register(ctx):
         reloaded = approval.check_all_command_guards(
             "rm -rf /tmp/hermes-approval-transport-fixture-reloaded", "local"
         )
+        gateway_token = approval_context.set_hermes_interactive_context(False)
+        monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
+        try:
+            gateway_routed = approval.check_all_command_guards(
+                "rm -rf /tmp/hermes-approval-transport-fixture-gateway", "local"
+            )
+        finally:
+            approval_context.reset_hermes_interactive_context(gateway_token)
         hardline = approval.check_all_command_guards("rm -rf /", "local")
     finally:
         approval_context.reset_hermes_interactive_context(token)
@@ -525,17 +533,19 @@ def register(ctx):
     ]
     assert routed["approved"] is True
     assert reloaded["approved"] is True
+    assert gateway_routed["approved"] is True
     assert records[0]["request_id"]
     assert records[0]["digest"]
     assert records[0]["surface"] == "cli"
     assert records[0]["timeout_seconds"] == 2
+    assert records[2]["surface"] == "gateway"
     assert hardline["approved"] is False
-    assert len(records) == 2
+    assert len(records) == 3
 
 
 def test_hardline_blocks_before_selected_transport(monkeypatch):
-    from tools import approval
-    from tools import approval_detection
+    from approval import gate as approval
+    from approval.detection import patterns as approval_detection
 
     manager = PluginManager()
     calls = []

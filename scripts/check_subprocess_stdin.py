@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Check that subprocess calls in TUI-context code specify stdin=.
 
-When Hermes runs in TUI mode, the private runtime child process communicates with
+When Hermes runs in TUI mode, the gateway child process communicates with
 the Node.js parent over a JSON-RPC protocol on stdin. Subprocess calls that
-inherit this fd can cause the runtime to exit with stdin EOF during tool
+inherit this fd can cause the gateway to exit with stdin EOF during tool
 execution (issue #14036, PR #39257).
 
 This script checks that all subprocess.run() and subprocess.Popen() calls
-in TUI-context files (agent/, tools/, plugins/, tui_runtime/,
+in TUI-context files (agent/, tools/, plugins/, tui_gateway/,
 optional-skills/) explicitly set stdin= to prevent fd inheritance.
 
 Exit codes:
@@ -29,12 +29,17 @@ import os
 import sys
 from pathlib import Path
 
-# Directories that run inside the TUI runtime child process.
+# Directories that run inside the TUI gateway child process.
 TUI_CONTEXT_DIRS = [
     "agent/",
     "tools/",
+    "browser/",
+    "speech/",
+    "approval/",
+    "bots/",
+    "terminal_backends/",
     "plugins/",
-    "tui_runtime/",
+    "tui_gateway/",
     # Optional-skill scripts can run inside the backend process (a command
     # builder calling a skill helper on a backend thread); their children would
     # inherit the JSON-RPC stdin too.
@@ -189,21 +194,24 @@ def main() -> int:
     # Add repo root to sys.path so we can import hermes_constants (this script
     # runs as a standalone subprocess, not as a module).
     sys.path.insert(0, str(repo_root))
+    from hermes_agent.compat.paths import current_path, original_path
     from hermes_constants import get_hermes_home
 
     all_violations = []
 
     for tui_dir in TUI_CONTEXT_DIRS:
-        dirpath = repo_root / tui_dir
-        if not dirpath.exists():
-            continue
+        dirpath = repo_root / current_path(tui_dir)
+        if not dirpath.is_dir():
+            print(f"{tui_dir} does not exist: update TUI_CONTEXT_DIRS, or this check scans nothing there",
+                  file=sys.stderr)
+            return 2
 
         for py_file in dirpath.rglob("*.py"):
             rel = str(py_file.relative_to(repo_root))
 
             # Skip known-safe files.  ``relative_to`` returns a host-separated
             # path (backslashes on Windows) while KNOWN_SAFE is forward-slash.
-            if py_file.relative_to(repo_root).as_posix() in KNOWN_SAFE:
+            if original_path(py_file.relative_to(repo_root).as_posix()) in KNOWN_SAFE:
                 continue
 
             # Skip test files inside tools/ etc.

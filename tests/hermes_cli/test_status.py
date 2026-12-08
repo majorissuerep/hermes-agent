@@ -1,7 +1,5 @@
 from types import SimpleNamespace
 
-import pytest
-
 from hermes_cli.status import show_status
 import subprocess
 
@@ -30,11 +28,39 @@ def test_show_status_all_does_not_print_tavily_key_value(monkeypatch, capsys, tm
     assert sentinel not in output
 
 
+def test_show_status_termux_gateway_section_skips_systemctl(monkeypatch, capsys, tmp_path):
+    from hermes_cli import status as status_mod
+    import hermes_cli.auth as auth_mod
+    import hermes_cli.gateway as gateway_mod
+
+    monkeypatch.setenv("TERMUX_VERSION", "0.118.3")
+    monkeypatch.setenv("PREFIX", "/data/data/com.termux/files/usr")
+    monkeypatch.setattr(status_mod, "get_env_path", lambda: tmp_path / ".env", raising=False)
+    monkeypatch.setattr(status_mod, "get_hermes_home", lambda: tmp_path, raising=False)
+    monkeypatch.setattr(status_mod, "load_config", lambda: {"model": "gpt-5.4"}, raising=False)
+    monkeypatch.setattr(status_mod, "resolve_requested_provider", lambda requested=None: "openai-codex", raising=False)
+    monkeypatch.setattr(status_mod, "resolve_provider", lambda requested=None, **kwargs: "openai-codex", raising=False)
+    monkeypatch.setattr(status_mod, "provider_label", lambda provider: "OpenAI Codex", raising=False)
+    monkeypatch.setattr(auth_mod, "get_nous_auth_status_local", dict, raising=False)
+    monkeypatch.setattr(auth_mod, "get_codex_auth_status", dict, raising=False)
+    monkeypatch.setattr(auth_mod, "get_xai_oauth_auth_status", dict, raising=False)
+    monkeypatch.setattr(gateway_mod, "find_gateway_pids", lambda exclude_pids=None: [], raising=False)
+
+    def _unexpected_systemctl(*args, **kwargs):
+        raise AssertionError("systemctl should not be called in the Termux status view")
+
+    monkeypatch.setattr(subprocess, "run", _unexpected_systemctl)
+
+    status_mod.show_status(SimpleNamespace(full=True, deep=False))
+
+    output = capsys.readouterr().out
+    assert "systemd (user)" not in output
 
 
 def test_show_status_reports_vercel_backend_contract(monkeypatch, capsys, tmp_path):
     from hermes_cli import status as status_mod
     import hermes_cli.auth as auth_mod
+    import hermes_cli.gateway as gateway_mod
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("TERMINAL_ENV", "vercel_sandbox")
@@ -47,6 +73,7 @@ def test_show_status_reports_vercel_backend_contract(monkeypatch, capsys, tmp_pa
     monkeypatch.setattr(auth_mod, "get_codex_auth_status", dict, raising=False)
     monkeypatch.setattr(auth_mod, "get_qwen_auth_status", dict, raising=False)
     monkeypatch.setattr(auth_mod, "get_xai_oauth_auth_status", dict, raising=False)
+    monkeypatch.setattr(gateway_mod, "find_gateway_pids", lambda exclude_pids=None: [], raising=False)
 
     status_mod.show_status(SimpleNamespace(full=True, deep=False))
 
@@ -65,6 +92,7 @@ def _base_xai_mocks(monkeypatch, tmp_path):
     """Set up the minimal environment for show_status, returning status_mod."""
     from hermes_cli import status as status_mod
     import hermes_cli.auth as auth_mod
+    import hermes_cli.gateway as gateway_mod
 
     monkeypatch.setattr(status_mod, "get_env_path", lambda: tmp_path / ".env", raising=False)
     monkeypatch.setattr(status_mod, "get_hermes_home", lambda: tmp_path, raising=False)
@@ -76,6 +104,7 @@ def _base_xai_mocks(monkeypatch, tmp_path):
     monkeypatch.setattr(auth_mod, "get_codex_auth_status", dict, raising=False)
     monkeypatch.setattr(auth_mod, "get_qwen_auth_status", dict, raising=False)
     monkeypatch.setattr(auth_mod, "get_minimax_oauth_auth_status", dict, raising=False)
+    monkeypatch.setattr(gateway_mod, "find_gateway_pids", lambda exclude_pids=None: [], raising=False)
     return status_mod
 
 
@@ -114,7 +143,7 @@ class TestShowStatusXaiOAuth:
 
 
     def test_import_failure_does_not_break_other_oauth_providers(self, monkeypatch, capsys, tmp_path):
-        """Nous tools and ChatGPT remain visible when xAI import fails."""
+        """Nous/Codex/MiniMax rows must still appear when xAI import fails."""
         import hermes_cli.auth as auth_mod
         status_mod = _base_xai_mocks(monkeypatch, tmp_path)
         monkeypatch.setattr(auth_mod, "get_nous_auth_status_local",
@@ -125,7 +154,7 @@ class TestShowStatusXaiOAuth:
         out = capsys.readouterr().out
 
         assert "Nous Portal" in out
-        assert "OpenAI Codex" in out
+        assert "MiniMax OAuth" in out
 
     def test_status_function_exception_does_not_crash(self, monkeypatch, capsys, tmp_path):
         """show_status must not propagate an exception raised by get_xai_oauth_auth_status."""
@@ -155,12 +184,14 @@ class TestShowStatusXaiOAuth:
         assert "xAI OAuth" in out
 
 
-def test_show_status_reports_native_saved_sessions_without_writes(monkeypatch, capsys, tmp_path):
-    """Status counts native unarchived history and reports its freshest activity."""
+def test_show_status_reports_gateway_session_last_activity(monkeypatch, capsys, tmp_path):
+    """hermes status should surface freshest gateway last_active (#72016)."""
     from hermes_cli import status as status_mod
     import hermes_cli.auth as auth_mod
-    import hermes_state
+    import hermes_cli.gateway as gateway_mod
     import time
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(status_mod, "get_env_path", lambda: tmp_path / ".env", raising=False)
@@ -173,24 +204,25 @@ def test_show_status_reports_native_saved_sessions_without_writes(monkeypatch, c
     monkeypatch.setattr(auth_mod, "get_codex_auth_status", dict, raising=False)
     monkeypatch.setattr(auth_mod, "get_qwen_auth_status", dict, raising=False)
     monkeypatch.setattr(auth_mod, "get_xai_oauth_auth_status", dict, raising=False)
+    monkeypatch.setattr(gateway_mod, "find_gateway_pids", lambda exclude_pids=None: [], raising=False)
 
-    from unittest.mock import patch
-    from hermes_state import session_constructor
+    import sqlite3
+    from contextlib import closing
 
     path = tmp_path / "state.db"
-    db = hermes_state.SessionDB(db_path=path)
-    now = time.time()
-    for sid, age in (("native-old", 7200), ("native-new", 90), ("archived", 10)):
-        with patch.object(session_constructor, "time", SimpleNamespace(time=lambda: now - age)):
-            db.create_session(sid, "tui")
-        db.touch_session_activity(sid, now - age)
-    db.set_session_archived("archived", True)
-    db.close()
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        for sid in ("gw-old", "gw-new"):
+            seed_session(store, sid, "telegram")
+    with closing(sqlite3.connect(path)) as conn:
+        for sid, age in (("gw-old", 7200), ("gw-new", 90)):
+            conn.execute("UPDATE sessions SET session_key=?, started_at=?, last_activity_at=? WHERE id=?",
+                         (sid, time.time() - age, time.time() - age, sid))
+        conn.commit()
     before = path.read_bytes()
 
     status_mod.show_status(SimpleNamespace(full=True, deep=False))
     output = capsys.readouterr().out
-    assert "Stored:       2 session(s)" in output
+    assert "Active:       2 session(s)" in output
     assert "Last activity:" in output
     assert "1m ago" in output
     assert path.read_bytes() == before
@@ -218,3 +250,23 @@ def test_status_defaults_to_summary_and_full_or_all_prints_every_section(monkeyp
     for flag in ("--full", "--all"):
         show_status(_status_args(flag))
         assert "◆ Environment" in capsys.readouterr().out
+
+
+def test_platform_rows_follow_the_gateway_verdict_not_check_fn(monkeypatch, capsys, tmp_path):
+    """check_fn only says the SDK imports; each platform gets ONE row, judged like the summary line."""
+    import gateway.config as gateway_config
+    from gateway.platform_registry import platform_registry
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    entries = [SimpleNamespace(name=n, label=n.title(), check_fn=lambda: True) for n in ("telegram", "discord")]
+    monkeypatch.setattr(platform_registry, "plugin_entries", lambda: entries)
+    monkeypatch.setattr(gateway_config, "load_gateway_config", lambda: SimpleNamespace(
+        platforms={}, get_connected_platforms=lambda: [SimpleNamespace(value="telegram")]))
+
+    show_status(SimpleNamespace(full=True, deep=False))
+    out = capsys.readouterr().out
+    rows = {name: [line for line in out.splitlines() if line.strip().startswith(name)] for name in ("Telegram", "Discord")}
+    assert [("not configured" in line) for line in rows["Discord"]] == [True]
+    assert [("not configured" in line) for line in rows["Telegram"]] == [False]
+    show_status(SimpleNamespace())
+    assert "Platforms:    Telegram\n" in capsys.readouterr().out

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 import pm
-from hermes_cli import main, terminal_update
+from hermes_cli import main, update_cmd
 
 
 
@@ -24,8 +24,6 @@ def test_command_reports_outcome_and_releases_real_lock(tmp_path, monkeypatch, f
     from hermes_cli import update_lock, update_receipt
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setattr(main, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr("hermes_cli.update_owning_install.retarget_to_owning_install", lambda root: None)
     monkeypatch.setenv("HERMES_UPDATE_REEXEC", "1" if reexec else "")
     monkeypatch.setattr("os._exit", lambda *_: pytest.fail("normal cleanup bypassed"))
     monkeypatch.setattr(main, "_update_preflight_handled", lambda args: False)
@@ -33,25 +31,27 @@ def test_command_reports_outcome_and_releases_real_lock(tmp_path, monkeypatch, f
     finalized = []
     monkeypatch.setattr(main, "_finalize_update_output", finalized.append)
 
-    def fail(args):
+    def fail(args, gateway_mode):
         assert update_lock.update_marker_path().is_file()
         update_receipt.begin_update_receipt()
         if failure is not None:
             raise failure
 
-    monkeypatch.setattr(terminal_update, "update_source", fail)
+    monkeypatch.setattr(update_cmd, "_cmd_update_impl", fail)
     if exception is None:
-        main.cmd_update(SimpleNamespace())
+        main.cmd_update(SimpleNamespace(gateway=True))
     else:
         with pytest.raises(exception) as error:
-            main.cmd_update(SimpleNamespace())
+            main.cmd_update(SimpleNamespace(gateway=True))
         if exception is SystemExit:
             assert error.value.code == (failure.code if isinstance(failure, SystemExit) else code)
     receipt = update_receipt.read_latest_receipt()
     assert receipt is not None
     assert receipt["exit_code"] == code
     assert receipt["outcome"] == ("failed" if code else "success")
+    if code:
+        assert (tmp_path / ".update_exit_code").read_text().strip() == "1"
     assert finalized == [None]
-    lock = update_lock.UpdateLock(install_root=tmp_path)
+    lock = update_lock.UpdateLock()
     assert lock.acquire()
     lock.release()

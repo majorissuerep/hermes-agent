@@ -27,11 +27,13 @@ Every new or modernised skill — bundled, optional, or contributed — meets al
 
 1. **`description` ≤ 60 chars, one sentence, ends with a period.** Long descriptions bloat listings
    and dilute attention when many skills load. State the capability, not the implementation; no
-   marketing words ("powerful", "comprehensive", "seamless", "advanced"); don't repeat the name.
-   Check: `len(re.search(r'^description: (.*)$', text, re.M).group(1)) <= 60`.
+   marketing words ("powerful", "comprehensive", "seamless", "advanced"); don't repeat the name or
+   the category name (the skill index already prints the category above the skill). 60 is the width
+   the index shows by default (`SKILL_PROMPT_DESC_LIMIT`); a user's `skills.index_desc_limit` widens
+   their own index and `skill_manage` budget, never this standard.
 2. **Prose references native Hermes tools or the MCP servers the skill expects, in backticks**
    (`terminal`, `web_extract`, `read_file`, `patch`, `search_files`, `vision_analyze`,
-   `browser_navigate`, `delegate_task`). Never name shell utilities the agent has wrapped: `grep` →
+   `browser_exec`, `delegate_task`). Never name shell utilities the agent has wrapped: `grep` →
    `search_files`, `cat`/`head`/`tail` → `read_file`, `sed`/`awk` → `patch`, `find`/`ls` →
    `search_files target='files'`. MCP dependencies are named with setup in `## Prerequisites`.
    Third-party CLIs and pipelines are fine inside script files, not as the headline surface.
@@ -52,7 +54,7 @@ Every new or modernised skill — bundled, optional, or contributed — meets al
    non-trivial logic every call — ship a helper script and reference it by skill-relative path.
 7. **Tests at `tests/skills/test_<skill>_skill.py`**, stdlib + pytest + `unittest.mock` only, no
    live network. Run `scripts/run_tests.sh tests/skills/test_<skill>_skill.py -q`.
-8. **`hermes_cli/data/env.example` secret additions sit in a clearly delimited block.** Contributor copies are
+8. **`.env.example` additions sit in a clearly delimited block.** Contributor copies of the file are
    usually stale; edits outside the skill's own block are dropped during salvage.
 
 No `offset`/`limit` pagination on skill-loading tools — the agent must read a skill fully (root).

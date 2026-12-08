@@ -29,7 +29,7 @@ def _no_aws(monkeypatch):
 
 
 def _clear_provider_env(monkeypatch):
-    for var in ("OPENAI_API_KEY", "AI_GATEWAY_API_KEY", "GLM_API_KEY", "ZAI_API_KEY",
+    for var in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "GLM_API_KEY", "ZAI_API_KEY",
                 "KIMI_API_KEY", "MINIMAX_API_KEY", "HERMES_INFERENCE_PROVIDER"):
         monkeypatch.delenv(var, raising=False)
 
@@ -63,8 +63,10 @@ class TestProviderPrecedence:
         assert resolve_provider("auto") == "anthropic"
 
 
+
+
     def test_openrouter_pool_beats_stale_oauth(self, monkeypatch):
-        """An Vercel AI Gateway credential-pool entry (no env var) wins over a logged-in
+        """An OpenRouter credential-pool entry (no env var) wins over a logged-in
         OAuth provider — the pool rung sits above OAuth (#42130 + #29285)."""
         _clear_provider_env(monkeypatch)
         _no_aws(monkeypatch)
@@ -72,14 +74,11 @@ class TestProviderPrecedence:
         _config(monkeypatch, {})
 
         class _Pool:
-            def __init__(self, name):
-                self.name = name
+            def has_credentials(self):
+                return True
 
-            def has_available(self):
-                return self.name == "ai-gateway"
-
-        monkeypatch.setattr("agent.credential_pool.load_pool", _Pool)
-        assert resolve_provider("auto") == "ai-gateway"
+        monkeypatch.setattr("agent.credential_pool.load_pool", lambda name: _Pool())
+        assert resolve_provider("auto") == "openrouter"
 
 
 @pytest.fixture
@@ -99,10 +98,6 @@ def _claimed_trial_with_aws(monkeypatch):
     from tests.hermes_cli.anon_portal import claimed_trial
     _clear_provider_env(monkeypatch)
     claimed_trial(monkeypatch)
-    from hermes_cli.auth import _load_auth_store, _save_auth_store
-    store = _load_auth_store()
-    store.pop("active_provider", None)  # a claim is not an explicit provider selection
-    _save_auth_store(store)
     _never_mint(monkeypatch)
     monkeypatch.setattr("agent.bedrock_adapter.has_aws_credentials", lambda *_a, **_kw: True)
 
@@ -116,8 +111,7 @@ class TestFreeTierBeatsImplicitHostCredentials:
 
     def test_a_claimed_trial_on_the_desktop_backend_beats_the_bedrock_chain(self, portal, monkeypatch):
         _claimed_trial_with_aws(monkeypatch)
-        with pytest.raises(AuthError, match="not connected"):
-            resolve_provider("auto")
+        assert resolve_provider("auto") == "nous"
 
     @pytest.mark.parametrize("env_key, config_provider, expected", [
         ("OPENAI_API_KEY", None, "openai-api"),  # an exported key wins
@@ -132,22 +126,17 @@ class TestFreeTierBeatsImplicitHostCredentials:
             _config(monkeypatch, {"provider": config_provider, "default": "some-model"})
         assert resolve_provider("auto") == expected
 
-    def test_on_the_cli_surface_a_claimed_guest_never_resolves_to_nous(self, portal, monkeypatch):
+    def test_on_the_cli_surface_a_claimed_guest_still_beats_host_credentials(self, portal, monkeypatch):
+        from tests.hermes_cli.anon_portal import off_local_desktop
         _claimed_trial_with_aws(monkeypatch)
-        monkeypatch.delenv("HERMES_DESKTOP", raising=False)
-        monkeypatch.delenv("HERMES_DASHBOARD_SESSION_TOKEN", raising=False)
-        with pytest.raises(AuthError, match="not connected"):
-            resolve_provider("auto")
-        monkeypatch.setattr("agent.bedrock_adapter.has_aws_credentials", lambda *_a, **_kw: False)
-        with pytest.raises(AuthError):
-            resolve_provider("auto")
+        off_local_desktop(monkeypatch)
+        assert resolve_provider("auto") == "nous"
 
     def test_skip_free_tier_answers_what_else_would_carry_inference(self, portal, monkeypatch):
         """With the free tier hidden, a claimed trial is not an answer and the ladder falls through
         to the next real rung."""
         _claimed_trial_with_aws(monkeypatch)
         monkeypatch.setattr("agent.bedrock_adapter.has_aws_credentials", lambda *_a, **_kw: False)
-        with pytest.raises(AuthError, match="not connected"):
-            resolve_provider("auto")
+        assert resolve_provider("auto") == "nous"
         with pytest.raises(AuthError):
             resolve_provider("auto", skip_free_tier=True)

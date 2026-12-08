@@ -7,18 +7,17 @@ named on the child's result as orphaned before teardown kills it.
 """
 
 import json
-import shlex
-import sys
 import time
 import weakref
+from types import SimpleNamespace
 
 import pytest
 
-from tests.tools.process_receipt_fixtures import encrypted_process_home as _encrypted_process_home
-
-from tools.delegate_tool import _register_subagent, _unregister_subagent
-from tools.process_registry import ProcessRegistry, process_registry, _handle_process
-from tools.process_registry_notifications import _process_accounting_lines, format_process_notification
+from agent.subagents.child_run import _ChildRun
+from agent.subagents.spawn import _register_subagent, _unregister_subagent
+from tools.process_manage_tool import _handle_process
+from terminal_backends.process_registry import ProcessRegistry, process_registry
+from agent.completion_notices.rendering import _process_accounting_lines, format_process_notification
 
 
 class _Parent:
@@ -40,8 +39,8 @@ def _register(sid, child):
 @pytest.fixture(autouse=True)
 def _plain_spawn(monkeypatch):
     """Spawn plain children: the systemd-run --user --scope wrapper is irrelevant here and stalls under pytest."""
-    import tools.process_registry as _pr
-    monkeypatch.setattr(_pr, "_SYSTEMD_SCOPE_AVAILABLE", False)
+    from gateway import systemd_scope
+    monkeypatch.setattr(systemd_scope, "_SYSTEMD_SCOPE_AVAILABLE", False)
 
 
 @pytest.fixture
@@ -53,7 +52,7 @@ def clean_queue():
         process_registry.completion_queue.get_nowait()
 
 
-def test_handed_off_process_completion_reaches_parent_and_leftover_is_reported(clean_queue, tmp_path):
+def test_handed_off_process_completion_reaches_parent_and_leftover_is_reported(clean_queue):
     """A real child-owned process handed off carries the parent's owner id (so the parent's drain accepts it, with the
     handoff purpose), while a sibling the child did not hand off is still owned by the child and is listed as orphaned
     on the child's result."""
@@ -62,13 +61,7 @@ def test_handed_off_process_completion_reaches_parent_and_leftover_is_reported(c
     child = _Child(parent)
     _register(sid, child)
     try:
-        # Keep this real child live until ownership is actually handed off.
-        # Fixed-duration sleeps can expire while the parent starts its sibling.
-        release = tmp_path / "release-handed-process"
-        child_code = ("import pathlib,sys,time; gate=pathlib.Path(sys.argv[1]); "
-                      "exec('while not gate.exists(): time.sleep(0.01)'); print('ci-green')")
-        command = shlex.join([sys.executable, "-c", child_code, str(release)])
-        handed = process_registry.spawn_local(command, task_id=sid, owner_task_id=sid)
+        handed = process_registry.spawn_local("sleep 0.4; echo ci-green", task_id=sid, owner_task_id=sid)
         handed.notify_on_complete = True
         leftover = process_registry.spawn_local("sleep 30", task_id=sid, owner_task_id=sid)
 
@@ -80,8 +73,6 @@ def test_handed_off_process_completion_reaches_parent_and_leftover_is_reported(c
 
         # Only the un-handed sibling is left in the child's name — this is what the result entry reports as orphaned.
         assert [s.id for s in process_registry.running_owned_by(sid)] == [leftover.id]
-
-        release.touch()
 
         # Let it exit on its own — a registry wait() would mark the completion consumed (that is the parent-observed path).
         deadline = time.time() + 10
@@ -121,9 +112,9 @@ def test_handoff_refuses_exited_foreign_or_non_child_callers(clean_queue):
             time.sleep(0.05)
         ids = [s.id for s in process_registry.unread_completions_owned_by(sid)]
         assert ids == [unread.id]
-        assert "UNREAD_RESULT" in _process_accounting_lines(
-            {"unread_completions": [{"session_id": unread.id, "command": "echo", "exit_code": 0,
-                                     "output_tail": unread.output_buffer}]})[0]
+        entry = {}
+        _ChildRun.account_background_processes(SimpleNamespace(child=_Child(parent), child_task_id=sid), entry)
+        assert "UNREAD_RESULT" in _process_accounting_lines(entry)[0]
 
         foreign = process_registry.spawn_local("sleep 30", task_id=other, owner_task_id=other)
         assert "error" in json.loads(_handle_process(

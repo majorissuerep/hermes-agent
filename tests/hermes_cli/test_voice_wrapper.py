@@ -1,6 +1,6 @@
 """Tests for ``hermes_cli.voice`` — the TUI gateway's voice wrapper.
 
-The module is imported *lazily* by ``tui_runtime/server.py`` so that a
+The module is imported *lazily* by ``tui_gateway/server.py`` so that a
 box with missing audio deps fails at call time (returning a clean RPC
 error) rather than at gateway startup. These tests therefore only
 assert the public contract the gateway depends on: the three symbols
@@ -454,8 +454,9 @@ class TestSpeakTextStreamingDispatch:
 
     def test_streaming_provider_routes_through_dispatcher(self, monkeypatch):
         from hermes_cli import voice
-        import tools.tts_streaming as ts
-        from tools import tts_tool, tts_tool_speaker
+        import speech.synthesis.streaming as ts
+        from speech.synthesis import speaker as tts_tool_speaker
+        from tools import tts_tool
 
         streamed = []
 
@@ -480,3 +481,5 @@ class TestSpeakTextStreamingDispatch:
         assert voice.speak_text("Hello streaming world") is None
         assert streamed == ["Hello streaming world"]
         assert synced == [], "sync whole-file path must be skipped when streaming"
+
+

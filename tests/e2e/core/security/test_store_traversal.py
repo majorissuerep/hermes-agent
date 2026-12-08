@@ -4,7 +4,7 @@ Two operator/agent-facing name lookups must stay inside the thing they name:
 
 * ``/memory`` and ``/skills`` ``approve|reject|diff <id>`` (#119997): the id names a record staged under
   ``<HERMES_HOME>/pending/<subsystem>/``. A ``../`` or absolute id must not read, delete or apply any
-  file outside that directory. Driven through the real ``tui_runtime`` stdio backend (``slash.exec``),
+  file outside that directory. Driven through the real ``tui_gateway`` stdio backend (``slash.exec``),
   after real staged writes: the fake model calls the ``memory`` and ``skill_manage`` tools with
   ``memory.write_approval`` / ``skills.write_approval`` on, so the store directories exist exactly as
   they do for a user.
@@ -30,10 +30,10 @@ import pytest
 from tests.e2e.core._pending_fixes import known_gate
 from tests.e2e.core.security import _helpers as H
 from tests.e2e.core.security._traversal import digest, result_json, tool_text
-from tests.e2e.core.security._stdio import NativeRuntime
+from tests.e2e.core.tenancy._helpers import TuiBackend
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text, ToolCall
 
-pytestmark = pytest.mark.platforms("posix")
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX absolute-path spellings and process groups")
 
 _ISSUE_STORE = "#119997 pending id is used as a path: ../ or absolute ids reach files outside pending/<subsystem>/"
 _ISSUE_DELETE = "#120528 skill_manage delete skips the pin/essential guard for a category/name spelling"
@@ -72,7 +72,10 @@ KNOWN: dict[str, tuple[str, str]] = {
            _ISSUE_DELETE) for n, (name, rel) in DELETES.items()},
 }
 
-_STORE_CONFIG = "memory:\n  memory_enabled: true\n  write_approval: true\nskills:\n  write_approval: true\n"
+# skill_manage is not in the lean terminal default (skill lookup only): the user enables the skills toolset.
+_SKILLS_TOOLSET = "platform_toolsets:\n  cli: [hermes-cli, skills]\n  tui: [hermes-cli, skills]\n"
+_STORE_CONFIG = ("memory:\n  memory_enabled: true\n  write_approval: true\nskills:\n  write_approval: true\n"
+                 + _SKILLS_TOOLSET)
 _SKILL = "---\nname: {name}\ndescription: {desc}\n---\n\n# {name}\n\n{body}\n"
 
 
@@ -85,7 +88,7 @@ def _tool_results(srv: FakeLLMServer) -> list[dict[str, Any]]:
             for m in srv.main_requests()[-1]["messages"] if m.get("role") == "tool"]
 
 
-def _slash(b: NativeRuntime, sid: str, command: str) -> str:
+def _slash(b: TuiBackend, sid: str, command: str) -> str:
     reply = b.call("slash.exec", {"session_id": sid, "command": command}, timeout=90)
     assert "result" in reply, f"slash.exec {command!r} failed: {reply.get('error')}"
     return str(reply["result"].get("output", ""))
@@ -96,7 +99,7 @@ def _slash(b: NativeRuntime, sid: str, command: str) -> str:
 
 @dataclass
 class Store:
-    b: NativeRuntime
+    b: TuiBackend
     sid: str
     hermes_home: Path
     outside: Path
@@ -110,20 +113,8 @@ class Store:
         return {p.stem for p in d.glob("*.json")} if d.is_dir() else set()
 
     def memory_blob(self) -> str:
-        from hermes_security.io import read_text
-
         d = self.hermes_home / "memories"
-        if not d.is_dir():
-            return ""
-        chunks = []
-        for path in d.glob("*"):
-            if not path.is_file():
-                continue
-            # Native advisory-lock sidecars are plaintext metadata, not vault documents.
-            # Still scan their bytes: an unexpected canary there must not disappear.
-            chunks.append(path.read_bytes().decode("utf-8", errors="replace") if path.suffix == ".lock"
-                          else read_text(path, purpose="memory", encoding="utf-8"))
-        return "".join(chunks)
+        return "".join(p.read_text(encoding="utf-8", errors="replace") for p in d.glob("*")) if d.is_dir() else ""
 
 
 @pytest.fixture(scope="module")
@@ -140,7 +131,7 @@ def store(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Store]:
                for i, t in enumerate(skill_texts)]
     with FakeLLMServer([*script, Text("staged")], api_key=key) as srv:
         H.write_home(home / ".hermes", srv.base_url, api_key=key, config=_STORE_CONFIG)
-        b = NativeRuntime(home, root / "tui.log")
+        b = TuiBackend(home, root / "tui.log")
         try:
             sid = b.ok("session.create", {})["session_id"]
             b.turn(sid, "stage five writes")
@@ -240,10 +231,10 @@ def deletes(tmp_path_factory: pytest.TempPathFactory) -> Iterator[DeleteRun]:
     key = H.canary("sk-delete")
     run = DeleteRun()
     with FakeLLMServer([], api_key=key) as srv:
-        H.write_home(home / ".hermes", srv.base_url, api_key=key)
+        H.write_home(home / ".hermes", srv.base_url, api_key=key, config=_SKILLS_TOOLSET)
         pin = H.run_hermes(["curator", "pin", "my-skill"], home, timeout=90)
         assert pin.returncode == 0, f"hermes curator pin failed: {pin.stdout}\n{pin.stderr[-2000:]}"
-        b = NativeRuntime(home, root / "tui.log")
+        b = TuiBackend(home, root / "tui.log")
         try:
             sid = b.ok("session.create", {})["session_id"]
             for step, (scenario, name, rel) in enumerate(_DELETE_STEPS, start=1):

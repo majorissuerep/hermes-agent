@@ -2,7 +2,7 @@
 
 Built on ``_helpers`` (bwrap sandbox, allowlisted env) and ``_install_helpers`` (local bare origin,
 HEAD's own ``scripts/install.sh``). Every cell starts from a real install and then drives the real
-user entry points (``hermes update``, ``hermes pm ...``, ``hermes doctor``, ``hermes chat -q ...``).
+user entry points (``hermes update``, ``hermes pm ...``, ``hermes doctor``, ``hermes gateway ...``).
 
 What a PM install looks like on disk, and what the cells read back:
 
@@ -48,12 +48,17 @@ def install_head(root: Path) -> tuple[I.Sandbox, Path]:
 
 
 def configure(sb: I.Sandbox, base_url: str, extra: str = "", env_extra: str = "") -> None:
-    """The user's config at HEAD's schema version, pointing at the fake provider."""
+    """The user's config at HEAD's schema version, pointing at the fake provider.
+
+    Writing config.yaml drops the main channel the installer saved in it, which leaves the
+    official-origin checkout on stable: an update check would then ask the live GitHub API for
+    the latest release. Re-pin main, as a user who chose it at install keeps it."""
     ver = ok(sb.run([sb.python, "-c",
                      "from hermes_cli.config_defaults import DEFAULT_CONFIG as D; print(D['_config_version'])"]))
     version = int(ver.stdout.strip().splitlines()[-1])
     (sb.hermes_home / "config.yaml").write_text(I.provider_config(base_url, version, extra), encoding="utf-8")
     (sb.hermes_home / ".env").write_text(f"OPENAI_API_KEY={I.FAKE_KEY}\n{env_extra}", encoding="utf-8")
+    I.pin_main_channel(sb)
 
 
 def state_dir(sb: I.Sandbox) -> Path:
@@ -84,7 +89,7 @@ def lazy_env(sb: I.Sandbox) -> dict[str, str]:
     """The sandbox env WITHOUT the suite-wide ``HERMES_DISABLE_LAZY_INSTALLS``: a real user's
     launch, which finishes an owed source-update tail before it imports the app."""
     env = dict(sb.env)
-    env.pop("HERMES_DISABLE_LAZY_INSTALLS", None)
+    env["HERMES_DISABLE_LAZY_INSTALLS"] = "0"  # explicit: the suite's child fence re-adds a popped switch
     return env
 
 
@@ -156,19 +161,24 @@ def arm_pending_tail(sb: I.Sandbox) -> None:
     pending_marker(sb).write_text("source update tail not finished\n", encoding="utf-8")
 
 
-class NativeRuntime:
-    """Private terminal runtime in a bounded disposable sandbox."""
+class Gateway:
+    """``hermes gateway run --idle-exit`` in the sandbox (the terminal's own local runtime)."""
 
     def __init__(self, sb: I.Sandbox, env: dict[str, str], log: Path, argv0: list[str] | None = None):
         self.sb, self.log = sb, log
+        (sb.hermes_home / "gateway_state.json").unlink(missing_ok=True)
         self._out = log.open("w")
         self.proc = subprocess.Popen(
-            H.sandbox_argv([*(argv0 or []), sb.python, "-m", "tui_runtime"], writable=[sb.root]),
-            env=env, cwd=str(sb.root), stdin=subprocess.PIPE, stdout=self._out, stderr=subprocess.STDOUT,
+            H.sandbox_argv([*(argv0 or []), sb.hermes, *I.GATEWAY_RUN], writable=[sb.root]),
+            env=env, cwd=str(sb.root), stdin=subprocess.DEVNULL, stdout=self._out, stderr=subprocess.STDOUT,
             text=True, start_new_session=True)
 
     def state(self) -> str:
-        return "running" if '"runtime.ready"' in self.output() else ""
+        try:
+            return json.loads((self.sb.hermes_home / "gateway_state.json").read_text(encoding="utf-8")).get(
+                "gateway_state", "")
+        except (OSError, ValueError):
+            return ""
 
     def wait_running(self, timeout: float = 600) -> float:
         t0 = time.monotonic()
@@ -180,11 +190,11 @@ class NativeRuntime:
             time.sleep(0.25)
         rc = self.proc.poll()
         self.stop()
-        raise AssertionError(f"native runtime never reported ready (rc={rc}, state={self.state()!r})\n"
-                             f"--- runtime output ---\n{self.output()[-5000:]}")
+        raise AssertionError(f"gateway never reported running (rc={rc}, state={self.state()!r})\n"
+                             f"--- gateway output ---\n{self.output()[-5000:]}")
 
     def pids(self) -> list[int]:
-        """Host pids of every process in the private runtime sandbox (bwrap and its descendants)."""
+        """Host pids of every process in the gateway's sandbox (bwrap and its descendants)."""
         children: dict[int, list[int]] = {}
         for d in Path("/proc").iterdir():
             if d.name.isdigit():
@@ -206,7 +216,7 @@ class NativeRuntime:
         return self.log.read_text(encoding="utf-8", errors="replace")
 
     def stop(self) -> None:
-        """Stop the owned runtime sandbox; reap it before returning."""
+        """SIGTERM like ``systemctl stop``; SIGKILL the sandbox if it does not exit."""
         if self.proc.poll() is None:
             try:
                 os.killpg(self.proc.pid, signal.SIGTERM)

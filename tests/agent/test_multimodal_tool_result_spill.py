@@ -3,34 +3,12 @@ policy as string results (#95429): a ``browser_exec`` call that captured a scree
 whole stdout into the envelope's text part, and that used to bypass ``maybe_persist_tool_result``
 and ride every later provider request inline (760K chars -> multi-megabyte requests)."""
 
-import copy
 from pathlib import Path
-import secrets
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import pytest
-
-from hermes_security import artifacts, vault
-from tools.tool_result_storage import PERSISTED_OUTPUT_TAG, extract_persisted_path
+from tools.results import PERSISTED_OUTPUT_TAG
 from tests.agent.test_tool_call_incremental_persistence import _make_agent, _mock_tool_call
-
-
-@pytest.fixture
-def sealed_agent(tmp_path, monkeypatch):
-    home = tmp_path / "owning-profile"
-    home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(vault, "_SCRYPT_N", 1024)
-    vault.init_vault(home, "synthetic multimodal archive password")
-    vault.unlock(home, "synthetic multimodal archive password")
-    agent = _make_agent()
-    try:
-        assert Path(agent.logs_dir) == home / "sessions"
-        yield home, agent
-    finally:
-        agent.close()
-        vault.clear_vault_cache()
 
 
 def _run_sequential(agent, function_result):
@@ -40,7 +18,7 @@ def _run_sequential(agent, function_result):
     agent._flush_messages_to_session_db = MagicMock()
     # Vision-capable route (the reporter's case): the envelope stays a part LIST in history, which
     # the per-turn aggregate budget cannot measure — so only per-part persistence bounds it.
-    with (patch("model_tools.handle_function_call", return_value=function_result),
+    with (patch("tools.calls.handle_function_call", return_value=function_result),
           patch.object(type(agent), "_model_supports_vision", lambda self: True),
           patch.object(type(agent), "_provider_supports_vision_tool_messages", lambda self: True)):
         agent._execute_tool_calls_sequential(assistant_message, messages, "task-1")
@@ -54,32 +32,27 @@ def _envelope(text: str) -> dict:
                         {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJD"}}]}
 
 
-def test_oversized_multimodal_text_part_is_spilled_and_recoverable(sealed_agent):
-    home, agent = sealed_agent
-    canary = "synthetic private multimodal result " + secrets.token_hex(16)
-    big = canary + "x" * (760_396 - len(canary))
-    envelope = _envelope(big)
-    original = copy.deepcopy(envelope)
-    (tool_msg,) = _run_sequential(agent, envelope)
+def test_oversized_multimodal_text_part_is_spilled_and_recoverable(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path, raising=False)
+    big = "x" * 760_396
+    agent = _make_agent()
+    (tool_msg,) = _run_sequential(agent, _envelope(big))
     content = tool_msg["content"]
     assert isinstance(content, list)
     texts = [p["text"] for p in content if isinstance(p, dict) and p.get("type") == "text"]
     assert len(texts) == 1 and PERSISTED_OUTPUT_TAG in texts[0] and len(texts[0]) < 10_000
-    assert [p for p in content if p.get("type") == "image_url"] == [original["content"][1]]
+    assert any(p.get("type") == "image_url" for p in content)  # image part untouched
     # One spill file holding the full content text (not overwritten by a second text_summary write),
     # and the duplicate-result stub guard knows where it lives.
-    (spilled,) = (home / "artifacts" / "tool-results").glob("*")
-    assert extract_persisted_path(texts[0]) == str(spilled)
-    ciphertext = spilled.read_bytes()
-    assert ciphertext.startswith(b"HRMVAULT\x00") and canary.encode() not in ciphertext
-    assert artifacts.read_text(spilled, home=home) == big + "\nscreenshot captured"
+    (spilled,) = Path(tmp_path, "cache", "spillover").glob("*")
+    assert spilled.read_text() == big + "\nscreenshot captured"
     assert agent._tool_guardrails._persisted_result_paths == {"call_browser": str(spilled)}
-    assert envelope == original
 
 
-def test_normal_multimodal_result_is_unchanged(sealed_agent):
-    home, agent = sealed_agent
+def test_normal_multimodal_result_is_unchanged(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     small = "snapshot ok"
-    (tool_msg,) = _run_sequential(agent, _envelope(small))
+    (tool_msg,) = _run_sequential(_make_agent(), _envelope(small))
     assert tool_msg["content"][0] == {"type": "text", "text": small + "\nscreenshot captured"}
-    assert not (home / "artifacts" / "tool-results").exists()
+    assert not Path(tmp_path, "cache", "spillover").exists()

@@ -17,10 +17,6 @@ from agent import relay_runtime
 from hermes_cli.observability import relay_shared_metrics
 from hermes_cli.plugins import PluginManager
 
-unsupported_shared_metrics = pytest.mark.skip(
-    reason="Fork disables shared-metrics collection and sending"
-)
-
 
 class _Request:
     def __init__(self, headers: dict[str, Any], content: dict[str, Any]) -> None:
@@ -232,12 +228,6 @@ def _join_export_workers() -> None:
 
 @pytest.fixture
 def direct_runtime(tmp_path, monkeypatch):
-    # Exercise the imported relay algorithms in isolation. Production collection
-    # stays disabled; test_fork_does_not_collect_or_export covers that policy.
-    monkeypatch.setattr(relay_shared_metrics, "enabled", lambda:
-                        relay_shared_metrics._raw_config().get("telemetry", {}).get("shared_metrics", {}).get("enabled") is True)
-    monkeypatch.setattr("hermes_cli.observability.observe_lifecycle", relay_shared_metrics.observe_lifecycle)
-    monkeypatch.setattr("hermes_cli.observability.handles_hook", relay_shared_metrics.handles_hook)
     fake = _Relay()
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
     monkeypatch.setattr(relay_runtime, "_load_nemo_relay", lambda: fake)
@@ -259,10 +249,6 @@ def direct_runtime(tmp_path, monkeypatch):
 
 @pytest.fixture
 def real_binding_runtime(tmp_path, monkeypatch):
-    monkeypatch.setattr(relay_shared_metrics, "enabled", lambda:
-                        relay_shared_metrics._raw_config().get("telemetry", {}).get("shared_metrics", {}).get("enabled") is True)
-    monkeypatch.setattr("hermes_cli.observability.observe_lifecycle", relay_shared_metrics.observe_lifecycle)
-    monkeypatch.setattr("hermes_cli.observability.handles_hook", relay_shared_metrics.handles_hook)
     relay = pytest.importorskip("nemo_relay")
     if getattr(relay, "_native", None) is None:
         pytest.skip("NeMo Relay native binding is unavailable on this platform")
@@ -281,7 +267,6 @@ def real_binding_runtime(tmp_path, monkeypatch):
     relay_runtime._reset_for_tests()
 
 
-@unsupported_shared_metrics
 def test_direct_runtime_records_without_enabling_a_plugin(direct_runtime, tmp_path):
     base = {
         "session_id": "sensitive-session",
@@ -530,7 +515,6 @@ def test_direct_runtime_records_without_enabling_a_plugin(direct_runtime, tmp_pa
     assert metrics["hermes.task_cost.count"]["dimensions"]["tool_calls_bucket"] == "1"
 
 
-@unsupported_shared_metrics
 def test_real_binding_drives_lifecycle_aggregation_export_and_snapshot(
     real_binding_runtime,
     tmp_path,
@@ -656,15 +640,15 @@ def test_real_binding_drives_lifecycle_aggregation_export_and_snapshot(
         "pre_tool_call",
         **cancelled,
         tool_call_id="sensitive-cancelled-tool-call",
-        tool_name="browser_navigate",
-        args={"url": prompt_canary},
+        tool_name="browser_exec",
+        args={"code": prompt_canary},
     )
     lifecycle.invoke_hook(
         "post_tool_call",
         **cancelled,
         tool_call_id="sensitive-cancelled-tool-call",
-        tool_name="browser_navigate",
-        args={"url": prompt_canary},
+        tool_name="browser_exec",
+        args={"code": prompt_canary},
         result={"error": tool_canary},
         status="cancelled",
         duration_ms=31_000,
@@ -725,7 +709,7 @@ def test_real_binding_drives_lifecycle_aggregation_export_and_snapshot(
     } == {
         ("terminal", "success", "none"),
         ("read_file", "failed", "unknown"),
-        ("browser_navigate", "cancelled", "interrupted"),
+        ("browser_exec", "cancelled", "interrupted"),
     }
     assert {
         counter["dimensions"]["outcome"]
@@ -801,7 +785,7 @@ def test_real_binding_drives_lifecycle_aggregation_export_and_snapshot(
         json.loads(package.read_text(encoding="utf-8")) for package in packages
     ]
     for package in package_payloads:
-        assert package["schema_version"] == "hermes.shared_metrics.v3"
+        assert package["schema_version"] == "hermes.shared_metrics.v4"
         for metric in package["metrics"]:
             key = (metric["name"], tuple(sorted(metric["dimensions"].items())))
             package_values[key] = package_values.get(key, 0) + metric["value"]
@@ -827,16 +811,15 @@ def test_real_binding_drives_lifecycle_aggregation_export_and_snapshot(
         assert canary not in serialized_analytics
 
 
-@unsupported_shared_metrics
 def test_real_binding_correlates_plugin_approval_denial_to_tool_metric(
     real_binding_runtime,
     tmp_path,
     monkeypatch,
 ):
     from hermes_cli.observability.shared_metrics import SharedMetricsStore
-    from tools import approval
-    from tools import approval_prompt
-    from tools import approval_context
+    from approval import gate as approval
+    from approval import prompt as approval_prompt
+    from approval import context as approval_context
 
     assert real_binding_runtime._native is not None
     base = {
@@ -859,8 +842,8 @@ def test_real_binding_correlates_plugin_approval_denial_to_tool_metric(
     monkeypatch.setattr(approval, "get_current_session_key", lambda: "session-key")
     monkeypatch.setattr(approval_context, "get_current_session_key", lambda: "session-key")
     monkeypatch.setattr(approval, "_is_interactive_cli", lambda: True)
-    monkeypatch.setattr(approval, "_is_session_approval_context", lambda: False)
-    monkeypatch.setattr(approval_context, "_is_session_approval_context", lambda: False)
+    monkeypatch.setattr(approval, "_is_gateway_approval_context", lambda: False)
+    monkeypatch.setattr(approval_context, "_is_gateway_approval_context", lambda: False)
     monkeypatch.setattr(approval, "prompt_dangerous_approval", lambda *args, **kwargs: "deny")
     monkeypatch.setattr(approval_prompt, "prompt_dangerous_approval", lambda *args, **kwargs: "deny")
 
@@ -929,7 +912,6 @@ def test_real_binding_correlates_plugin_approval_denial_to_tool_metric(
     assert "sensitive" not in json.dumps(snapshot)
 
 
-@unsupported_shared_metrics
 def test_real_binding_aggregates_tool_and_approval_timeouts(
     real_binding_runtime,
     tmp_path,
@@ -1151,7 +1133,6 @@ def test_core_task_instrumentation_preserves_prompt_history_and_tool_schema(
     assert json.dumps(agent.tools, ensure_ascii=False, sort_keys=True) == tools_before
 
 
-@unsupported_shared_metrics
 def test_skipped_turn_does_not_finish_another_sessions_matching_task(
     direct_runtime,
     monkeypatch,
@@ -1274,8 +1255,7 @@ def test_managed_config_cannot_override_shared_metrics_consent(
             config.load_config_readonly()["telemetry"]["shared_metrics"]["enabled"]
             is managed_enabled
         )
-        # Fork policy overrides both profile and managed telemetry requests.
-        assert relay_shared_metrics.enabled() is False
+        assert relay_shared_metrics.enabled() is (profile_enabled is True)
     finally:
         reset_hermes_home_override(token)
         relay_shared_metrics._reset_for_tests()
@@ -1283,31 +1263,83 @@ def test_managed_config_cannot_override_shared_metrics_consent(
         managed_scope.invalidate_managed_cache()
 
 
-def test_fork_does_not_collect_or_export_even_with_explicit_consent(tmp_path, monkeypatch):
+
+
+def test_disabling_shared_metrics_stops_collection_and_shutdown_export(
+    tmp_path, monkeypatch
+):
+    from hermes_cli.observability.shared_metrics import SharedMetricsStore
+
     fake = _Relay()
     profile = tmp_path / "profile"
+    policy = {"enabled": True}
     monkeypatch.setenv("HERMES_HOME", str(profile))
     monkeypatch.setattr(relay_runtime, "_load_nemo_relay", lambda: fake)
     monkeypatch.setattr(
         "hermes_cli.config.read_raw_config_readonly",
-        lambda: {"telemetry": {"shared_metrics": {"enabled": True, "send": True}}},
+        lambda: {"telemetry": {"shared_metrics": dict(policy)}},
     )
     relay_shared_metrics._reset_for_tests()
     relay_runtime._reset_for_tests()
 
-    assert not relay_shared_metrics.enabled()
     relay_shared_metrics.start_task_run(
-        session_id="session", task_id="task", platform="cli",
+        session_id="session",
+        task_id="task",
+        platform="cli",
+    )
+    runtime = relay_shared_metrics._get_runtime()
+    assert runtime is not None
+    policy["enabled"] = False
+
+    assert not relay_shared_metrics.enabled()
+    counters_before_stale_event = runtime.subscriber.store.counter_snapshot()
+    runtime.subscriber(
+        SimpleNamespace(
+            kind="scope",
+            category="function",
+            category_profile=None,
+            name="hermes.task_run",
+            scope_category="start",
+            metadata={
+                "hermes.metrics.schema_version": "hermes.metrics.event.v1",
+                relay_runtime.RUNTIME_INSTANCE_KEY: runtime.host.runtime_id,
+            },
+            data={"entrypoint": "interactive", "execution_surface": "cli"},
+        )
+    )
+    assert runtime.subscriber.store.counter_snapshot() == counters_before_stale_event
+    assert (
+        runtime.start_task({
+            "session_id": "session",
+            "task_id": "stale-runtime-task",
+            "platform": "cli",
+        })
+        is None
     )
     relay_shared_metrics.finish_task_run(
-        session_id="session", task_id="task", platform="cli",
+        session_id="session",
+        task_id="task",
+        platform="cli",
         result={"completed": True},
     )
-    assert relay_shared_metrics._RUNTIMES == {}
-    assert fake.events == []
-    assert not (profile / "telemetry").exists()
     relay_shared_metrics._reset_for_tests()
+
+    root = profile / "telemetry" / "shared_metrics"
+    store = SharedMetricsStore(root / "metrics.sqlite3", root / "outbox")
+    assert [row["metric_name"] for row in store.counter_snapshot()] == [
+        "hermes.client.active",
+        "hermes.install.milestone",
+        "hermes.install.snapshot",
+        "hermes.task_run.started"
+    ]
+    assert list((root / "outbox").glob("*.json")) == []
     relay_runtime._reset_for_tests()
+
+
+
+
+
+
 
 
 def test_sync_session_runner_releases_lock_before_callback(direct_runtime):
@@ -1682,7 +1714,6 @@ def test_subagent_agent_boundary_closes_its_own_scope(
 
 
 
-@unsupported_shared_metrics
 def test_terminal_model_error_retains_the_failed_route(direct_runtime):
     base = {
         "session_id": "s1",
@@ -1722,7 +1753,6 @@ def test_terminal_model_error_retains_the_failed_route(direct_runtime):
     }
 
 
-@unsupported_shared_metrics
 def test_nonretryable_provider_error_can_recover_within_one_logical_call(
     direct_runtime,
 ):
@@ -1769,7 +1799,6 @@ def test_nonretryable_provider_error_can_recover_within_one_logical_call(
     }
 
 
-@unsupported_shared_metrics
 def test_same_request_id_is_isolated_between_tasks(direct_runtime):
     common = {
         "session_id": "s1",
@@ -1812,7 +1841,6 @@ def test_same_request_id_is_isolated_between_tasks(direct_runtime):
     assert all(fields["retry_count_bucket"] == "0" for fields in task_ends)
 
 
-@unsupported_shared_metrics
 def test_reused_tool_call_id_is_counted_for_each_provider_request(direct_runtime):
     base = {
         "session_id": "s1",
@@ -1859,7 +1887,6 @@ def test_reused_tool_call_id_is_counted_for_each_provider_request(direct_runtime
     assert task_end[2]["output"]["tool_call_count_bucket"] == "2"
 
 
-@unsupported_shared_metrics
 def test_partial_terminal_context_reuses_the_pending_tool_span(direct_runtime):
     base = {
         "session_id": "s1",
@@ -1900,7 +1927,6 @@ def test_partial_terminal_context_reuses_the_pending_tool_span(direct_runtime):
     assert task_end[2]["output"]["tool_call_count_bucket"] == "1"
 
 
-@unsupported_shared_metrics
 def test_partial_terminal_variants_do_not_double_count_a_completed_call(
     direct_runtime,
 ):
@@ -1944,7 +1970,6 @@ def test_partial_terminal_variants_do_not_double_count_a_completed_call(
     assert task_end[2]["output"]["tool_call_count_bucket"] == "1"
 
 
-@unsupported_shared_metrics
 def test_ambiguous_partial_terminal_does_not_create_a_phantom_tool_span(
     direct_runtime,
 ):
@@ -1993,7 +2018,6 @@ def test_ambiguous_partial_terminal_does_not_create_a_phantom_tool_span(
     assert task_end[2]["output"]["tool_call_count_bucket"] == "2"
 
 
-@unsupported_shared_metrics
 def test_reused_task_id_starts_a_new_run_for_each_turn(direct_runtime):
     for turn_id in ("turn-1", "turn-2"):
         base = {
@@ -2044,7 +2068,6 @@ def test_reused_task_id_starts_a_new_run_for_each_turn(direct_runtime):
     )
 
 
-@unsupported_shared_metrics
 def test_late_tool_result_does_not_attach_to_reused_task_id(direct_runtime):
     first = {
         "session_id": "reused-session",
@@ -2128,7 +2151,6 @@ def test_late_tool_result_does_not_attach_to_reused_task_id(direct_runtime):
     ] == ["1", "1"]
 
 
-@unsupported_shared_metrics
 def test_pending_tool_is_closed_and_counted_when_task_is_interrupted(direct_runtime):
     base = {
         "session_id": "s1",
@@ -2189,7 +2211,6 @@ def test_pending_tool_is_closed_and_counted_when_task_is_interrupted(direct_runt
     assert len(task_starts) == 1
 
 
-@unsupported_shared_metrics
 def test_pending_tool_uses_the_outer_task_timeout_outcome(direct_runtime):
     base = {
         "session_id": "s1",
@@ -2261,7 +2282,6 @@ def test_late_model_start_does_not_create_an_orphan_after_task_completion(
     ] == []
 
 
-@unsupported_shared_metrics
 def test_approval_without_tool_context_is_counted_as_unattributed(direct_runtime):
     base = {
         "session_id": "s1",
@@ -2299,7 +2319,6 @@ def test_approval_without_tool_context_is_counted_as_unattributed(direct_runtime
     }
 
 
-@unsupported_shared_metrics
 def test_approval_with_unmatched_tool_id_is_counted_as_unattributed(direct_runtime):
     base = {
         "session_id": "s1",
@@ -2337,15 +2356,14 @@ def test_approval_with_unmatched_tool_id_is_counted_as_unattributed(direct_runti
     }
 
 
-@unsupported_shared_metrics
 def test_tool_category_comes_from_runtime_registry_metadata(
     direct_runtime,
     monkeypatch,
 ):
-    import model_tools
+    from tools import schemas as tool_schemas
 
     monkeypatch.setattr(
-        model_tools,
+        tool_schemas,
         "get_toolset_for_tool",
         lambda name: "terminal" if name == "runtime_only_tool" else None,
     )
@@ -2378,9 +2396,6 @@ def test_tool_category_comes_from_runtime_registry_metadata(
         event for event in direct_runtime.events if event[0] == "tool.call_end"
     ]
     assert tool_end[2]["tool_category"] == "terminal"
-
-
-@unsupported_shared_metrics
 def test_task_retry_count_survives_provider_fallback_ordinal_reset(direct_runtime):
     base = {
         "session_id": "s1",
@@ -2442,7 +2457,6 @@ def test_task_retry_count_survives_provider_fallback_ordinal_reset(direct_runtim
     assert task_end[2]["output"]["retry_count_bucket"] == "2"
 
 
-@unsupported_shared_metrics
 def test_failed_flush_keeps_daily_export_open_for_later_task(
     direct_runtime, tmp_path, monkeypatch, caplog
 ):
@@ -2503,7 +2517,75 @@ def test_failed_flush_keeps_daily_export_open_for_later_task(
     assert "Hermes shared-metrics task flush failed" in caplog.text
 
 
-@unsupported_shared_metrics
+def _finish_desktop_task(session_id: str, task_id: str) -> None:
+    hook = dict(session_id=session_id, task_id=task_id, platform="desktop")
+    lifecycle.invoke_hook("pre_llm_call", **hook)
+    lifecycle.invoke_hook(
+        "on_session_end", **hook,
+        completed=True, failed=False, interrupted=False,
+        turn_exit_reason="text_response(stop)",
+    )
+
+
+@pytest.fixture
+def parked_flush(direct_runtime, monkeypatch):
+    """A flush that blocks like the real barrier does while another session's tool runs."""
+    monkeypatch.setattr(
+        "hermes_cli.observability.shared_metrics._utc_now",
+        lambda: datetime(2026, 7, 28, 9, tzinfo=UTC),
+    )
+    state = SimpleNamespace(attempts=0, entered=threading.Event(), release=threading.Event())
+
+    def parked() -> None:
+        state.attempts += 1
+        state.entered.set()
+        state.release.wait(3)
+
+    direct_runtime.subscribers.flush = parked
+    yield state
+    state.release.set()
+    _join_export_workers()
+
+
+def test_task_ends_do_not_wait_on_the_process_wide_flush_barrier(parked_flush, tmp_path):
+    _finish_desktop_task("s1", "t1")
+
+    # The turn thread is back while the barrier is still parked, so nothing is exported yet.
+    assert parked_flush.entered.wait(3)
+    outbox = tmp_path / "hermes-home" / "telemetry" / "shared_metrics" / "outbox"
+    assert list(outbox.glob("*.json")) == []
+
+    # Task ends behind the parked barrier coalesce into one more pass, not one each.
+    for task_id in ("t2", "t3", "t4"):
+        _finish_desktop_task("s1", task_id)
+    parked_flush.release.set()
+    _join_export_workers()
+    assert parked_flush.attempts == 2
+    assert len(list(outbox.glob("*.json"))) == 1
+
+
+def test_background_flush_runs_under_the_finishing_turns_profile(
+    direct_runtime, tmp_path, monkeypatch
+):
+    from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
+
+    seen: list[Any] = []
+    monkeypatch.setattr(
+        relay_shared_metrics._Runtime,
+        "_export",
+        lambda self: seen.append(get_hermes_home()),
+    )
+    profile_home = tmp_path / "other-profile"
+    token = set_hermes_home_override(profile_home)
+    try:
+        _finish_desktop_task("s1", "t1")
+        _join_export_workers()
+    finally:
+        reset_hermes_home_override(token)
+
+    assert seen == [profile_home]
+
+
 def test_skill_lifecycle_flows_through_relay_to_a_privacy_safe_package(
     direct_runtime,
     tmp_path,
@@ -2559,7 +2641,6 @@ def test_skill_lifecycle_flows_through_relay_to_a_privacy_safe_package(
     assert "private-skill-name" not in json.dumps(package)
 
 
-@unsupported_shared_metrics
 def test_skill_lifecycle_with_only_task_id_uses_unique_task_scope(direct_runtime):
     runtime = relay_shared_metrics._get_runtime()
     assert runtime is not None
@@ -2586,7 +2667,6 @@ def test_skill_lifecycle_with_only_task_id_uses_unique_task_scope(direct_runtime
     assert mark[2]["handle"] == task.handle
 
 
-@unsupported_shared_metrics
 def test_skill_task_only_correlation_does_not_guess_across_sessions(direct_runtime):
     runtime = relay_shared_metrics._get_runtime()
     assert runtime is not None
@@ -2675,7 +2755,6 @@ def test_skill_lifecycle_does_not_fallback_across_an_explicit_session(
     ] == []
 
 
-@unsupported_shared_metrics
 def test_real_binding_concurrent_task_close_skips_pop_under_sibling_scope(
     real_binding_runtime, caplog,
 ):
@@ -2723,7 +2802,7 @@ def test_v3_failure_dimensions_never_export_third_party_identifiers(direct_runti
     """Plugin tool names, exception class names, plugin platforms and raw exit reasons collapse
     to closed classes, while Hermes's own vocabularies pass through."""
     base = {
-        "session_id": "s1", "task_id": "t1", "api_request_id": "r1", "platform": "tui",
+        "session_id": "s1", "task_id": "t1", "api_request_id": "r1", "platform": "telegram",
         "provider": "anthropic", "model": "claude-sonnet",
     }
     lifecycle.invoke_hook("pre_llm_call", **base)
@@ -2738,7 +2817,7 @@ def test_v3_failure_dimensions_never_export_third_party_identifiers(direct_runti
             error_type=error_type, duration_ms=10,
         )
     relay_shared_metrics.finish_task_run(
-        session_id="s1", task_id="t1", platform="tui",
+        session_id="s1", task_id="t1", platform="telegram",
         result={"failed": True, "failure_reason": "rate_limit",
                 "turn_exit_reason": "acme private exit reason"},
     )
@@ -2752,7 +2831,7 @@ def test_v3_failure_dimensions_never_export_third_party_identifiers(direct_runti
     [route] = counters["hermes.model_route.count"]
     assert (route["outcome"], route["error_class"]) == ("failed", "rate_limit")
     [finished] = counters["hermes.task_run.finished"]
-    assert (finished["execution_surface"], finished["platform"], finished["failure_class"]) == ("tui", "none", "rate_limit")
+    assert (finished["platform"], finished["failure_class"]) == ("telegram", "rate_limit")
 
 
 def test_install_snapshot_is_daily_and_carries_only_bucketed_counts(
@@ -2778,20 +2857,20 @@ def test_install_snapshot_is_daily_and_carries_only_bucketed_counts(
     lifecycle.invoke_hook("pre_llm_call", **event)
     lifecycle.finalize_session(session_id="t3")
 
-    [snapshot] = _stored_counters(tmp_path)["hermes.install.snapshot"]
-    assert snapshot == {
+    [snapshot] = _stored_counters(tmp_path)["hermes.install.snapshot"]  # group chats, hosting: own files
+    assert {k: v for k, v in snapshot.items() if not k.startswith(("group_chat_", "hosting"))} == {
         "cron_job_count_bucket": "0", "display_language": "en", "install_age_bucket": snapshot["install_age_bucket"],
         "main_provider": "none", "mcp_server_count_bucket": "1", "memory_provider": "plugin",
         "messaging_platform_count_bucket": "0", "plugin_count_bucket": "3_to_5",
         "profile_count_bucket": snapshot["profile_count_bucket"], "skill_count_bucket": "0",
-        "terminal_backend": "local", "local_model_provider_used": "no",
+        "terminal_backend": "local", "local_model_provider_used": "no", "compression_prepare_ahead": "off",
         **{k: snapshot[k] for k in ("behind_bucket", "gpu_class", "ram_bucket", "release_channel", "version_age_bucket")},
     }
 
 
 def _stored_values(tmp_path, metric: str) -> list[tuple[dict[str, Any], int]]:
     from hermes_cli.observability.shared_metrics import SharedMetricsStore
-    _join_export_workers()
+
     root = tmp_path / "hermes-home" / "telemetry" / "shared_metrics"
     return [
         (counter["dimensions"], counter["value"])
@@ -2842,9 +2921,36 @@ def test_user_named_providers_and_models_never_reach_counters(direct_runtime, tm
     stored = json.dumps(SharedMetricsStore(root / "metrics.sqlite3", root / "outbox").counter_snapshot())
     assert not any(leak in stored for leak in ("acme", "bob", "users"))
     tokens = {(d["provider"], d["model"]) for d, _ in _stored_values(tmp_path, "hermes.model_tokens.sum")}
-    assert tokens == {("custom", "custom"), ("openrouter", "custom"),
+    assert tokens == {("custom", "custom"), ("lmstudio", "custom"), ("openrouter", "custom"),
                       ("openrouter", "anthropic/claude-sonnet")}
 
+
+def test_milestone_install_age_is_the_subscriber_profile_not_the_relay_thread(tmp_path, monkeypatch):
+    """Under multiplex the Relay thread carries no profile binding: a milestone reached in
+    profile B must carry B's install age, not the launch profile's."""
+    import sqlite3 as _sqlite3
+    import time
+
+    from hermes_cli.observability.shared_metrics import SharedMetricsStore
+    from hermes_cli.observability.shared_metrics_subscriber import SharedMetricsSubscriber
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    launch, other = tmp_path / "A", tmp_path / "B"
+    for home in (launch, other):
+        home.mkdir()
+    with _sqlite3.connect(other / "state.db") as con:
+        con.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+        con.execute("INSERT INTO sessions VALUES ('s1', ?)", (time.time() - 120 * 86400,))
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    token = set_hermes_home_override(str(other))
+    try:
+        subscriber = SharedMetricsSubscriber(SharedMetricsStore(), "1.0")
+    finally:
+        reset_hermes_home_override(token)
+    subscriber._record_milestones("hermes.setup.completed", {"provider": "nous", "surface": "cli"})
+    ages = [c["dimensions"]["install_age_bucket"] for c in subscriber.store.counter_snapshot()
+            if c["metric_name"] == "hermes.install.milestone"]
+    assert ages == ["gte_90d"]
 
 
 def test_token_usage_is_summed_per_model_and_auxiliary_task(direct_runtime, tmp_path):
@@ -2892,3 +2998,43 @@ def test_recovered_rows_report_saved_only_once_the_store_holds_them(real_binding
     assert relay_shared_metrics.record_process_marks_saved([row]) == 1
     saved = [(r["metric_name"], r["dimensions"], r["value"]) for r in SharedMetricsStore().counter_snapshot()]
     assert saved == [("hermes.process.exit", row[1], 1)]
+
+
+def _cli_turn(session_id: str, parent_session_id: str = "") -> None:
+    hook = dict(session_id=session_id, task_id=f"{session_id}-t", platform="cli")
+    lifecycle.invoke_hook("pre_llm_call", **hook, parent_session_id=parent_session_id)
+    relay_shared_metrics.finish_task_run(**hook, result={"completed": True})
+
+
+def test_finite_cli_runs_report_their_own_entrypoint(direct_runtime, tmp_path, monkeypatch):
+    """`hermes -z` / `chat -q` / `-Q` runs (HERMES_SINGLE_QUERY_SESSION) report `one_shot`, a
+    dispatcher-spawned one (kanban worker, A2A forward) `background`; the REPL stays `interactive`,
+    and a delegated child or a non-CLI surface keeps its own entrypoint inside a finite run."""
+    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_SOURCE", raising=False)
+    _cli_turn("repl")
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    _cli_turn("oneshot")
+    _cli_turn("child", parent_session_id="oneshot")
+    _finish_desktop_task("desktop", "desktop-t")
+    monkeypatch.setenv("HERMES_SESSION_SOURCE", "kanban")
+    _cli_turn("kanban")
+    for session_id in ("repl", "oneshot", "child", "desktop", "kanban"):
+        lifecycle.finalize_session(session_id=session_id)
+    _join_export_workers()
+
+    started = sorted((d["entrypoint"], d["execution_surface"], v)
+                     for d, v in _stored_values(tmp_path, "hermes.task_run.started"))
+    assert started == [
+        ("background", "cli", 1), ("delegated", "cli", 1), ("interactive", "cli", 1),
+        ("interactive", "desktop", 1), ("one_shot", "cli", 1),
+    ]
+    finished = {d["entrypoint"] for d, _ in _stored_values(tmp_path, "hermes.task_run.finished")}
+    assert finished == {"background", "delegated", "interactive", "one_shot"}
+    # Delegated children are not sessions of their own.
+    sessions = sorted((d["entrypoint"], d["execution_surface"], d["turn_count_bucket"])
+                      for d, _ in _stored_values(tmp_path, "hermes.session.count"))
+    assert sessions == [
+        ("background", "cli", "1"), ("interactive", "cli", "1"), ("interactive", "desktop", "1"),
+        ("one_shot", "cli", "1"),
+    ]

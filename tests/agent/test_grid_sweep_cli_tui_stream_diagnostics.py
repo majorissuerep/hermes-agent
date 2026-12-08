@@ -28,7 +28,7 @@ def _visible(setting):
 
 def test_compression_replay_is_classified_diagnostic():
     from agent.conversation_compression import replay_compression_warning
-    from agent.warning_notifications import DiagnosticText, is_warning_status
+    from gateway.warning_notifications import DiagnosticText, is_warning_status
     seen = []
     agent = types.SimpleNamespace(_compression_warning="ℹ Codex caps context at 272K, so auto-compaction was raised",
                                   status_callback=lambda kind, msg: seen.append((kind, msg)))
@@ -43,7 +43,7 @@ def test_compression_replay_reaches_gateway_status_sink_only_when_visible(tmp_pa
     """Composed: replay -> the gateway status callback's own gate (render_notification + is_warning_status)."""
     _policy(tmp_path, monkeypatch, setting)
     from agent.conversation_compression import replay_compression_warning
-    from agent.warning_notifications import is_warning_status, render_notification
+    from gateway.warning_notifications import is_warning_status, render_notification
     rendered = []
 
     def gateway_status_callback(kind, msg):  # mirrors gateway/run_turn_runner._status_callback_sync
@@ -74,29 +74,12 @@ def test_invalid_config_int_print_honors_policy_log_always(tmp_path, monkeypatch
 # --- agent/turn_tool_validation.py auto-repair notice ------------------------------------------
 
 
-# --- CLI mixins -------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("setting", MODES)
-def test_cli_browser_downgrade_notice_honors_policy(tmp_path, monkeypatch, setting):
-    _policy(tmp_path, monkeypatch, setting)
-    import cli as climod
-    from tools import browser_use_cli
-    monkeypatch.setattr(browser_use_cli, "default_downgrade_notice", lambda: "Browser Use backend unavailable; using built-in tools")
-    out = []
-    self = types.SimpleNamespace(_console_print=lambda s: out.append(s))
-    fn = next(v for v in vars(climod.HermesCLI).values()
-              if callable(v) and "Once-per-24h hint when the default Browser Use backend" in (getattr(v, "__doc__", "") or ""))
-    fn(self)
-    assert (len(out) == 1 and "⚠" in out[0]) is _visible(setting)
-
-
-# --- TUI (functions are rebound onto tui_runtime.server by bind_module) -------------------------
+# --- TUI (functions are rebound onto tui_gateway.server by bind_module) -------------------------
 
 @pytest.mark.parametrize("setting", MODES)
 def test_tui_goal_compression_recovery_notice_honors_policy(tmp_path, monkeypatch, setting):
     _policy(tmp_path, monkeypatch, setting)
-    from tui_runtime import server
+    from tui_gateway import server
     emitted = []
     monkeypatch.setattr(server, "_emit", lambda ev, sid, payload: emitted.append((ev, payload)))
     monkeypatch.setattr(server, "_plan_goal_compression_recovery",
@@ -107,6 +90,25 @@ def test_tui_goal_compression_recovery_notice_honors_policy(tmp_path, monkeypatc
     assert followup == "retry prompt", "recovery itself is never suppressed"
     assert (len(emitted) == 1) is _visible(setting)
 
+
+@pytest.mark.parametrize("setting", MODES)
+def test_tui_preview_restart_status_warning_honors_policy(tmp_path, monkeypatch, setting):
+    """The preview-restart progress panel's status_callback: warning rows follow the TUI policy;
+    ordinary status rows and tool progress always render."""
+    _policy(tmp_path, monkeypatch, setting)
+    from tui_gateway import server
+    emitted = []
+    monkeypatch.setattr(server, "_emit", lambda ev, sid, payload: emitted.append(payload["text"]))
+    monkeypatch.setattr(server, "_session_get", lambda sid: {"agent": types.SimpleNamespace(_notification_config=None)}, raising=False)
+    from gateway.warning_notifications import DiagnosticText
+    cbs = server._preview_restart_callbacks("parent-1", "task-1")
+    cbs["status_callback"]("lifecycle", "Starting preview")
+    cbs["status_callback"]("warn", "⚠ provider fallback engaged")
+    cbs["status_callback"]("lifecycle", DiagnosticText("⚠ compression model unavailable"))
+    cbs["tool_gen_callback"]("terminal")
+    assert "Starting preview" in emitted and "Preparing terminal" in emitted
+    assert ("⚠ provider fallback engaged" in emitted) is _visible(setting)
+    assert ("⚠ compression model unavailable" in emitted) is _visible(setting)
 
 
 @pytest.mark.parametrize("setting", MODES)

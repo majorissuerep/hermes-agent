@@ -6,42 +6,41 @@ description: "How to contribute to Hermes Agent — dev setup, code style, PR pr
 
 # Contributing
 
-This guide is for the unofficial [majorissuerep/hermes-agent fork](https://github.com/majorissuerep/hermes-agent). Submit fork contributions to its `main` branch through a PR and wait for the fork's CI checks before merging. Upstream contributions belong in [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent).
+Thank you for contributing to Hermes Agent! This guide covers setting up your dev environment, understanding the codebase, and getting your PR merged.
 
 ## Contribution Priorities
 
 We value contributions in this order:
 
-1. **Correctness and recovery** — conversations, encrypted state, install, update, repair
-2. **Reliability on Linux and macOS** — bounded retries, performance, native acceptance
-3. **Simplification and documentation** — remove obsolete surface and make supported paths clear
-4. **Security hardening** — preserve useful features and profile isolation
-5. **Opt-in extensions** — useful skills and plugins without growing default support
-
-The [product scope and qualification contract](./reliability.md#product-scope)
-governs new default integrations. Feature count is not a contribution goal.
+1. **Bug fixes** — crashes, incorrect behavior, data loss
+2. **Cross-platform compatibility** — macOS, different Linux distros, WSL2
+3. **Security hardening** — shell injection, prompt injection, path traversal
+4. **Performance and robustness** — retry logic, error handling, graceful degradation
+5. **New skills** — broadly useful ones (see [Creating Skills](creating-skills.md))
+6. **New tools** — rarely needed; most capabilities should be skills
+7. **Documentation** — fixes, clarifications, new examples
 
 ## Contribution rubric
 
-The project's intent layer, summarised in the root `AGENTS.md`; this is the long form
-with examples. This fork maintains a deliberately bounded product, including at its
-edges. A feature available upstream is not automatically part of this fork's support
-commitment. Keep both the agent core and the default product surface small.
+The project's intent layer, summarised in the root `AGENTS.md`; this is the long form with the
+examples. Hermes ships a lot: most merges are bug fixes and the product surface (platforms,
+providers, models, desktop/TUI features) expands on purpose. The restraint targets the core agent
+and the model tool schema, where every addition is paid for on every API call: expansive at the
+edges, conservative at the waist.
 
 ### What we want
 
 - **Fix real bugs, well.** Reproduce the symptom on current `main`, point to the exact line
   where it manifests, and fix the whole bug class — sibling call paths included.
-- **Finish the supported paths.** Auth, setup, tools, auxiliary calls, context budgeting,
-  compaction, resume, and recovery must work together. Prefer a complete existing
-  integration to another partial one. New capabilities use the footprint ladder and
-  integrate with the existing setup/config UX rather than bolting on a raw env var.
+- **Expand reach at the edges.** New adapters, channels, providers, models, desktop/TUI/
+  dashboard features land routinely, including large ones — as long as they integrate with
+  the existing setup/config UX (`hermes tools`, `hermes setup`, auto-install) rather than
+  bolting on a raw env var.
 - **Refactor god-files into clean modules.** Huge mechanical `+N/-N` extraction PRs are
   wanted work. "Every line traces to the request" applies to *feature* PRs; a declared
   refactor's request IS the extraction.
 - **Keep the core narrow.** Prefer, in order: extend existing code → CLI command + skill →
-  service-gated tool (`check_fn`) → plugin → MCP server in the catalog → new core tool (last
-  resort). See the Footprint Ladder below.
+  service-gated tool (`check_fn`) → plugin → new core tool (last resort). See the Footprint Ladder below.
 - **Extend, don't duplicate.** Check whether existing infrastructure covers the use case
   before adding a module/manager/hook. When 3+ open PRs integrate the same *category*
   (memory backends, providers, notifiers), design an ABC + orchestrator, wrap the existing
@@ -131,11 +130,9 @@ Choose the highest (least-footprint) rung that correctly solves the problem:
    capability is a property of the SESSION".
 4. **Plugin** — third-party/niche/user-specific; lives in `~/.hermes/plugins/` or a pip
    package, discovered at runtime.
-5. **MCP server (in the catalog)** — genuinely a tool but not core-fundamental. Zero permanent
-   core-schema footprint, reusable by any MCP host, reached via the built-in MCP client.
-6. **New core tool** — only when fundamental, broadly useful to nearly every user, and
+5. **New core tool** — only when fundamental, broadly useful to nearly every user, and
    unreachable via terminal + file or an MCP server (terminal, read_file, web_search,
-   browser_navigate).
+   browser_exec).
 
 ## Common contribution paths
 
@@ -153,6 +150,7 @@ Choose the highest (least-footprint) rung that correctly solves the problem:
 | **Git**              | With the `git-lfs` extension installed                                                        |
 | **Python 3.14** | Current development uses PM's pinned interpreter. The broader `>=3.11,<3.15` package metadata keeps old updaters working, not the current runtime on older Python. |
 | **Node.js** | Use the PM pin or a version accepted by root `package.json` engines |
+| **pnpm** | Exactly the `pm/lock.json` pin; `source ./activate` provides it |
 
 ### PM developer environment
 
@@ -170,10 +168,10 @@ source ./activate
 hermes --version
 ```
 
-fish:
+PowerShell:
 
-```fish
-source ./activate.fish
+```powershell
+. .\activate.ps1
 hermes --version
 ```
 
@@ -182,13 +180,51 @@ worktree, so it hides a global `hermes` alias and refuses outside the worktree.
 PM activation syncs tools and Python dependencies before adding them to the shell. It does
 not install JS workspaces or rewrite launchers and shell configuration. `deactivate` restores the prior shell environment and removes the function.
 
+### Developer commands (`just`) {#developer-commands}
+
+`just` with no arguments lists every developer command. Each recipe calls one
+script or tool in this repository, so the commands below also work without
+`just`. The lefthook pre-commit hook calls the same recipes.
+
+| Recipe | Runs |
+|---|---|
+| `just setup` | `setup-hermes.sh --runtime-only --test-environment` (PowerShell: `setup-hermes.ps1 -RuntimeOnly`) |
+| `just check` | `scripts/check`, every blocking lint check; `just check --only health` selects checks |
+| `just fix` | the pinned ruff with `--fix`, then `pnpm -r fix` |
+| `just test <paths>` | `scripts/run_tests.sh <paths>`; refuses to start without a path, even with flags |
+| `just test-all` | the full Python suite |
+| `just js-install`, `just check-js`, `just test-js` | `pnpm install --frozen-lockfile`, `pnpm -r check`, `pnpm -r test` (after building `@hermes/ink`) |
+| `just desktop`, `just tui` | the desktop and TUI dev servers |
+| `just docs-install`, `just docs-build` | the website's `npm ci` and `build:fast` |
+| `just docs-generate`, `just docs-check` | regenerate the skill docs pages; then every docs check CI runs (committed pages match, links, diagrams) |
+| `just lock` | `scripts/relock.sh`: refreshes `uv.lock` after a `pyproject.toml` change, then re-syncs |
+| `just check-repo-guards`, `just check-uv-lock` | the repo-guards history, contributor and supply-chain steps, and the `uv.lock` check, through `scripts/ci/local_step.sh` against the merge base with `origin/main` |
+| `just check-icons`, `just lint-docker`, `just check-plugin-catalog`, `just check-nix` | the committed-icons check, hadolint and shellcheck on the container inputs, the catalog validator, `nix flake check` |
+| `just test-catalog`, `just test-whatsapp-bridge`, `just test-rust` | the plugin-catalog tests, the WhatsApp bridge's node tests (after `just js-install-whatsapp-bridge`), the bootstrap installer's `cargo test --lib` |
+
+Recipes that run Python go through `scripts/run-in-hermes-env`, so they work in
+a shell that was never activated. A new developer command is a script under
+`scripts/` plus a recipe that calls it; the recipe holds no logic.
+
+`vitest run` on a workstation takes worker slots from one pool per machine and
+user: one slot per hardware thread, one worker per slot, locked with `flock` in
+`/run/user/<uid>/hermes-worker-slots` (or a per-host directory under
+`~/.cache`, `~/Library/Caches` on macOS). The package `vitest.config.ts` files
+call `scripts/worker_slots.py` through `scripts/vitest-worker-slots.mjs`.
+A run with the pool to itself takes vitest's usual size (one worker fewer than
+the machine has threads); a run that starts while others hold slots takes what
+is free, up to half the pool; a run waits while every slot is taken, and names
+the runs holding them. A run keeps its slots until it exits, so slots freed
+mid-run do not grow it. The pool is skipped in CI (`CI` set), for watch mode,
+and when `VITEST_MAX_WORKERS` or `--maxWorkers` chooses the size.
+
 ### Manual development and test environment {#manual-development-and-test-environment}
 
 Use the [PM developer workflow](../reference/package-management.md#developer-workflow) to prepare Python 3.14 first.
 Run these commands from that checkout with its prepared Python. Keep the same
 development `HERMES_HOME`. PM must be able to start before it can build another
-environment. On Windows hosts, do all development inside WSL: this fork does not
-support native Windows (see the platform-support guide).
+environment. On Windows, initialize the native C++ build environment for your
+architecture before building source dependencies.
 
 Build an independent interpreter for tests and editor tools:
 
@@ -210,6 +246,7 @@ To keep the test environment outside the checkout, replace `.venv` with a fresh 
 path. Set `HERMES_PYTHON` to that environment's interpreter:
 
 - POSIX: `export HERMES_PYTHON="/absolute/path/to/hermes-dev/bin/python"`
+- PowerShell: `$env:HERMES_PYTHON = 'C:\absolute\path\to\hermes-dev\Scripts\python.exe'`
 
 The canonical runner discovers repository `.venv` automatically. It clears
 `PYTHONPATH`, so pytest must be installed in the interpreter's own environment.
@@ -222,32 +259,59 @@ than copying production credentials into the checkout.
 
 ### JavaScript workspaces and website
 
-From the repository root, run `npm ci` for the desktop, TUI, dashboard, and
-shared JS workspaces. The website is separate:
+From the repository root, run `pnpm install --frozen-lockfile` (`just js-install`) for the desktop,
+TUI, dashboard, and shared JS workspaces. `pm/lock.json` pins pnpm
+(`source ./activate`, or `. .\activate.ps1` in PowerShell, provides that exact
+version). An install that runs lifecycle scripts refuses any other pnpm, a direct or
+filtered `pnpm install` included: the root `preinstall` script requires the
+`pm/lock.json` pnpm (and refuses `npm install`), and pnpm 10 and 11 also refuse the
+root `engines.pnpm` range. pnpm 12 skips the root `preinstall` under
+`--ignore-scripts`, `--lockfile-only` (which writes `pnpm-lock.yaml`) and `pnpm fetch`,
+so another pnpm 12 is not refused there; CI installs every changed lockfile with the
+pinned pnpm under `--frozen-lockfile`. The website is a separate npm project
+(`just docs-install`, `just docs-build`):
 
 ```bash
 npm ci --prefix website
 npm run build:fast --prefix website
 ```
 
-Use a Node/npm version accepted by the corresponding `package.json` engines.
+In the repository root and the JS workspace folders, npm refuses every command that
+installs or resolves dependencies (`npm install` with or without `--ignore-scripts`,
+`--package-lock-only` or `--force`, `npm ci`, `update`, `dedupe`, `uninstall`,
+`link`): each of these folders has an `.npmrc` with `engine-strict=true`, and its
+`package.json` declares an `engines.npm` that no npm satisfies. `npm rebuild` and
+`npm pkg set` are not refused. An explicit `--engine-strict=false` overrides the
+refusal.
+
+`npx`, `npm exec` and `npm run` keep working, so MCP servers and tools still start.
+But `engine-strict` applies anywhere in the checkout: in these folders, and through
+the root `.npmrc` in every folder without a `package.json` of its own (`agent/`,
+`tools/`, the Docker image's `/opt/hermes`). There `npx` refuses to install a package
+when it or any non-optional dependency it pulls in declares `engines` the current Node
+or npm does not satisfy, where it would only warn outside the checkout.
+
+Use a Node version accepted by the corresponding `package.json` engines.
+Native desktop dependencies can also require the platform build toolchain.
 
 Logos and icons are generated from `assets/nous-girl-*.svg` and
-`assets/backgrounds/`. `node scripts/generate-icons.mjs` renders them with the
-Hermes runtime Python (`HERMES_PYTHON`, else `python` on PATH) after selecting
-`hermes pm install --extra icons`. Render to an independent `--out` directory
-for checks; commit updated website branding only when the source artwork changes.
+`assets/backgrounds/`. `node scripts/generate-icons.mjs` (`just icons`) renders them with the
+Hermes runtime Python (`HERMES_PYTHON`, else `python` on PATH): Pillow and
+resvg-py are core dependencies. Do not commit generated PNG/ICO/ICNS outputs.
 
 ### Run tests
 
 Use the canonical runner on every host:
 
 ```bash
-scripts/run_tests.sh
-scripts/run_tests.sh tests/agent/ -v
+just test-all
+just test tests/agent/ -v
 ```
 
-When no local `.venv` or `venv`
+Both recipes call `scripts/run_tests.sh`; `just test` refuses to start
+without a path, and `just test-all` runs the full suite.
+
+On Windows, run the script through Bash. When no local `.venv` or `venv`
 contains pytest, the runner accepts the explicit `HERMES_PYTHON` above. It
 clears credentials, isolates `HERMES_HOME`, and runs each test file in a separate
 subprocess through `scripts/run_tests_parallel.py`. It does not use xdist.
@@ -256,6 +320,21 @@ session home, it sets the internal `HERMES_TEST_SANDBOX_HOME` marker. This lets
 re-imported test fixtures recognize their own sandbox instead of flagging it as
 real-home I/O. Do not set this marker yourself; set `HERMES_HOME` for a
 disposable development home and let the test runner isolate it.
+
+CI splits the suite into slices (`--slice I/N`). Every slice job computes the
+same partition from the checkout alone: longest-first over the committed
+`scripts/run_tests_slice_weights.json`, which lists each file that takes 8 s or
+more on CI, rounded to a power of two (every other file counts as 2 s). Stale
+weights never drop or repeat a file; they only unbalance the slices, and the
+runner notes entries for deleted files. To regenerate them, save the logs of
+all slice jobs of three recent green `main` runs and pass them in together.
+A file's median across the three runs keeps one slow runner, or a flaky file
+whose progress line adds up both attempts, from moving it to another bucket:
+
+```bash
+gh run view <run-id> --job <job-id> --log > run<run-id>-<job-id>.log   # each slice job of each run
+python scripts/run_tests_parallel.py --write-slice-weights run*.log
+```
 
 Run the relevant JS workspace checks for JS changes. Native install/update
 E2E runs on disposable CI hosts, never against the developer's live app.
@@ -271,10 +350,13 @@ See [Package management](../reference/package-management.md) for PM commands and
 
 ## Cross-Platform Compatibility
 
-See **[Platform Support](../getting-started/platform-support.md)**. The dashboard uses POSIX PTYs. On Windows hosts, run everything inside WSL — this fork does not support native Windows (see the platform-support guide).
+See **[Platform Support](../getting-started/platform-support.md)**. Native Windows uses Git Bash (from [Git for Windows](https://git-scm.com/download/win)) for shell commands. The dashboard uses POSIX PTYs on Unix and the `pywinpty`/ConPTY bridge on Windows. Availability depends on that host's native dependency support. If you're doing Windows-heavy dev, run the Windows-footgun lint (`scripts/check-windows-footguns.py`) before pushing.
 
 When contributing code, keep these rules in mind:
 
+- **Don't add unguarded `signal.SIGKILL` references.** It's not defined on Windows. Either route through `gateway.status.terminate_pid(pid, force=True)` (the centralized primitive that does `taskkill /T /F` on Windows and SIGKILL on POSIX), or fall back with `getattr(signal, "SIGKILL", signal.SIGTERM)`.
+- **Use `psutil.pid_exists()` for process liveness.** Do not use `os.kill(pid, 0)` on Windows; it is not a safe probe.
+- **Don't force the terminal to POSIX semantics.** `os.setsid`, `os.killpg`, `os.getpgid`, `os.fork` all raise on Windows — gate them with `if sys.platform != "win32":` or `if os.name != "nt":`.
 - **Use explicit text encodings.** User-authored UTF-8 reads use `utf-8-sig` to accept a leading BOM. Writes use `utf-8` without adding a BOM.
 - **Use `pathlib.Path` / `os.path.join` — never manually concat with `/`.** This matters less for strings the OS gives us back and more for strings we construct to hand to subprocesses.
 
@@ -291,6 +373,15 @@ except UnicodeDecodeError:
     load_dotenv(env_path, encoding="latin-1")
 ```
 
+### 2. Process management
+
+`os.setsid()`, `os.killpg()`, and signal handling differ across platforms:
+
+```python
+import platform
+if platform.system() != "Windows":
+    kwargs["preexec_fn"] = os.setsid
+```
 
 ### 3. Path separators
 
@@ -305,7 +396,7 @@ Hermes has terminal access. Security matters.
 | Layer                           | Implementation                                                              |
 | ------------------------------- | --------------------------------------------------------------------------- |
 | **Sudo password piping**        | Uses `shlex.quote()` to prevent shell injection                             |
-| **Dangerous command detection** | Regex patterns in `tools/approval.py` with user approval flow               |
+| **Dangerous command detection** | Regex patterns in `approval/gate.py` with user approval flow               |
 | **Cron prompt injection**       | Scanner blocks instruction-override patterns                                |
 | **Write deny list**             | Protected paths resolved via `os.path.realpath()` to prevent symlink bypass |
 | **Skills guard**                | Security scanner for hub-installed skills                                   |
@@ -336,7 +427,7 @@ refactor/description   # Code restructuring
 
 1. **Run tests**: `scripts/run_tests.sh` for CI-parity. Use direct `python -m pytest ...` only when the wrapper is unavailable or you are intentionally debugging outside the wrapper.
 2. **Test manually**: Run `hermes` and exercise the code path you changed
-3. **Check cross-platform impact**: Consider macOS and Linux (Windows hosts run through WSL2). If you touch file I/O, process management, terminal handling, subprocesses, or signals, prefer the centralized POSIX primitives.
+3. **Check cross-platform impact**: Consider macOS, Linux, WSL2, and native Windows. If you touch file I/O, process management, terminal handling, subprocesses, or signals, run `scripts/check-windows-footguns.py`.
 4. **Keep PRs focused**: One logical change per PR
 5. **Prompt or tool-schema changes**: if `tests/ci/test_prompt_surface.py` fails, your change alters the system prompt or a tool schema that every session sends. Regenerate with `scripts/run-in-hermes-env python scripts/ci/prompt_surface.py render` and commit the snapshot. Changes there need a maintainer approval (see [Prompt Assembly](./prompt-assembly.md#reviewing-changes-to-the-prompt-surface)).
 6. **New config keys or slash commands**: if `tests/ci/test_docs_drift.py` fails, a `DEFAULT_CONFIG` key or slash command you added has no docs. Mention the dotted key (`agent.max_turns`) or show it in a YAML example under `website/docs/` (usually `user-guide/configuration.md`), and add slash commands to `reference/slash-commands.md`. If a key really should stay undocumented, `python scripts/ci/check_docs_drift.py --update` adds it to `scripts/ci/docs_drift_baseline.json` where reviewers see it. Keys that were undocumented when the check landed are already baselined; documenting one never fails.
@@ -384,7 +475,7 @@ Projects built on (or reviewed by) Hermes can keep reviewer checklists inside th
 ```
 .agents/
   checks/
-    security.md        # e.g. "grep the diff for shell interpolation; check subprocess calls quote args"
+    security.md        # e.g. "search the diff for shell interpolation; check subprocess calls quote args"
     migrations.md      # e.g. "every schema change ships a backfill and a rollback note"
     public-api.md      # e.g. "exported signatures changed? flag for semver review"
 ```
@@ -400,7 +491,7 @@ When you ask Hermes to review a PR in a repository that has `.agents/checks/`, t
 
 ## Reporting Issues
 
-- Use [GitHub Issues](https://github.com/majorissuerep/hermes-agent/issues)
+- Use [GitHub Issues](https://github.com/NousResearch/hermes-agent/issues)
 - Include: OS, Python version, Hermes version (`hermes --version`), full error traceback
 - Include steps to reproduce
 - Check existing issues before creating duplicates

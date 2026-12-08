@@ -6,10 +6,6 @@ description: "与 Hermes Agent 的第一次对话——从安装到开始聊天�
 
 # 快速入门
 
-:::warning 非官方 fork
-本文档属于由 [@majorissuerep](https://github.com/majorissuerep) 维护的 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) 非官方 fork。下方命令安装本 fork 的 `main` 分支；Nous Research 未对本 fork 提供支持或背书。fork 的问题请提交到[本仓库](https://github.com/majorissuerep/hermes-agent/issues)。
-:::
-
 本页的 Python 依赖命令使用 [PM 准备的源码环境](../reference/package-management.md#developer-workflow)。
 依赖变更后，请重新激活该 checkout 并重启 Hermes。
 
@@ -55,16 +51,23 @@ description: "与 Hermes Agent 的第一次对话——从安装到开始聊天�
 
 ## 1. 安装 Hermes Agent
 
-以下命令安装本 fork 的 `main` 分支。上游网站的 Desktop 安装器安装的是上游 Hermes。已有上游安装时，请先阅读[迁移说明](./installation.md#switch-existing-installation)。
+### 在 macOS 或 Windows 上使用 Hermes Desktop 安装器（推荐）
+
+如需同时安装命令行与桌面应用，请从我们的官网[下载 Hermes Desktop 安装器](https://hermes-agent.nousresearch.com/)并运行。
+
+### 不使用 Hermes Desktop：
+
+仅安装命令行版本（跟踪 main 分支）：
 
 ```bash
 # Linux / macOS / WSL2
-curl -fsSL https://raw.githubusercontent.com/majorissuerep/hermes-agent/main/scripts/install.sh | bash
+curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash
 ```
 
 源码脚本通过 PM 准备运行时。桌面软件包、Docker、Nix 和 Termux APT 是独立的安装方式。
 请勿使用 `pip install hermes-agent` 替代受管理的安装。
 
+Windows 原生安装可在 PowerShell 中运行 `iex (irm https://hermes-agent.nousresearch.com/install.ps1)`，无需 WSL。
 aarch64 Android 设备请使用 [Termux APT 指南](./termux.md)，而非上述脚本。
 
 安装完成后，重新加载 shell：
@@ -72,8 +75,6 @@ aarch64 Android 设备请使用 [Termux APT 指南](./termux.md)，而非上述�
 ```bash
 source ~/.bashrc   # 或 source ~/.zshrc
 ```
-
-运行 `hermes secure-vault status` 检查 vault。若尚未创建，请在交互式终端中执行 `hermes secure-vault migrate` 并设置主密码。访问状态的命令需要解锁 vault；备份及无人值守服务的设置见[加密状态初始化](./installation.md#initialize-encrypted-state)。完成后可运行 `hermes desktop` 从本 fork 的源码构建并启动桌面应用。
 
 详细的安装选项、前置条件和故障排查，请参阅 [安装指南](./installation.md)。
 
@@ -119,8 +120,6 @@ hermes setup --portal
 | **OpenCode Go** | $10/月订阅，访问开源模型 | 设置 `OPENCODE_GO_API_KEY` |
 | **DeepSeek** | 直接访问 DeepSeek API | 设置 `DEEPSEEK_API_KEY` |
 | **NVIDIA NIM** | 通过 build.nvidia.com 或本地 NIM 使用 Nemotron 模型 | 设置 `NVIDIA_API_KEY`（可选：`NVIDIA_BASE_URL`） |
-| **GitHub Copilot** | GitHub Copilot 订阅（GPT-5.x、Claude、Gemini 等） | 通过 `hermes model` 进行 OAuth，或设置 `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` |
-| **GitHub Copilot ACP** | Copilot ACP agent 后端（在本地启动 `copilot` CLI） | `hermes model`（需要 `copilot` CLI + `copilot login`） |
 | **Vercel AI Gateway** | Vercel AI Gateway 路由 | 设置 `AI_GATEWAY_API_KEY` |
 | **Custom Endpoint** | VLLM、SGLang、Ollama 或任何兼容 OpenAI 的 API | 设置 base URL + API key |
 
@@ -283,18 +282,6 @@ mcp_servers:
     env:
       GITHUB_PERSONAL_ACCESS_TOKEN: "ghp_xxx"
 ```
-
-### 编辑器集成（ACP）
-
-ACP 支持已包含在标准 `[all]` 扩展中，因此 curl 安装器已默认包含。直接运行：
-
-```bash
-hermes acp
-```
-
-（如果安装时未包含 `[all]`，请先运行 `cd ~/.hermes/hermes-agent && python -c "import pm; pm.sync_venv(['acp'], explicit=True)"`。）
-
-参阅 [ACP 编辑器集成](../user-guide/features/acp.md)。
 
 ---
 

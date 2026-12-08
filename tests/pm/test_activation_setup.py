@@ -60,11 +60,11 @@ def test_activation_real_setup_pm_lifecycle(tmp_path, served):
         "LANG": "C.UTF-8", "PYTHONNOUSERSITE": "1", "UV_OFFLINE": "1",
         "UV_CACHE_DIR": str(home / ".cache" / "uv"), "UV_PYTHON_DOWNLOADS": "never",
     }
-    for name in ("activate", "setup-hermes.sh", "hermes_constants.py", "hermes_yaml.py", "utils.py",
+    for name in ("activate", "setup-hermes.sh", "hermes_constants.py", "hermes_yaml.py",
                  "scripts/_activation.sh"):
         (core / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / name, core / name)
-    for name in ("pm", "hermes_cli"):
+    for name in ("pm", "hermes_cli", "utils"):
         shutil.copytree(REPO / name, core / name, ignore=shutil.ignore_patterns("__pycache__"))
     # Plugin selection imports the real CLI config reader even with no plugins.
     # Supply its installed YAML dependency, not a stub parser or config module.
@@ -79,7 +79,7 @@ def test_activation_real_setup_pm_lifecycle(tmp_path, served):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("user-owned fixture\n", encoding="utf-8")
     (hermes_home / "skills").chmod(0o755)
-    (core / "hermes_cli/data/env.example").write_text("FIXTURE_ONLY=example\n", encoding="utf-8")
+    (core / ".env.example").write_text("FIXTURE_ONLY=example\n", encoding="utf-8")
     (core / "skills").mkdir()
     (core / "skills" / "bundled.md").write_text("must not be seeded\n", encoding="utf-8")
     untouched = _snapshot(protected)

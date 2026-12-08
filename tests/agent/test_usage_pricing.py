@@ -283,7 +283,7 @@ def test_bedrock_claude_cached_session_estimates_cost_not_unknown():
     assert result.amount_usd is not None
 
 
-@pytest.mark.parametrize("bare", ["claude-opus-5", "claude-opus-5-5"])
+@pytest.mark.parametrize("bare", ["claude-opus-5", "claude-opus-5-5", "claude-fable-5-2"])
 @pytest.mark.parametrize("scope", ["", "us.", "global."])
 def test_bedrock_claude_opus_5_prices_like_direct_anthropic(bare, scope):
     """Regression for #100848: Bedrock bills Claude at Anthropic's per-token
@@ -298,6 +298,16 @@ def test_bedrock_claude_opus_5_prices_like_direct_anthropic(bare, scope):
         assert getattr(scoped, attr) == getattr(direct, attr), attr
 
 
+def test_static_bedrock_catalog_claude_models_price_from_snapshot():
+    """Every Claude id Hermes offers in the offline Bedrock picker must price
+    from the official snapshot; a missing row records $0 / ``unknown``."""
+    from hermes_cli.models_catalog_static import _PROVIDER_MODELS
+
+    claude_ids = [m for m in _PROVIDER_MODELS["bedrock"] if "anthropic.claude" in m]
+    assert claude_ids
+    for model in claude_ids:
+        entry = get_pricing_entry(model, provider="bedrock")
+        assert entry is not None and entry.source == "official_docs_snapshot", model
 
 
 def test_fireworks_router_fast_tier_prices_distinctly():
@@ -347,8 +357,100 @@ def test_google_and_vertex_routes_share_official_pricing_snapshot():
     assert all(route.billing_mode == "official_docs_snapshot" for route in routes)
 
 
+def test_vertex_default_model_estimates_cached_usage(monkeypatch):
+    """The bundled Vertex profile's default auxiliary model must fall back to
+    Google snapshot pricing when the OpenAI-compatible endpoint has no model
+    metadata, including for cache-read accounting.
+    """
+    from providers import get_provider_profile
+
+    monkeypatch.setattr(
+        "agent.usage_pricing.fetch_endpoint_model_metadata",
+        lambda *_args, **_kwargs: {},
+    )
+    vertex = get_provider_profile("vertex")
+    result = estimate_usage_cost(
+        vertex.default_aux_model,
+        CanonicalUsage(input_tokens=100, output_tokens=100, cache_read_tokens=100),
+        provider=vertex.name,
+        base_url=vertex.base_url,
+    )
+
+    assert result.status == "estimated"
+    assert result.amount_usd is not None and result.amount_usd > 0
 
 
+def test_curated_google_flash_models_resolve_official_snapshot_pricing(monkeypatch):
+    """Every ``google/gemini-*-flash`` model curated for the OpenRouter and Nous
+    pickers must also bill through the Google official-docs snapshot on the
+    direct Gemini and Vertex routes — a model pickable via the aggregators but
+    ``unknown`` to Google-route accounting is a catalog/pricing drift.
+    """
+    from hermes_cli.models_catalog_static import OPENROUTER_MODELS, _PROVIDER_MODELS
+
+    monkeypatch.setattr(
+        "agent.usage_pricing.fetch_endpoint_model_metadata",
+        lambda *_args, **_kwargs: {},
+    )
+    curated = {m for m, _desc in OPENROUTER_MODELS} | set(_PROVIDER_MODELS["nous"])
+    flash = sorted(m for m in curated if m.startswith("google/gemini-") and m.endswith("-flash"))
+    assert flash, "expected curated google/gemini-*-flash picker entries"
+    usage = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
+    for model in flash:
+        bare = model.split("/", 1)[1]
+        gemini = estimate_usage_cost(bare, usage, provider="gemini")
+        vertex = estimate_usage_cost(model, usage, provider="vertex")
+        assert gemini.status == "estimated", (model, gemini.status)
+        assert gemini.source == "official_docs_snapshot", model
+        assert vertex.amount_usd == gemini.amount_usd, model
+        # Direct-route models the picker offers must also be pickable directly.
+        from hermes_cli.models import static_catalog
+        gemini_catalog = static_catalog("gemini")
+        if gemini_catalog:
+            assert bare in gemini_catalog, model
+        assert model in _PROVIDER_MODELS["vertex"], model
+
+
+def test_gemini_4_neon_is_pickable_and_priced(monkeypatch):
+    from hermes_cli.models import static_catalog
+
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_args, **_kwargs: {})
+    usage = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
+    cost = estimate_usage_cost("gemini-4-neon", usage, provider="gemini")
+    vertex_cost = estimate_usage_cost("google/gemini-4-neon", usage, provider="vertex")
+    gemini_catalog = static_catalog("gemini")
+    if gemini_catalog:
+        assert "gemini-4-neon" in gemini_catalog and gemini_catalog[0] == "gemini-3.8-flash"
+    assert (cost.status, cost.source) == ("estimated", "official_docs_snapshot")
+    assert str(cost.amount_usd) == "18.15"  # 3.00 + 15.00 + 0.15
+    assert vertex_cost.amount_usd == cost.amount_usd
+
+
+def test_gemini_4_hydrogen_is_pickable_and_priced(monkeypatch):
+    from hermes_cli.models import static_catalog
+
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_args, **_kwargs: {})
+    usage = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
+    cost = estimate_usage_cost("gemini-4-hydrogen", usage, provider="gemini")
+    gemini_catalog = static_catalog("gemini")
+    if gemini_catalog:
+        assert "gemini-4-hydrogen" in gemini_catalog and gemini_catalog[0] == "gemini-3.8-flash"
+    assert (cost.status, cost.source) == ("estimated", "official_docs_snapshot")
+    assert str(cost.amount_usd) == "9.075"  # 1.50 + 7.50 + 0.075
+
+
+def test_gemini_4_carbon_is_pickable_and_prices_like_argon(monkeypatch):
+    from hermes_cli.models import static_catalog
+
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_args, **_kwargs: {})
+    usage = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
+    carbon = estimate_usage_cost("gemini-4-carbon", usage, provider="gemini")
+    argon = estimate_usage_cost("gemini-4-argon", usage, provider="gemini")
+    gemini_catalog = static_catalog("gemini")
+    if gemini_catalog:
+        assert "gemini-4-carbon" in gemini_catalog
+    assert (carbon.status, carbon.source) == ("estimated", "official_docs_snapshot")
+    assert carbon.amount_usd == argon.amount_usd and carbon.amount_usd > 0
 
 
 

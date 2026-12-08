@@ -97,7 +97,7 @@ _PNG_DATA_URL = "data:image/png;base64,iVBORw0KGgo="
 
 def _no_rasterizer(monkeypatch):
     import tools.vision_tools_image_prep as prep
-    monkeypatch.setattr(prep, "_rasterize_svg_bytes", lambda svg: None)
+    monkeypatch.setattr(prep, "_rasterize_svg_to_png", lambda svg_path, out_path: False)
 
 
 def test_unsupported_inline_image_downgrades_to_text_in_message_and_tool_output(monkeypatch):
@@ -134,10 +134,11 @@ def test_inline_svg_is_rasterized_to_png_when_a_rasterizer_exists(monkeypatch):
     goes out as a PNG input_image instead of the text placeholder; the SVG itself is never sent."""
     import tools.vision_tools_image_prep as prep
 
-    def fake_rasterize(svg):
-        assert svg == b"<svg/>"
-        return b"\x89PNG\r\n\x1a\n"
-    monkeypatch.setattr(prep, "_rasterize_svg_bytes", fake_rasterize)
+    def fake_rasterize(svg_path, out_path):
+        assert svg_path.read_bytes() == b"<svg/>"
+        out_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return True
+    monkeypatch.setattr(prep, "_rasterize_svg_to_png", fake_rasterize)
     parts = _chat_content_to_responses_parts(
         [{"type": "image_url", "image_url": {"url": _SVG_DATA_URL, "detail": "high"}}], role="user")
     assert parts == [{"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo=", "detail": "high"}]
@@ -181,11 +182,9 @@ def test_preflight_rewrites_raw_assistant_images_to_text_markers():
     assert _preflight_codex_input_items(raw) == [{
         "type": "message",
         "role": "assistant",
-        "status": "completed",
         "content": [{
             "type": "output_text",
             "text": "[Assistant image omitted during replay]",
-            "annotations": [],
         }],
     }]
 
@@ -684,13 +683,13 @@ def test_preflight_codex_input_items_drops_short_id_for_github_responses():
                 "phase": "final_answer",
             }
         ],
-        is_github_responses=True,
+        drop_replay_item_ids=True,
     )
 
     assert "id" not in items[0]
     assert items[0]["status"] == "in_progress"
     assert items[0]["phase"] == "final_answer"
-    assert items[0]["content"] == [{"type": "output_text", "text": "pong", "annotations": []}]
+    assert items[0]["content"] == [{"type": "output_text", "text": "pong"}]
 
 
 def test_chat_messages_to_responses_input_drops_foreign_id_for_codex_backend():
@@ -725,6 +724,44 @@ def test_chat_messages_to_responses_input_drops_foreign_id_for_codex_backend():
     assert xai_message["id"] == _FOREIGN_ITEM_ID
 
 
+@pytest.mark.parametrize("persisted_flag", [True, False], ids=["tagged", "content_only"])
+def test_responses_replays_merged_assistant_summary(persisted_flag):
+    from agent.context_compressor import (
+        COMPRESSED_SUMMARY_METADATA_KEY, SUMMARY_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER,
+        _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER,
+    )
+    from agent.transports.codex import ResponsesApiTransport
+
+    def cached_reply(text, item_id):
+        return {
+            "role": "assistant", "content": text,
+            "codex_message_items": [{
+                "type": "message", "role": "assistant", "status": "completed", "phase": "final_answer",
+                "id": item_id, "content": [{"type": "output_text", "text": text}],
+            }],
+        }
+
+    ordinary = cached_reply("first answer", "msg_first")
+    carrier = cached_reply("old reply", "msg_old")
+    merged = (
+        f"{_MERGED_PRIOR_CONTEXT_HEADER}\nold reply\n\n{_MERGED_SUMMARY_DELIMITER}\n\n"
+        f"{SUMMARY_PREFIX}\nKeep the middle code LOTUS-17.\n\n{_SUMMARY_END_MARKER}"
+    )
+    carrier["content"] = merged
+    if persisted_flag:
+        carrier[COMPRESSED_SUMMARY_METADATA_KEY] = True
+
+    history = [{"role": "user", "content": "First question"}, ordinary,
+               {"role": "user", "content": "Second question"}, carrier,
+               {"role": "user", "content": "What was the code?"}]
+    wire = ResponsesApiTransport().convert_messages(history, base_url="http://127.0.0.1:8787/v1")
+    replies = [item for item in wire if item.get("role") == "assistant"]
+    assert len(replies) == 2
+    assert replies[0] == ordinary["codex_message_items"][0]
+    assert replies[1]["content"] == merged
+    assert "id" not in replies[1]
+
+
 def test_message_id_is_dropped_when_its_turn_replays_reasoning_without_id():
     """#97427/#97442: a ``msg_*`` id bound to a stripped ``rs_*`` id is an orphan the API rejects with 400;
     the message survives as content/status/phase. A reasoning-free turn keeps its id (prefix-cache affinity)."""
@@ -745,7 +782,7 @@ def test_message_id_is_dropped_when_its_turn_replays_reasoning_without_id():
 
     reasoning, linked, alone = (i for i in items if i.get("type") in {"reasoning", "message"})
     assert "id" not in reasoning and "id" not in linked
-    assert linked["phase"] == "final_answer" and linked["content"] == [{"type": "output_text", "text": "linked", "annotations": []}]
+    assert linked["phase"] == "final_answer" and linked["content"] == [{"type": "output_text", "text": "linked"}]
     assert alone["id"] == "msg_alone"
 
 
@@ -1048,3 +1085,38 @@ def test_role_message_phase_is_kept_only_for_assistant_values_the_api_accepts():
     ])
 
     assert [item.get("phase") for item in wire] == ["final_answer", None, None, None]
+
+
+def test_preflight_accepts_developer_role_and_omitted_instructions():
+    with_developer = _preflight_codex_api_kwargs({
+        "model": "gpt-6.2-sol",
+        "input": [
+            {"role": "developer", "content": "Be exact."},
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Extra."}]},
+            {"role": "user", "content": "Hi"},
+        ],
+        "store": False,
+    })
+
+    assert "instructions" not in with_developer
+    assert with_developer["input"][0] == {"type": "message", "role": "developer", "content": "Be exact."}
+    assert with_developer["input"][1] == {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "Extra."}],
+    }
+
+    with pytest.raises(ValueError, match="missing required field\\(s\\): instructions"):
+        _preflight_codex_api_kwargs({
+            "model": "gpt-6.1-sol",
+            "input": [{"role": "user", "content": "Hi"}],
+            "store": False,
+        })
+
+    with pytest.raises(ValueError, match="unsupported item shape"):
+        _preflight_codex_api_kwargs({
+            "model": "gpt-6.2-sol",
+            "instructions": "stub",
+            "input": [{"role": "system", "content": "bad"}],
+            "store": False,
+        })

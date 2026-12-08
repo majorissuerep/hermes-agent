@@ -21,8 +21,8 @@ from run_agent import AIAgent
 
 def _make_agent(fallback_model=None):
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         agent = AIAgent(
@@ -203,7 +203,7 @@ class TestNamedProviderDeclaredWire:
 
 
 class TestPlainFallbackUnchanged:
-    def test_plain_configured_custom_runtime_stays_chat_completions(self):
+    def test_plain_openrouter_fallback_stays_chat_completions(self):
         fbs = [{
             "provider": "openrouter",
             "model": "z-ai/glm-5",

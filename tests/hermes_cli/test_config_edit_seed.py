@@ -1,9 +1,12 @@
-"""Every fresh configuration writer produces terminal-only, editable settings."""
+"""Every writer that seeds or first-configures config.yaml must leave each messaging platform's display defaults
+alone (#121230). The gateway loader merges no DEFAULT_CONFIG, so any written global ``display.<key>`` beats every
+platform tier (e.g. Telegram/Slack tool_progress ``off`` -> ``all``, QQBot show_reasoning ``False`` -> ``True``)."""
 import os
 import shutil
 
 import pytest
 
+from tests.gateway.test_display_config import assert_keeps_platform_display_defaults
 
 
 def _config_edit(tmp_path, monkeypatch, cfg, *, template):
@@ -45,13 +48,13 @@ def _doctor_fix(tmp_path, monkeypatch, cfg):
     from hermes_cli.doctor_config import _check_config_file
 
     root = tmp_path / "checkout"  # only the template, so a stray cli-config.yaml cannot short-circuit the seed
-    (root / "hermes_cli" / "data").mkdir(parents=True)
-    shutil.copy2(cfg.get_project_root() / "hermes_cli/data/config.yaml.example", root / "hermes_cli/data/config.yaml.example")
+    root.mkdir()
+    shutil.copy2(cfg.get_project_root() / "cli-config.yaml.example", root / "cli-config.yaml.example")
     home = cfg.get_hermes_home()
     monkeypatch.setattr(doctor, "HERMES_HOME", home)
     monkeypatch.setattr(doctor, "PROJECT_ROOT", root)
     assert _check_config_file(True).fixed == 1
-    if os.name == "posix" and not cfg._container_or_chmod_skipped():
+    if os.name == "posix":
         assert (home / "config.yaml").stat().st_mode & 0o777 == 0o600
 
 
@@ -66,8 +69,9 @@ SEEDERS = {
 
 
 @pytest.mark.parametrize("seeder", list(SEEDERS))
-def test_every_seeder_produces_terminal_configuration(tmp_path, monkeypatch, seeder):
+def test_every_seeder_keeps_every_platform_display_default(tmp_path, monkeypatch, seeder):
     import hermes_cli.config as cfg
+    from gateway.run import _load_gateway_config
 
     home = tmp_path / "home"
     home.mkdir()
@@ -77,26 +81,36 @@ def test_every_seeder_produces_terminal_configuration(tmp_path, monkeypatch, see
 
     config_path = home / "config.yaml"
     assert config_path.exists()  # the resolution checks below would pass on a missing file
-    raw = cfg.read_user_config_raw(config_path)
-    assert isinstance(raw, dict)
-    assert not ({"gateway", "platforms", "desktop", "dashboard"} & raw.keys())
+    assert_keeps_platform_display_defaults(_load_gateway_config(config_path))
 
 
-def test_readonly_packaged_template_does_not_make_new_managed_config_readonly(tmp_path, monkeypatch):
-    from hermes_cli import config
+def test_config_edit_refusal_without_a_config_file_exits_nonzero(tmp_path, monkeypatch, capsys):
+    """A backend with no local file (Remote Config) refuses `config edit` with rc 1, so a script
+    cannot read the refusal as a successful edit (teknium1 P3 on #122509)."""
+    import hermes_cli.config as cfg
 
-    home = tmp_path / "managed-home"
-    home.mkdir()
-    (home / ".managed").write_text("nixos")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(cfg, "is_managed", lambda: False)
+    monkeypatch.setattr(cfg, "supports_file_tooling", lambda: False)
+    monkeypatch.setattr(cfg.subprocess, "run", lambda *a, **k: pytest.fail("no editor may open"))
+    with pytest.raises(SystemExit) as exc:
+        cfg.edit_config()
+    assert exc.value.code == 1
+    assert "hermes config set" in capsys.readouterr().err
+    assert not (tmp_path / "config.yaml").exists()
+
+
+def test_template_seeded_config_keeps_the_update_backup_default(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    import hermes_cli.config as cfg
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    from hermes_cli.update_cmd_maint import _resolve_pre_update_backup_mode
+
+    home = tmp_path / "home"
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.delenv("HERMES_MANAGED", raising=False)
-    template = tmp_path / "packaged-template.yaml"
-    template.write_text("model:\n  default: safe-model\n")
-    template.chmod(0o444)
-    target = home / "config.yaml"
-    assert config.seed_config_file(target, template)
-    assert target.read_text() == template.read_text()
-    assert os.access(target, os.W_OK)
-    with target.open("a") as handle:
-        handle.write("# user edit\n")
-    assert target.read_text().endswith("# user edit\n")
+    assert cfg.seed_config_file(home / "config.yaml")
+
+    assert _resolve_pre_update_backup_mode(Namespace(no_backup=False, backup=False)) == \
+        DEFAULT_CONFIG["updates"]["pre_update_backup"]
+

@@ -12,8 +12,16 @@ import sys
 
 
 def _is_pausable_gateway(cmdline: str) -> bool:
-    """Retired hosts are never candidates for legacy pause/termination."""
-    return False
+    """Historical post-swap import; preserve the canonical gateway predicate.
+
+    Required by tests/compat/old_updater_surface.json even though the Desktop
+    preflight is retired. An unavailable matcher must still fail closed.
+    """
+    try:
+        from gateway.status import looks_like_gateway_command_line
+    except Exception:
+        return False
+    return looks_like_gateway_command_line(cmdline)
 
 
 def main() -> None:

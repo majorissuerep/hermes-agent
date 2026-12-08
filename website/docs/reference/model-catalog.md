@@ -16,7 +16,7 @@ When the manifest is unreachable (offline, network blocked, hosting failure), He
 https://hermes-agent.nousresearch.com/docs/api/model-catalog.json
 ```
 
-The upstream project publishes this reference catalog. This fork does not publish a docs site; its built-in provider support is narrower. The checked-in artifact lives at `website/static/api/model-catalog.json`; rebuild it with `scripts/build_model_catalog.py` when needed.
+Published on every merge to `main` via the existing `deploy-site.yml` GitHub Pages pipeline. The source of truth lives in the repo at `website/static/api/model-catalog.json`.
 
 ## Schema
 
@@ -29,7 +29,7 @@ The upstream project publishes this reference catalog. This fork does not publis
     "openrouter": {
       "metadata": {},
       "models": [
-        {"id": "z-ai/glm-5.2",         "description": "default", "default": true},
+        {"id": "z-ai/glm-5.3",         "description": "default", "default": true},
         {"id": "moonshotai/kimi-k3",   "description": "recommended", "metadata": {}},
         {"id": "openai/gpt-5.4",       "description": ""}
       ]
@@ -37,7 +37,7 @@ The upstream project publishes this reference catalog. This fork does not publis
     "nous": {
       "metadata": {},
       "models": [
-        {"id": "z-ai/glm-5.2", "default": true},
+        {"id": "z-ai/glm-5.3", "default": true},
         {"id": "anthropic/claude-opus-4.7"},
         {"id": "moonshotai/kimi-k3"}
       ]

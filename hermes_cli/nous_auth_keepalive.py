@@ -112,7 +112,7 @@ def _refresh_horizon_seconds(tick_seconds: int, floor_seconds: int) -> int:
 
 
 def _entry_state(entry: object) -> dict:
-    return {k: getattr(entry, k, None) for k in ("agent_key", "agent_key_expires_at", "scope")}
+    return {k: getattr(entry, k, None) for k in ("agent_key", "agent_key_expires_at", "agent_key_obtained_at", "scope")}
 
 
 def _refresh_selected_pool_entry(*, min_key_ttl_seconds: int, min_access_ttl_seconds: Optional[int] = None) -> Optional[bool]:
@@ -154,7 +154,7 @@ def refresh_nous_auth_keepalive_once(
     # This runs in a bare daemon thread, so it does not inherit a request's ContextVars. Once a
     # gateway multiplexes profiles, even the launch profile must bind its own scope before a
     # credential read; otherwise the fail-closed routing reader warns on every tick.
-    from tui_runtime.launch_profile_policy import launch_profile_scope_if_multiplexed
+    from tui_gateway.launch_profile_policy import launch_profile_scope_if_multiplexed
 
     with launch_profile_scope_if_multiplexed():
         pool_result = _refresh_selected_pool_entry(
@@ -210,6 +210,10 @@ def start_nous_auth_keepalive(
     min_key_ttl_seconds: int = NOUS_INVOKE_JWT_MIN_TTL_SECONDS, timeout_seconds: Optional[float] = None,
 ) -> Optional[threading.Thread]:
     """Start the process-wide Nous auth keepalive thread (idempotent; None when disabled)."""
+    # Free-tier handoff retries run in every long-lived Nous process, guest or not and keepalive or
+    # not: a CLI sign-in in another process may have left a move this one has to finish.
+    from hermes_cli.guest_handoff import start_worker
+    start_worker()
     interval_seconds = _interval_seconds(interval_seconds)
     if interval_seconds <= 0:
         return None
@@ -243,6 +247,8 @@ def start_nous_auth_keepalive(
 
 def stop_nous_auth_keepalive(timeout: float = 5.0) -> None:
     """Stop the keepalive thread. Intended for graceful shutdown/tests."""
+    from hermes_cli.guest_handoff import stop_worker
+    stop_worker(timeout)
     global _keepalive_thread
     with _keepalive_lock:
         thread = _keepalive_thread

@@ -132,39 +132,18 @@ def _cli_result(parsed: Any, shot_file: Optional[str]) -> dict[str, Any]:
     # In-band logical failures with exit 0 must still fail closed.
     is_error = parsed.get("isError") is True or parsed.get("is_error") is True
     shot = parsed.get("screenshot_png_b64")
-    if not shot:
-        shot = _read_cli_screenshot(shot_file, parsed.get("screenshot_file_path"))
+    # Otherwise the screenshot was routed to a file (ours or the daemon's choice).
+    fpath = parsed.get("screenshot_file_path") or shot_file
+    if not shot and fpath and os.path.exists(fpath):
+        try:
+            with open(fpath, "rb") as fh:
+                shot = base64.b64encode(fh.read()).decode("ascii")
+        except Exception as e:
+            logger.debug("cua-driver CLI fallback: failed reading %s: %s", fpath, e)
     data: Any = parsed.get("tree_markdown")
     if data is not None and parsed.get("element_count") is not None:
         data = f"{parsed['element_count']} elements\n{data}"
     return _tool_envelope(data, [shot] if shot else [], parsed, is_error)
-
-
-def _read_cli_screenshot(expected: Optional[str], reported) -> Optional[str]:
-    """Read only the bounded, owned regular file requested inside the protected workspace."""
-    import stat
-    from pathlib import Path
-
-    if reported and (not expected or os.path.abspath(str(reported)) != expected):
-        raise RuntimeError("cua-driver returned a screenshot outside the protected capture workspace")
-    if not expected:
-        return None
-    target = Path(expected)
-    parent = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        fd = os.open(target.name, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            maximum = 128 * 1024 * 1024  # same bound as retained private image artifacts
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_nlink != 1 or info.st_size > maximum):
-                raise RuntimeError("cua-driver screenshot must be an owned, bounded regular file")
-            data = stream.read(maximum + 1)
-            if len(data) > maximum:
-                raise RuntimeError("cua-driver screenshot exceeds the private image bound")
-            return base64.b64encode(data).decode("ascii")
-    finally:
-        os.close(parent)
 
 
 def _logical_error_text(result: dict[str, Any]) -> str:
@@ -218,7 +197,7 @@ class _CuaDriverSession:
         # #47072.
         self._capabilities: dict[str, set] = {}
         self._tool_schemas: dict[str, dict[str, Any]] = {}
-        self._capability_version, self._ready_event = "", threading.Event()
+        self._ready_event = threading.Event()
         self._shutdown_event: Optional[asyncio.Event] = None  # created on bridge loop
         self._lifecycle_future = None  # concurrent.futures.Future
         self._setup_error: Optional[BaseException] = None
@@ -234,7 +213,7 @@ class _CuaDriverSession:
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
         from tools.computer_use import cua_backend as _cb
-        from tools.environments.local import _sanitize_subprocess_env
+        from terminal_backends.local import _sanitize_subprocess_env
 
         self._shutdown_event = asyncio.Event()  # built on the loop's own thread
         _t0 = _time.monotonic()
@@ -244,13 +223,18 @@ class _CuaDriverSession:
         self._startup_phase = "binary-check"
         try:
             driver_cmd = _driver.resolve_cua_driver_cmd()
-            if not driver_cmd:
+            sandbox_inv = _cb.sandbox_mcp_invocation()
+            if not driver_cmd and sandbox_inv is None:
                 raise RuntimeError(_driver.cua_driver_install_hint())
             self._startup_phase = "manifest-discovery"
             daemon = self._embedded_daemon
-            (command, args), child_env = (
-                (daemon.proxy_invocation(), daemon.child_env()) if daemon is not None
-                else (_driver._resolve_mcp_invocation(driver_cmd), _cb.cua_driver_child_env()))
+            if daemon is not None:
+                (command, args), child_env = daemon.proxy_invocation(), daemon.child_env()
+            elif sandbox_inv is not None:
+                (command, args), child_env = sandbox_inv
+            else:
+                assert driver_cmd is not None
+                (command, args), child_env = _driver._resolve_mcp_invocation(driver_cmd), _cb.cua_driver_child_env()
             _t_manifest = _time.monotonic()
             # Telemetry policy first (default: disabled), then strip Hermes secrets.
             params = StdioServerParameters(command=command, args=args, env=_sanitize_subprocess_env(child_env))
@@ -284,9 +268,9 @@ class _CuaDriverSession:
     # safe from the bridge-loop thread without taking self._lock (which stop() may hold while awaiting this
     # coro's future). See #55048 Bug 1.
     async def _populate_capabilities(self, session: Any) -> None:
-        """Cache per-tool capability sets, input schemas and capability_version from tools/list. Soft
+        """Cache per-tool capability sets and input schemas from tools/list. Soft
         prerequisite: on failure the map stays empty (capability False)."""
-        self._capabilities, self._tool_schemas, self._capability_version = {}, {}, ""
+        self._capabilities, self._tool_schemas = {}, {}
         try:
             tools_list = await session.list_tools()
             for tool in getattr(tools_list, "tools", []) or []:
@@ -297,10 +281,6 @@ class _CuaDriverSession:
                 self._capabilities[tool_name] = (
                     {c for c in caps if isinstance(c, str)} if isinstance(caps, list) else set())
                 self._tool_schemas[tool_name] = dict(schema) if isinstance(schema, dict) else {}
-            # capability_version is a sibling of `tools` in tools/list (NOT in initialize).
-            cv = _tool_field(tools_list, "capability_version")
-            if isinstance(cv, str):
-                self._capability_version = cv
         except Exception as e:
             logger.debug("cua-driver tools/list capability discovery failed: %s", e)
 
@@ -371,7 +351,10 @@ class _CuaDriverSession:
                 loop.call_soon_threadsafe(event.set)
 
     async def _call_tool_async(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        return _extract_tool_result(await self._session.call_tool(name, args))
+        session = self._session
+        if session is None:
+            raise RuntimeError("cua-driver session is not initialized")
+        return _extract_tool_result(await session.call_tool(name, args))
 
     # ── Capability detection ─────────────────────────────────────────
     # See #47072.
@@ -394,15 +377,32 @@ class _CuaDriverSession:
         properties = schema.get("properties") if isinstance(schema, dict) else None
         return isinstance(properties, dict) and property_name in properties
 
+    def supports_input_value(self, tool: str, property_name: str, value: Any) -> bool:
+        """Validate a value against the live property schema, never fetching remote refs.
+
+        jsonschema ships with MCP; missing/invalid schemas or an unavailable validator fail closed.
+        Property presence alone is insufficient for enums such as get_window_state.tree_format.
+        """
+        if not self.supports_input_property(tool, property_name):
+            return False
+        schema = self._tool_schemas[tool]
+        try:
+            from jsonschema.validators import validator_for
+            from referencing import Registry
+
+            validator = validator_for(schema)
+            validator.check_schema(schema)
+            return validator(schema, registry=Registry()).evolve(
+                schema=schema["properties"][property_name]).is_valid(value)
+        except Exception:
+            logger.debug("cua-driver input value schema validation failed for %s.%s", tool, property_name,
+                         exc_info=True)
+            return False
+
     @property
     def capabilities_discovered(self) -> bool:
         """tools/list populated the map; when False ``_has_tool`` is untrustworthy."""
         return bool(self._capabilities)
-
-    @property
-    def capability_version(self) -> str:
-        """Driver-advertised capability vocabulary version ("" on old builds)."""
-        return self._capability_version
 
     # ── Error classification (instance-patchable seams; result-shape checks live at module level) ──
     @staticmethod
@@ -447,7 +447,7 @@ class _CuaDriverSession:
                 except Exception as e:
                     logger.debug("cua-driver session cleanup before reconnect failed: %s", e)
                 self._started = False
-                self._capabilities, self._tool_schemas, self._capability_version = {}, {}, ""
+                self._capabilities, self._tool_schemas = {}, {}
                 self._start_lifecycle_locked()
                 self._started = True
             if clear_timeout_suspect:
@@ -459,31 +459,17 @@ class _CuaDriverSession:
         """Fallback transport: ``cua-driver call <tool> <json>`` subprocess. The MCP stdio bridge can persistently
         fail heavy calls (``get_window_state``) with EAGAIN while the plain CLI, on its own daemon socket, keeps
         working. Output is remapped to the ``_extract_tool_result`` shape. ``get_window_state`` routes its
-        screenshot to a file (``screenshot_out_file``) so the daemon returns a tiny JSON body, not the
-        multi-megabyte base64 blob that congests the socket; ``_cli_result`` reads it back. That file lives only in
-        a fresh proven RAM-only protected workspace, removed on success and failure alike. Without such a
-        workspace the fallback refuses: no system-temp or cache staging, and no heavy inline retry."""
-        if name != "get_window_state":
-            return self._run_cli(name, dict(args), timeout, None)
-        from tools.browser_media_custody import MediaCustodyError, protected_media_workspace
-
-        try:
-            with protected_media_workspace("cua-capture") as workspace:
-                shot_file = str(workspace / "window_state.png")
-                # Preserve the original transport's owner-only preallocated target,
-                # including when a privileged driver writes into it.
-                fd = os.open(shot_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                os.close(fd)
-                return self._run_cli(name, {**args, "screenshot_out_file": shot_file}, timeout, shot_file)
-        except MediaCustodyError as exc:
-            raise RuntimeError(f"cua-driver CLI fallback for {name} refused: {exc}") from exc
-
-    def _run_cli(self, name: str, call_args: dict[str, Any], timeout: float,
-                 shot_file: Optional[str]) -> dict[str, Any]:
-        """One ``cua-driver call`` through the selected native backend (embedded daemon socket when present)."""
+        screenshot to a temp file (``screenshot_out_file``) so the daemon returns a tiny JSON body, not the
+        multi-megabyte base64 blob that congests the socket; ``_cli_result`` reads it back."""
+        import tempfile as _tempfile
         from tools.computer_use import cua_backend as _cb
-        from tools.environments.local import _sanitize_subprocess_env
+        from terminal_backends.local import _sanitize_subprocess_env
 
+        call_args, shot_file = dict(args), None
+        if name == "get_window_state" and "screenshot_out_file" not in call_args:
+            fd, shot_file = _tempfile.mkstemp(prefix="cua_shot_", suffix=".png")
+            os.close(fd)
+            call_args["screenshot_out_file"] = shot_file
         driver_command = _driver.resolve_cua_driver_cmd()
         if not driver_command:
             raise RuntimeError(_driver.cua_driver_install_hint())
@@ -493,7 +479,12 @@ class _CuaDriverSession:
             driver_command, child_env = daemon.proxy_invocation()[0], daemon.child_env()
             socket_args = ["--socket", daemon.socket_path]
         cmd = [driver_command, "call", name, json.dumps(call_args), *socket_args]
-        return _cli_result(_cli_run_json(cmd, _sanitize_subprocess_env(child_env), name, timeout), shot_file)
+        try:
+            return _cli_result(_cli_run_json(cmd, _sanitize_subprocess_env(child_env), name, timeout), shot_file)
+        finally:
+            if shot_file and os.path.exists(shot_file):
+                with contextlib.suppress(OSError):
+                    os.remove(shot_file)
 
     def call_tool(self, name: str, args: dict[str, Any], timeout: float = 30.0) -> dict[str, Any]:
         if name not in self._LIFECYCLE_CALLS:

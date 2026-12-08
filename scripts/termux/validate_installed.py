@@ -99,10 +99,9 @@ def main() -> None:
             "PREFIX": str(prefix), "HOME": str(home), "HERMES_HOME": str(home / "state"),
             "PATH": str(prefix / "bin"), "TERM": "xterm-256color", "LANG": "C.UTF-8",
             "LD_LIBRARY_PATH": ":".join((
-                str(root / "tools/python" / prefix.relative_to("/") / "lib"),
                 str(root / "tools/node" / prefix.relative_to("/") / "lib"),
                 str(root / "tools/ffmpeg" / prefix.relative_to("/") / "lib"),
-                str(root / "runtime-libs/lib"), str(prefix / "lib"),
+                str(root / "runtime-libs/lib"),
             )),
             "HERMES_RUNTIME_DIR": str(root / "tools"),
             "PYTHONPATH": str(root / "app"),
@@ -111,12 +110,11 @@ def main() -> None:
         launcher = prefix / "bin/hermes"
         run([str(launcher), "--version"], env, home)
         run([str(launcher), "chat", "--help"], env, home)
-        run([str(prefix / "bin/hermes-acp"), "--check"], env, home)
         python = root / "venv/bin/python"
         run([
             str(python), "-c",
             "import ctypes, ssl, sqlite3, bz2, lzma, zlib, hashlib, readline; "
-            "import cli, run_agent, tui_runtime.server; "
+            "import cli, run_agent, tui_gateway.server; "
             "from hermes_cli.config import detect_install_method; "
             "assert detect_install_method() == 'apt'; "
             "print('CLI_AND_STDLIB_IMPORTS_OK')",

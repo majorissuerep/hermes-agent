@@ -107,6 +107,17 @@ def _resolve_dirty_from_git() -> bool:
     return status is not None and len(status) > 0
 
 
+def _require_commit_tag_pairing(commit_build: str | None, tag: str | None) -> None:
+    """A commit build carries no tag or only its own claim tag (commit.<stamp>-vX.Y.Z), and a commit
+    claim tag only ever stamps a commit build: the stamp says source commit-build either way, so
+    every updater refuses it."""
+    commit_tag = bool(tag) and update_channel.is_commit_tag(tag)
+    if commit_build and tag and not commit_tag:
+        raise ValueError("Commit builds cannot also select a release tag")
+    if commit_tag and not commit_build:
+        raise ValueError("A commit build tag requires HERMES_BUILD_COMMIT (the commit identity)")
+
+
 def build_stamp(
     *,
     update_mechanism: str,
@@ -120,7 +131,7 @@ def build_stamp(
     source: str = "local",
     distribution: str | None = None,
     runtime_dir: str | None = None,
-    payload: str = "bootstrap",
+    channel_request: dict | None = None,
 ) -> dict:
     """Build a stamp dict from explicit args, filling gaps from git/env.
 
@@ -145,13 +156,26 @@ def build_stamp(
         )
     # Only a caller-supplied commit may stand in for a missing release version.
     commit_admitted = commit is not None
+    if channel_request is not None:
+        from scripts.bundles.desktop_prepare import git, require_source, validate_channel_request
+        channel_request = validate_channel_request(channel_request)
+        if os.environ.get("HERMES_BUILD_COMMIT") or os.environ.get("HERMES_PAYLOAD_TAG"):
+            raise ValueError("channel request conflicts with commit-build or tag identity")
+        if os.environ.get("HERMES_DESKTOP_VARIANT") != "bundled" or update_mechanism not in {"electron-updater", "app-installer"}:
+            raise ValueError("channel builds require a bundled native update owner")
+        if _run_git("rev-parse", "HEAD", cwd=_REPO_ROOT) != channel_request["commit"] or commit not in (None, channel_request["commit"]):
+            raise ValueError("channel build identity does not match checkout HEAD")
+        require_source(_REPO_ROOT, channel_request["commit"])
+        commit, source, base_version = channel_request["commit"], "channel-build", channel_request["sourceVersion"]
+        dirty, distance = False, 0
+        commit_date = int(git(_REPO_ROOT, "log", "-1", "--format=%ct", "HEAD"))
+
     commit_build = os.environ.get("HERMES_BUILD_COMMIT")
+    _require_commit_tag_pairing(commit_build, os.environ.get("HERMES_PAYLOAD_TAG"))
     if commit_build:
         from scripts.releases.commit_build import require_commit
 
         require_commit(commit_build)
-        if os.environ.get("HERMES_PAYLOAD_TAG"):
-            raise ValueError("Commit builds cannot also select a release tag")
         if _resolve_commit_from_git() != commit_build or commit not in (None, commit_build):
             raise ValueError("Commit build identity does not match the checkout HEAD")
         commit, source, update_mechanism = commit_build, "commit-build", "external"
@@ -168,11 +192,11 @@ def build_stamp(
         source = "fallback"
 
     # Branch: explicit > CI env > git
-    if commit_build:
+    if commit_build or channel_request is not None:
         branch = None
     elif branch is None:
         branch = _resolve_branch_from_env()
-    if branch is None and not commit_build:
+    if branch is None and not commit_build and channel_request is None:
         branch = _resolve_branch_from_git()
 
     # Dirty: explicit > git
@@ -200,17 +224,41 @@ def build_stamp(
         elif dirty and distance is None:
             display_version = f"{display_version}+?"
 
-    if payload not in {"bootstrap", "runtime"}:
-        raise ValueError(f"unsupported terminal payload: {payload!r}")
+    # The desktop artifact kind, from the one build-time selector
+    # HERMES_DESKTOP_VARIANT. Every stamp carries it:
+    #   bootstrap — no runtime in the artifact; first launch bootstraps a
+    #               local install. The default (variable unset/empty; also
+    #               the value for non-desktop stamps, where it is inert).
+    #   bundled   — the agent runtime ships inside the artifact resources.
+    #   light     — NO runtime at all, remote connections only. A Python
+    #               process must never read a light stamp: the artifact
+    #               contains no Python (the stamp readers raise on it).
+    #   store     — a Store-submission build: the SAME bundled payload, but a
+    #               different MSIX packaging identity. Stamps as 'bundled'
+    #               so the bundled shape logic (shared userData, steward-
+    #               owned updates, no in-app updater) holds for it too.
+    #   runtime   — a self-contained CLI runtime with NO Electron app around
+    #               it (the Termux .deb). It is sealed like 'bundled' but
+    #               must not stamp as one: 'bundled' readers locate an
+    #               enclosing desktop app (bundled_app.resolve_bundle_layout)
+    #               and a tree without one is damage to them.
+    # Release artifacts pin a tag. Commit builds never enter an update channel.
+    variant = os.environ.get("HERMES_DESKTOP_VARIANT", "").strip()
+    if variant not in ("", "bootstrap", "bundled", "light", "store", "runtime"):
+        raise SystemExit(
+            f"write_install_stamp: unknown HERMES_DESKTOP_VARIANT {variant!r} "
+            "(expected unset, 'bootstrap', 'bundled', 'light', 'store', or 'runtime')"
+        )
+    payload = "bundled" if variant == "store" else (variant or "bootstrap")
     tag = os.environ.get("HERMES_PAYLOAD_TAG") or None
 
     _stable_tag = re.compile(r"^v(0|[1-9]\d{0,2})\.\d+\.\d+$")
-    if payload != "bootstrap" and not commit_build and not (
+    if payload != "bootstrap" and not commit_build and channel_request is None and not (
         tag and (_stable_tag.match(tag) or update_channel.is_canary_tag(tag))
     ):
         raise SystemExit(
-            f"write_install_stamp: payload={payload} requires "
-            f"HERMES_PAYLOAD_TAG=vX.Y.Z or vX.Y.Z+canary.YYYYMMDDTHHMMSSZ (got {tag!r})"
+            f"write_install_stamp: HERMES_DESKTOP_VARIANT={payload} requires "
+            f"HERMES_PAYLOAD_TAG=vX.Y.Z or canary.YYYYMMDDTHHMMSSZ-vX.Y.Z (got {tag!r})"
         )
 
     stamp = {
@@ -229,6 +277,9 @@ def build_stamp(
         "payload": payload,
         "tag": tag if payload != "bootstrap" else None,
     }
+    if channel_request is not None:
+        stamp["channelBuild"] = channel_request
+        stamp["displayVersion"] = f'{base_version} ({channel_request["channel"]} #{channel_request["sequence"]}, {commit[:7]})'
     if runtime_dir is not None:
         stamp["runtimeDir"] = runtime_dir
     return stamp
@@ -246,6 +297,7 @@ def write_stamp(output: str | Path, **kwargs) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Write install-stamp.json")
     parser.add_argument("--output", "-o", required=True, help="Output file path")
+    parser.add_argument("--channel-request", type=Path, help="Immutable admitted channel request JSON")
     parser.add_argument("--commit", default=None, help="Override commit SHA")
     parser.add_argument("--branch", default=None, help="Override branch name")
     parser.add_argument("--dirty", action="store_true", default=None, help="Mark as dirty")
@@ -256,7 +308,7 @@ def main() -> int:
     parser.add_argument("--source", default="local", help="Stamp source label")
     parser.add_argument(
         "--distribution",
-        choices=("docker", "nix", "apt-termux"),
+        choices=("docker", "nix", "desktop-app", "apt-termux"),
         help="Package distribution (the steward that replaces this tree)",
     )
     parser.add_argument(
@@ -275,7 +327,6 @@ def main() -> int:
         "payload passes '..' (the payload dir is the install root's "
         "parent). Omitted for source/docker/nix stamps.",
     )
-    parser.add_argument("--payload", choices=("bootstrap", "runtime"), default="bootstrap")
     args = parser.parse_args()
 
     stamp = write_stamp(
@@ -291,7 +342,7 @@ def main() -> int:
         source=args.source,
         distribution=args.distribution,
         runtime_dir=args.runtime_dir,
-        payload=args.payload,
+        channel_request=json.loads(args.channel_request.read_text(encoding="utf-8-sig")) if args.channel_request else None,
     )
 
     commit_short = stamp["commit"][:12]

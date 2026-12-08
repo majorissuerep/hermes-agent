@@ -1,0 +1,14 @@
+{
+  "build": "395a0c5af1",
+  "passphrase": "correct horse",
+  "session": "refactor billing",
+  "session_id": "20261208_011637_f647cb",
+  "memory": "deploys go through staging",
+  "credential": "sk-old-fork-home-credential",
+  "provider_port": 47811,
+  "settings_version": 52,
+  "browser_backend": "browser-use",
+  "retired_provider": "LiteLLM",
+  "retired_credential_env": "LITELLM_API_KEY",
+  "retired_credential": "sk-old-fork-litellm-credential"
+}

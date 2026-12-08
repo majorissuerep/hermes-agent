@@ -2,7 +2,6 @@
 profile-local stale-schedule catch-up counter marker."""
 from datetime import datetime, timedelta, timezone, UTC
 import logging
-from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +53,27 @@ def completed_occurrence(job, instant):
     except Exception:
         logger.warning("Cannot check completed occurrence for job %s", job['id'], exc_info=True)
         return False
+
+
+def redelivered_occurrence_taken(job, occurrence, current_instant):
+    """Whether *occurrence*, the slot an external fire names (NAS sends the ``fire_at`` it was
+    armed for), is a past slot a run already took: it completed, or it is still in flight. A
+    redelivery (the hosted caller timed out while the first delivery waited on a busy ledger, then
+    retried) would otherwise claim as an off-tick fire once the first run cleared its claim, and
+    run the job twice. In flight is read off the ledger, not the fire claim, because completion
+    clears the claim before the ledger row turns ``completed``. Failed, unknown and cancelled
+    attempts stay eligible, as for :func:`completed_occurrence`. Raises when the ledger cannot be
+    read, so the transport answers a retryable error instead of running twice."""
+    from cron.executions import _transaction
+
+    instant = scheduled_instant(occurrence)
+    if instant is None or instant == current_instant:
+        return False  # no identity, or the job's own current slot (the claim checks that one)
+    with _transaction() as conn:
+        in_flight = conn.execute(
+            "SELECT 1 FROM executions WHERE job_id=? AND scheduled_instant=? "
+            "AND status IN ('claimed','running') LIMIT 1", (str(job['id']), instant)).fetchone()
+    return in_flight is not None or completed_occurrence(job, instant)
 
 
 # --- Pending slot: the occurrence a tick took off the schedule but has not yet claimed ---
@@ -120,20 +140,3 @@ def record_catch_up_occurrence() -> None:
     from cron.jobs import _write_marker
 
     _write_marker("catch_up_occurrences", str(get_catch_up_occurrence_count() + 1), ".count_")
-
-
-def _claim_owner_is_dead(claim: dict[str, Any]) -> bool:
-    """True when the claim's ``by`` names a process on THIS host that provably no longer exists.
-    ``_machine_id()`` stamps ``host:pid[:token]``; a foreign host, an explicit HERMES_MACHINE_ID,
-    or any liveness-probe failure returns False (fail safe: only a proven death shortens the TTL)."""
-    parts = str(claim.get("by") or "").split(":")
-    if len(parts) < 2 or not parts[1].isdigit():
-        return False
-    try:
-        import socket
-        if parts[0] != socket.gethostname():
-            return False
-        from hermes_platform.processes import pid_exists
-        return not pid_exists(int(parts[1]))
-    except Exception:
-        return False

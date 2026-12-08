@@ -16,6 +16,7 @@ import ctypes
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -29,16 +30,13 @@ import hermes_yaml as yaml
 from tests.fakes.providers.anthropic_messages import MODEL_ID, AnthropicMessagesServer, Response, Responder
 from tests.fakes.providers.oauth_token_server import TLSInterceptProxy, make_test_ca
 
-from tests.e2e.vault_home import connect_state, run_unlocked, prepare_fixture_runtime
-from hermes_security import io as state_io
-
 REPO_ROOT = Path(__file__).resolve().parents[4]
 TAG_VAR = "ANTHROPIC_E2E_TAG"
 VENDOR_HOST = "api.anthropic.com"
 TURN_TIMEOUT = 180.0
 
 _SECRET_ENV_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_ACCESS_KEY")
-_PASSTHROUGH_ENV = frozenset({"PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ", "HERMES_DISABLE_LAZY_INSTALLS"})
+_PASSTHROUGH_ENV = frozenset({"PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ"})
 
 
 @dataclass
@@ -67,23 +65,23 @@ class Rig:
             "PYTHONUNBUFFERED": "1", "NO_COLOR": "1", "TERM": "dumb", TAG_VAR: self.tag,
             "HTTPS_PROXY": self.proxy.url, "https_proxy": self.proxy.url,
             "NO_PROXY": loopback, "no_proxy": loopback, "SSL_CERT_FILE": str(self.ca_pem),
-            # The child's state database is the synthetic fixture's database.
+            # The child's ~/.hermes/state.db IS the tmp home's db (see parity/_helpers.py).
             "HERMES_STATE_DB_GUARD_BYPASS": "1",
         })
         env.update(extra or {})
         return env
 
     def config(self) -> dict[str, Any]:
-        return yaml.safe_load(state_io.read_text(self.hermes_home / "config.yaml", purpose="config"))
+        return yaml.safe_load((self.hermes_home / "config.yaml").read_text(encoding="utf-8"))
 
     def update_config(self, mutate: Callable[[dict[str, Any]], None]) -> None:
         cfg = self.config()
         mutate(cfg)
-        state_io.write_text(self.hermes_home / "config.yaml", yaml.safe_dump(cfg, sort_keys=False), purpose="config")
+        (self.hermes_home / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 
     def run(self, *args: str, timeout: float = TURN_TIMEOUT, extra_env: dict[str, str] | None = None,
             ) -> subprocess.CompletedProcess:
-        return run_unlocked(hermes_argv(*args), cwd=self.project, env=self.env(extra_env), capture_output=True,
+        return subprocess.run(hermes_argv(*args), cwd=self.project, env=self.env(extra_env), capture_output=True,
                               text=True, timeout=timeout, stdin=subprocess.DEVNULL, check=False)
 
     def stop(self) -> None:
@@ -96,13 +94,12 @@ class Rig:
         log = self.hermes_home / "logs" / "agent.log"
         if not log.exists():
             return "<no agent.log>"
-        from hermes_security import frames
-        lines = b"".join(frames.read_frames(log, purpose="log")).decode("utf-8", errors="replace").splitlines()
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
         return "\n".join(ln for ln in lines if pattern.lower() in ln.lower())[-chars:]
 
     # persisted state ------------------------------------------------------------
-    def _db(self) -> Any:
-        return connect_state(self.hermes_home / "state.db")
+    def _db(self) -> sqlite3.Connection:
+        return sqlite3.connect(f"file:{self.hermes_home / 'state.db'}?mode=ro", uri=True)
 
     def session_ids(self) -> list[str]:
         with self._db() as db:
@@ -110,6 +107,7 @@ class Rig:
 
     def messages(self, session_id: str) -> list[dict[str, Any]]:
         with self._db() as db:
+            db.row_factory = sqlite3.Row
             return [dict(r) for r in db.execute(
                 "select * from messages where session_id = ? order by id", (session_id,))]
 
@@ -157,7 +155,6 @@ def start_rig(root: Path, script: list[Response] | Responder, *, config: dict[st
         cfg[key] = {**cfg.get(key, {}), **value} if isinstance(value, dict) else value
     (rig.hermes_home / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
     (rig.hermes_home / ".env").write_text("ANTHROPIC_API_KEY=sk-ant-api03-e2e-fake-key\n", encoding="utf-8")
-    prepare_fixture_runtime(rig.hermes_home, REPO_ROOT, extras=("all", "anthropic"))
     return rig
 
 

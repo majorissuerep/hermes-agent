@@ -50,8 +50,6 @@ class TestNousTokenHasBillingScope:
 @pytest.fixture
 def _stub_persist(monkeypatch):
     """Neutralize the persistence side-effects so step-up tests are pure."""
-    from tests.hermes_cli.anon_portal import install_optional_portal_provider
-    install_optional_portal_provider(monkeypatch)
     monkeypatch.setattr(auth, "_auth_store_lock", lambda: _NullCtx())
     monkeypatch.setattr(auth, "_load_auth_store", dict)
     monkeypatch.setattr(auth, "_save_provider_state", lambda *a, **kw: None)
@@ -94,10 +92,24 @@ def test_step_up_requests_billing_scope_and_reuses_prior_urls(monkeypatch, _stub
     granted = step_up_nous_billing_scope()
     assert granted is True
     # Requests the granted inference scope plus billing access.
-    assert captured["scope"] == "inference:invoke billing:manage"
+    assert captured["scope"] == "inference:invoke billing:manage cloud_agents:manage"
     # Reuses the prior credential's deployment URLs (so a preview stays a preview).
     assert captured["portal_base_url"] == "https://preview.example.com"
     assert captured["client_id"] == "hermes-cli"
+
+
+def test_step_up_drops_the_billing_token_cache(monkeypatch, _stub_persist):
+    """The refused action is replayed right after the grant; a still-cached pre-grant token would 403 again
+    (desktop showed "Remote Spending needs approval" straight after approving)."""
+    from hermes_cli import nous_billing
+    monkeypatch.setattr(auth, "get_provider_auth_state", lambda p: {"scope": "inference:invoke"})
+    fake_login = lambda **kw: {"scope": "inference:invoke billing:manage", "access_token": "new"}
+    monkeypatch.setattr(auth, "_nous_device_code_login", fake_login)
+    monkeypatch.setattr(auth_nous, "_nous_device_code_login", fake_login)
+    nous_billing._token_cache["home"] = (0.0, "old-unscoped", "https://portal")
+
+    assert step_up_nous_billing_scope() is True
+    assert nous_billing._token_cache == {}
 
 
 # ---------------------------------------------------------------------------
@@ -110,8 +122,6 @@ def test_step_up_requests_billing_scope_and_reuses_prior_urls(monkeypatch, _stub
 def test_device_login_fires_on_verification_before_polling(monkeypatch):
     """on_verification(url, code) must fire BEFORE _poll_for_token (so the TUI
     can render the link while the flow blocks waiting for approval)."""
-    from tests.hermes_cli.anon_portal import install_optional_portal_provider
-    install_optional_portal_provider(monkeypatch)
     order: list[str] = []
 
     monkeypatch.setattr(

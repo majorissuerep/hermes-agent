@@ -17,17 +17,11 @@ from pathlib import Path
 
 import pytest
 
-from hermes_cli._subprocess_compat import noninteractive_git_env
-
 
 def _git(cwd, *args, check=True):
-    result = subprocess.run(
-        ["git", *args], check=False, cwd=str(cwd), capture_output=True, encoding="utf-8",
-        stdin=subprocess.DEVNULL, env=noninteractive_git_env(),
+    return subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True, check=check
     )
-    if check:
-        assert result.returncode == 0, result.stderr
-    return result
 
 
 @pytest.fixture
@@ -37,9 +31,7 @@ def repo(tmp_path):
     _git(root, "init", "-q", "-b", "main")
     _git(root, "config", "user.email", "t@t")
     _git(root, "config", "user.name", "t")
-    _git(root, "config", "gc.auto", "0")
-    _git(root, "config", "maintenance.auto", "false")
-    (root / "f.txt").write_text("x\n", encoding="utf-8")
+    (root / "f.txt").write_text("x\n")
     _git(root, "add", "-A")
     _git(root, "commit", "-qm", "init")
     return root
@@ -106,15 +98,14 @@ class TestMaintainPackHealth:
         pack_dir = repo / ".git" / "objects" / "pack"
         pack_dir.mkdir(parents=True, exist_ok=True)
         for i in range(n):
-            (repo / f"p{i}.txt").write_text(f"{i}\n", encoding="utf-8")
+            (repo / f"p{i}.txt").write_text(f"{i}\n")
             _git(repo, "add", "-A")
             _git(repo, "commit", "-qm", f"c{i}")
             sha = _git(repo, "rev-parse", "HEAD^{commit}").stdout.strip()
             # One pack per commit object: pipe the sha into pack-objects.
             subprocess.run(
                 ["git", "pack-objects", "-q", str(pack_dir / f"tpack{i}")],
-                input=f"{sha}\n", cwd=str(repo), capture_output=True, encoding="utf-8", check=True,
-                env=noninteractive_git_env(),
+                input=f"{sha}\n", cwd=str(repo), capture_output=True, text=True, check=True,
             )
         return self._pack_count(repo)
 
@@ -152,15 +143,51 @@ class TestMaintainPackHealth:
 
         _maintain_pack_health(str(tmp_path / "not-a-repo"))  # must not raise
 
+    def test_pass_refreshes_a_stale_graph_in_a_treeless_clone_without_fetching(self, tmp_path):
+        """A graph that stopped covering HEAD makes every ``git tag --merged HEAD`` walk the gap. In a
+        partial clone over a Bloom graph, a write that recomputes changed paths lazy-fetches the tree
+        of every new commit (#127711): the refresh must write the graph and download nothing. Run from
+        a linked worktree, whose ``.git`` is a file: the object store is the clone's."""
+        import os
+        import time
 
-@pytest.fixture
-def owned_repack_descendants():
-    from tests.e2e.core.upgrade import _process_reaper
-    _process_reaper.adopt_orphans()
-    try:
-        yield _process_reaper
-    finally:
-        _process_reaper.release_orphans()
+        from hermes_cli import worktree_ops
+
+        src = tmp_path / "src"
+        src.mkdir()
+        _git(src, "init", "-q")
+        _git(src, "config", "uploadpack.allowFilter", "true")
+
+        def commits(start, n):
+            for i in range(start, start + n):
+                (src / f"d{i % 3}").mkdir(exist_ok=True)
+                (src / f"d{i % 3}" / f"f{i}").write_text(f"{i}\n")
+                _git(src, "add", "-A")
+                _git(src, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "maintenance.auto=false",
+                     "-c", "gc.auto=0", "commit", "-qm", f"c{i}")
+
+        commits(0, 8)
+        clone = tmp_path / "clone"
+        _git(tmp_path, "clone", "-q", "--filter=tree:0", "--no-checkout", src.as_uri(), str(clone))
+        _git(clone, "commit-graph", "write", "--reachable", "--split", "--changed-paths", "--no-progress")
+        commits(8, 8)
+        _git(clone, "-c", "fetch.writeCommitGraph=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+             "fetch", "-q", "origin")
+        _git(clone, "update-ref", "HEAD", "FETCH_HEAD")
+        info = clone / ".git" / "objects" / "info"
+        old = time.time() - 3 * 86400
+        for graph in (info / "commit-graphs").iterdir():
+            os.utime(graph, (old, old))
+        linked = tmp_path / "linked"
+        _git(clone, "worktree", "add", "-q", "--no-checkout", "--detach", str(linked), "HEAD")
+        packs = sorted((clone / ".git" / "objects" / "pack").glob("*.pack"))
+
+        worktree_ops._maintain_pack_health(str(linked))
+
+        assert (info / "commit-graphs" / "commit-graph-chain").stat().st_mtime > time.time() - 300
+        assert (clone / ".git" / "hermes-commit-graph.fresh").is_file()
+        assert sorted((clone / ".git" / "objects" / "pack").glob("*.pack")) == packs, "the write lazy-fetched"
+        _git(clone, "commit-graph", "verify")
 
 
 class TestRepackStampede:
@@ -184,9 +211,9 @@ class TestRepackStampede:
         assert len(runs) == 2
 
     @pytest.mark.platforms("linux")
-    def test_timeout_kills_the_whole_repack_tree(self, tmp_path, monkeypatch, owned_repack_descendants):
+    def test_timeout_kills_the_whole_repack_tree(self, tmp_path, monkeypatch):
         import os
-        from tests.waiting import wait_until
+        import time
 
         from hermes_cli import worktree_ops
 
@@ -195,25 +222,18 @@ class TestRepackStampede:
         shim_dir.mkdir()
         pidfile = tmp_path / "grandchild.pid"
         shim = shim_dir / "git"
-        shim.write_text(
-            f"#!/bin/sh\nsleep 300 &\necho $! > {pidfile}\nwait\n", encoding="utf-8"
-        )
+        shim.write_text(f"#!/bin/sh\nsleep 300 &\necho $! > {pidfile}\nwait\n")
         shim.chmod(0o755)
         monkeypatch.setenv("PATH", f"{shim_dir}{os.pathsep}{os.environ['PATH']}")
         monkeypatch.setattr(worktree_ops, "_REPACK_TIMEOUT", 1)
 
         worktree_ops._run_bounded_repack(str(tmp_path))
 
-        grandchild = int(pidfile.read_text(encoding="utf-8").strip())
-        def reaped():
-            try:
-                waited, _status = os.waitpid(grandchild, os.WNOHANG)
-            except ChildProcessError:
-                return not Path(f"/proc/{grandchild}").exists()
-            return waited == grandchild
-
-        try:
-            wait_until(reaped, timeout=5, what="owned pack-objects descendant killed and reaped")
-        finally:
-            if started := owned_repack_descendants.start_time(grandchild):
-                owned_repack_descendants.kill_identified({(grandchild, started): "owned repack fixture child"})
+        grandchild = int(pidfile.read_text().strip())
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if not Path(f"/proc/{grandchild}").exists():
+                return
+            time.sleep(0.05)
+        subprocess.run(["kill", "-9", str(grandchild)], check=False)
+        pytest.fail("pack-objects stand-in survived the repack timeout")

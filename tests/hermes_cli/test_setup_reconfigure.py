@@ -61,9 +61,9 @@ def _enter_existing_install_patches(stack, **extra):
         ("hermes_cli.setup.load_config", {"return_value": {}}),
         ("hermes_cli.setup.save_config", {}),
         ("hermes_cli.setup.get_env_value", {"return_value": None}),
-        ("hermes_cli.auth.get_active_provider", {"return_value": "openai-codex"}),
+        ("hermes_cli.auth.get_active_provider", {"return_value": "openrouter"}),
         ("hermes_cli.setup._print_setup_summary", {}),
-        ("hermes_cli.setup._offer_openclaw_migration", {"return_value": False}),
+        ("hermes_cli.setup.offer_agent_import", {"return_value": ""}),
     ]:
         stack.enter_context(patch(target, **kwargs))
 
@@ -83,7 +83,7 @@ def _enter_fresh_install_patches(stack, **extra):
         ("hermes_cli.setup.save_config", {}),
         ("hermes_cli.auth.get_active_provider", {"return_value": None}),
         ("hermes_cli.setup.get_env_value", {"return_value": None}),
-        ("hermes_cli.setup._offer_openclaw_migration", {"return_value": False}),
+        ("hermes_cli.setup.offer_agent_import", {"return_value": ""}),
     ]:
         stack.enter_context(patch(target, **kwargs))
 
@@ -112,6 +112,7 @@ class TestExistingInstallDefault:
                 model="hermes_cli.setup.setup_model_provider",
                 terminal="hermes_cli.setup.setup_terminal_backend",
                 agent="hermes_cli.setup.setup_agent_settings",
+                gateway="hermes_cli.setup.setup_gateway",
                 tools="hermes_cli.setup.setup_tools",
             )
             from hermes_cli.setup import run_setup_wizard
@@ -121,11 +122,12 @@ class TestExistingInstallDefault:
         m["prompt_choice"].assert_not_called()
         # Quick-setup path NOT taken.
         m["quick"].assert_not_called()
-        # Model/terminal/tools run; agent settings are no longer
+        # Model/terminal/gateway/tools run; agent settings are no longer
         # prompted on existing installs (they keep their tuned values).
         m["model"].assert_called_once()
         m["terminal"].assert_called_once()
         m["agent"].assert_not_called()
+        m["gateway"].assert_called_once()
         m["tools"].assert_called_once()
 
 
@@ -142,6 +144,7 @@ class TestQuickFlag:
                 model="hermes_cli.setup.setup_model_provider",
                 terminal="hermes_cli.setup.setup_terminal_backend",
                 agent="hermes_cli.setup.setup_agent_settings",
+                gateway="hermes_cli.setup.setup_gateway",
                 tools="hermes_cli.setup.setup_tools",
             )
             from hermes_cli.setup import run_setup_wizard
@@ -159,6 +162,7 @@ class TestQuickFlag:
         m["model"].assert_not_called()
         m["terminal"].assert_not_called()
         m["agent"].assert_not_called()
+        m["gateway"].assert_not_called()
         m["tools"].assert_not_called()
 
 
@@ -172,19 +176,23 @@ class TestFreshInstall:
         with ExitStack() as stack:
             m = _enter_fresh_install_patches(
                 stack,
+                rows=("hermes_cli.setup_quick.first_run_power_rows",
+                      {"return_value": [("portal", "Sign in"), ("own", "Own key")]}),
                 prompt=("hermes_cli.setup.prompt_choice", {"return_value": 0}),
-                first="hermes_cli.setup._run_full_setup",
+                first="hermes_cli.setup_quick._run_first_time_quick_setup",
             )
             from hermes_cli.setup import run_setup_wizard
             from hermes_cli import setup as setup_mod
 
             section_indexes = []
-            m["first"].side_effect = lambda *_args, **_kw: section_indexes.append("provider setup")
+            m["first"].side_effect = lambda *_args: section_indexes.append(
+                setup_mod._SETUP_NAVIGATION.get().section_index
+            )
             run_setup_wizard(args)
 
         m["prompt"].assert_called_once()
         m["first"].assert_called_once()
-        assert section_indexes == ["provider setup"]
+        assert section_indexes == [0]
 
     def test_blank_slate_runs_inside_navigation_step(self, fresh_install):
         args = _make_setup_args()
@@ -192,7 +200,9 @@ class TestFreshInstall:
         with ExitStack() as stack:
             m = _enter_fresh_install_patches(
                 stack,
-                prompt=("hermes_cli.setup.prompt_choice", {"return_value": 1}),
+                rows=("hermes_cli.setup_quick.first_run_power_rows",
+                      {"return_value": [("portal", "Sign in"), ("own", "Own key")]}),
+                prompt=("hermes_cli.setup.prompt_choice", {"return_value": 3}),  # Blank Slate, after Full
                 blank="hermes_cli.setup_quick._run_blank_slate_setup",
             )
             from hermes_cli import setup as setup_mod

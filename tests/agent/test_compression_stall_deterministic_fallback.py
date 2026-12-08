@@ -12,12 +12,10 @@ logged as a recovery (#112387 review caveat).
 
 from __future__ import annotations
 
-from concurrent.futures import Future
 import os
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -26,7 +24,8 @@ import agent.conversation_compression as cc
 from agent.auxiliary_client import AuxiliaryExplicitCancellation
 from agent.context_compressor import SUMMARY_PREFIX, pin_summary_route
 from agent.conversation_compression import CompressionCommitFence, run_compress_context_with_progress_timeout
-from hermes_state import SessionDB
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 CHAIN_ENTRY = {
     "provider": "custom", "model": "backup-summarizer", "base_url": "https://fallback.invalid/v1",
@@ -35,15 +34,15 @@ CHAIN_ENTRY = {
 
 
 def _make_agent(tmp_path, tag):
-    db = SessionDB(db_path=Path(tmp_path) / f"state-{tag}.db")
+    db = storage_handle(Path(tmp_path) / f"home-{tag}")
     session_id = f"STALL_DETERMINISTIC_{tag}"
-    db.create_session(session_id, source="cli")
+    seed_session(db, session_id, "cli")
     with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
         from run_agent import AIAgent
 
         agent = AIAgent(
             api_key="test-key", base_url="https://openrouter.ai/api/v1", model="test/model", quiet_mode=True,
-            session_db=db, session_id=session_id, skip_context_files=True, skip_memory=True,
+            persistence=db, session_id=session_id, skip_context_files=True, skip_memory=True,
         )
     agent._compression_feasibility_checked = True
     agent.compression_in_place = True
@@ -59,12 +58,10 @@ def _transcript():
     ]
 
 
-def _stalling_call_llm(compressor, calls, *, fail_when_pinned=False, entered=None):
+def _stalling_call_llm(compressor, calls, *, fail_when_pinned=False):
     """Summary call that never streams: hangs until the host cancels the fence, like a held-open socket."""
     def _call(**kwargs):
         calls.append(kwargs.get("provider") or "primary")
-        if entered is not None:
-            entered.set()
         if fail_when_pinned and "provider" in kwargs:
             raise RuntimeError("fallback route exploded")
         cancelled = getattr(compressor, "_compression_cancelled_check", None)
@@ -125,7 +122,7 @@ def test_second_consecutive_stall_commits_the_deterministic_fallback_summary(tmp
         # that makes escalation harder (e.g. a threshold of 3) from satisfying itself.
         compressor._consecutive_timeout_failures = 1
         compressor._summary_failure_cooldown_until = 0.0
-        compressor._session_db.clear_compression_failure_cooldown(compressor._session_id)
+        compressor._session_db.messages.clear_compression_cooldown(compressor._session_id)
         calls.clear()
         second, _ = agent._compress_context(live, "sys", approx_tokens=50_000)
 
@@ -184,7 +181,7 @@ def test_fence_level_retry_ladder_is_unchanged_without_a_prior_timeout():
         release.set()
 
 
-def test_deadline_observed_by_worker_still_runs_first_stall_fallback(monkeypatch):
+def test_deadline_observed_by_worker_still_runs_first_stall_fallback():
     """A cooperative worker can return its no-op result at the same deadline the host is waiting on.
     That settled result must not win the race and bypass the deterministic over-window fallback."""
     original = [{"role": "user", "content": "keep-me"}]
@@ -192,29 +189,11 @@ def test_deadline_observed_by_worker_still_runs_first_stall_fallback(monkeypatch
     attempts = []
     timeout_causes = []
     timeout_callbacks = []
-    clock = [0.0]
-
-    class SettledExecutor:
-        def submit(self, function, *args):
-            future = Future()
-            try:
-                future.set_result(function(*args))
-            except BaseException as exc:
-                future.set_exception(exc)
-            return future
-
-    # This case targets the settled-at-deadline branch. A real 50ms retry budget
-    # also charged thread scheduling, so loaded runners could expire before its
-    # fallback began. Keep the real fences and retry ladder; settle each worker
-    # inline and advance only the primary's logical clock to its exact deadline.
-    # Adjacent tests exercise real worker/commit concurrency separately.
-    monkeypatch.setattr(cc, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr(cc, "_get_compress_timeout_executor", lambda: SettledExecutor())
 
     def primary_worker(fence: CompressionCommitFence):
         attempts.append("primary")
-        clock[0] = fence.deadline_monotonic
-        assert fence.deadline_exceeded
+        while not fence.deadline_exceeded:
+            time.sleep(0.001)
         return original, "unchanged"
 
     def fallback_worker(_fence: CompressionCommitFence):
@@ -304,10 +283,7 @@ def test_admitted_unchanged_commit_at_deadline_retries_without_overlap():
     assert timeout_callbacks == []
 
 
-@pytest.mark.parametrize("settled_at_deadline", [False, True])
-def test_over_window_request_commits_the_deterministic_fallback_on_the_first_stall(
-    tmp_path, fast_timeouts, settled_at_deadline,
-):
+def test_over_window_request_commits_the_deterministic_fallback_on_the_first_stall(tmp_path, fast_timeouts):
     """A request above the model's context window cannot be sent unchanged, so waiting for a SECOND stall
     (which on the messaging gateway never comes — the first one auto-reset the session) is a dead end:
     the deterministic rung runs on the first stall and the transcript is committed (#114594)."""
@@ -316,24 +292,7 @@ def test_over_window_request_commits_the_deterministic_fallback_on_the_first_sta
     compressor.context_length = 64_000
     calls = []
     live = _transcript()
-    entered = threading.Event()
-    real_await = cc._await_worker_within_budget
-    primary = True
-
-    def await_dispatched_summary(future, fence, **kwargs):
-        nonlocal primary
-        if not primary:
-            return real_await(future, fence, **kwargs)
-        primary = False
-        assert entered.wait(timeout=10), "primary summary never dispatched"
-        # Exercise both deadline observations after cooperative teardown. Orphan
-        # lease retention is tested separately; scheduler speed is not this contract.
-        fence._deadline = time.monotonic() - 1
-        result = future.result(timeout=10)
-        return settled_at_deadline, result if settled_at_deadline else None
-
-    with patch("agent.context_compressor.call_llm", side_effect=_stalling_call_llm(compressor, calls, entered=entered)), \
-            patch.object(cc, "_await_worker_within_budget", side_effect=await_dispatched_summary), \
+    with patch("agent.context_compressor.call_llm", side_effect=_stalling_call_llm(compressor, calls)), \
             patch("agent.auxiliary_client._get_auxiliary_task_config", return_value={"fallback_chain": []}):
         out, _ = agent._compress_context(live, "sys", approx_tokens=70_000)
 

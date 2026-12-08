@@ -7,6 +7,8 @@ discovering profile's registry overlay, so another profile's job sees the name b
 
 from __future__ import annotations
 
+from tools.mcp.models import get_runtime_store as _get_mcp_runtime_store
+_mcp_store = _get_mcp_runtime_store()
 import asyncio
 import json
 from pathlib import Path
@@ -14,17 +16,43 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import cron.jobs as cron_jobs
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def _run_owned_job(job, tmp_path):
-    """Run the actual local agent execution path."""
-    from cron.scheduler import run_job
-    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-    token = set_hermes_home_override(tmp_path)
-    try:
-        return run_job(job)
-    finally:
-        reset_hermes_home_override(token)
+    """Run through the production owner bridge: cron turns execute inside the gateway owner."""
+    from gateway.session_contract import SessionRef
+    from gateway.session_cron import current_execution, execute
+    from tests.fixtures.storage_seed import seed_session
+
+    ref = SessionRef("test-profile", "cron-owner-session")
+    admission_id = "cron-owner-admission"
+    request_id = "cron-owner-request"
+    persistence = storage_handle(tmp_path)
+    seed_session(persistence, ref.session_id, "cron")
+    authority = SimpleNamespace(
+        persistence=persistence,
+        sessions={ref.session_id: SimpleNamespace(source=SimpleNamespace(user_id="cron-owner"))},
+        pending_results={},
+    )
+    row = {"admission_id": admission_id, "request_id": request_id,
+           "principal_id": "cron-owner", "owner_epoch": 1, "generation": 1, "payload": {"text": ""}}
+    policy = SimpleNamespace(request_json=json.dumps({
+        "cron_job": job, "extra_prompt": None, "request_id": request_id}))
+
+    async def run():
+        previous = current_execution()
+        try:
+            await execute(authority, ref, row, policy)
+        except RuntimeError as exc:
+            saved = authority.pending_results.get(admission_id)
+            if saved is None:
+                raise
+            assert str(exc) == saved["result"]["cron_result"][3]
+        assert current_execution() is previous
+        return tuple(authority.pending_results[admission_id]["result"]["cron_result"])
+
+    return asyncio.run(run())
 
 _RUNTIME = {"api_key": "k", "base_url": "https://example.invalid/v1", "provider": "openrouter",
             "api_mode": "chat_completions"}
@@ -43,9 +71,10 @@ def _run(job, tmp_path):
         "model:\n  default: test-model\nmcp_servers:\n  notion:\n    url: https://mcp.invalid\n", encoding="utf-8")
     with patch("run_agent.AIAgent") as agent_cls, \
          patch("cron.scheduler._hermes_home", tmp_path), \
+         patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
          patch("hermes_cli.env_loader.load_hermes_dotenv"), \
          patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-         patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]), \
+         patch("tools.mcp.manager.discover_mcp_tools", return_value=[]), \
          patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value=dict(_RUNTIME)):
         agent_cls.return_value.run_conversation.return_value = {"final_response": "ok"}
         with cron_jobs.use_cron_store(tmp_path):
@@ -103,24 +132,19 @@ def _park_notion(home, *, ever_connected: bool, park_reason=None):
     ``park_reason`` is what ``_park`` recorded (permanent-error parks are not recovering).
     The connection is keyed the way the owner bridge resolves it: cron turns run inside
     ``_profile_runtime_scope(home)``, so the served profile's overlay owns the key."""
-    import tools.mcp_tool as core
-    from tools.mcp_tool_scope import _resolve_server_key
+    import tools.mcp.connection as core
+    from tools.mcp.models import _resolve_server_key
     from tools.registry import registry
-    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from gateway.run import _profile_runtime_scope
 
     server = core.MCPServerTask("notion")
     server._ever_connected = ever_connected
     server._park_reason = park_reason
     registry.register_toolset_alias("notion", "mcp-notion")
-    token = set_hermes_home_override(Path(home).resolve())
-    try:
-        from cron.scheduler import _fire_secret_scope
-        with _fire_secret_scope():
-            key = _resolve_server_key("notion")
-    finally:
-        reset_hermes_home_override(token)
-    core._servers[key] = server
-    return lambda: core._servers.pop(key, None)
+    with _profile_runtime_scope(Path(home).resolve()):
+        key = _resolve_server_key("notion")
+    _mcp_store.servers[key] = server
+    return lambda: _mcp_store.servers.pop(key, None)
 
 def test_requested_mcp_server_reconnecting_runs_without_its_tools(tmp_path):
     """A server that connected in this process and is parked/self-probing after a network blip

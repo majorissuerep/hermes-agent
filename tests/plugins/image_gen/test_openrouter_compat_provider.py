@@ -8,8 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-_RUNTIME = "tools.openrouter_client.resolve_credentials"
-_PORTAL_RUNTIME = "hermes_cli.runtime_provider.resolve_runtime_provider"
+_RUNTIME = "hermes_cli.runtime_provider.resolve_runtime_provider"
 _PNG_DATA_URI = "data:image/png;base64,dGVzdC1pbWFnZS1kYXRh"  # "test-image-data"
 
 
@@ -22,9 +21,7 @@ def _runtime_ok(**over):
         "source": "env",
     }
     base.update(over)
-    if base["provider"] == "nous":
-        return base
-    return base["api_key"], base["base_url"]
+    return base
 
 
 def _mock_chat_response(images):
@@ -369,7 +366,7 @@ class TestGenerate:
         nous_runtime = _runtime_ok(
             provider="nous", base_url="https://inference.nousresearch.com/v1", api_key="nous-tok"
         )
-        with patch(_PORTAL_RUNTIME, return_value=nous_runtime), \
+        with patch(_RUNTIME, return_value=nous_runtime), \
              patch("requests.post", return_value=_mock_chat_response([_PNG_DATA_URI])) as mock_post, \
              patch("plugins.image_gen.openrouter.save_b64_image", return_value=Path("/tmp/x.png")):
             from plugins.image_gen.openrouter import _build_providers
@@ -562,7 +559,7 @@ class TestImageApiSurface:
         nous_runtime = _runtime_ok(
             provider="nous", base_url="https://inference.nousresearch.com/v1", api_key="nous-tok"
         )
-        with patch(_PORTAL_RUNTIME, return_value=nous_runtime), \
+        with patch(_RUNTIME, return_value=nous_runtime), \
              patch("requests.post", return_value=_mock_chat_response([_PNG_DATA_URI])) as mock_post, \
              patch("plugins.image_gen.openrouter.save_b64_image", return_value=Path("/tmp/x.png")):
             nous = {p.name: p for p in _build_providers()}["nous"]
@@ -614,6 +611,27 @@ class TestImageApiSurface:
         )
         assert payload["n"] == 6
         assert any("cap of 6" in n for n in notes)
+
+    def test_grok_imagine_2_knobs_follow_its_catalog_entry(self):
+        """``GET /images/models`` gives x-ai/grok-imagine-image-2.0 quality low|medium, 1K/2K and
+        the exotic ratios; anything else would be silently ignored upstream."""
+        from plugins.image_gen.openrouter import _build_image_api_payload
+
+        payload, notes = _build_image_api_payload(
+            model_id="x-ai/grok-imagine-image-2.0", prompt="p", semantic_aspect="portrait",
+            references=[], config_key="openrouter",
+            kwargs={"quality": "high", "resolution": "2K", "aspect_ratio_exact": "9:19.5"},
+        )
+        assert "quality" not in payload
+        assert any("quality" in n for n in notes)
+        assert payload["resolution"] == "2K"
+        assert payload["aspect_ratio"] == "9:19.5"
+
+        payload, _ = _build_image_api_payload(
+            model_id="x-ai/grok-imagine-image-2.0", prompt="p", semantic_aspect="square",
+            references=[], config_key="openrouter", kwargs={"quality": "medium"},
+        )
+        assert payload["quality"] == "medium"
 
     def test_unknown_model_omits_the_aspect_ratio(self):
         """An out-of-enum ratio is a hard 400, so never guess one."""
@@ -787,12 +805,12 @@ class TestImageApiSurface:
         assert result["error_type"] == "auth_error"
         assert "_retryable" not in result
 
-    def test_offline_catalog_models_are_offered_only_by_openrouter(self):
+    def test_catalog_models_are_offered_only_by_openrouter(self):
         from plugins.image_gen.openrouter import _IMAGE_API_MODELS, _build_providers
-        from requests import ConnectionError
 
         by_name = {p.name: p for p in _build_providers()}
-        with patch("requests.get", side_effect=ConnectionError("synthetic offline catalog")):
+        # The tables' contract, not OpenRouter's live catalog: offline, list_models serves them.
+        with patch("requests.get", side_effect=OSError("offline")):
             openrouter_ids = {m["id"] for m in by_name["openrouter"].list_models()}
             nous_ids = {m["id"] for m in by_name["nous"].list_models()}
         assert set(_IMAGE_API_MODELS) <= openrouter_ids
@@ -808,9 +826,3 @@ class TestRegistration:
         register(ctx)
         registered = [c.args[0].name for c in ctx.register_image_gen_provider.call_args_list]
         assert set(registered) == {"openrouter", "nous"}
-
-    def test_both_are_reference_capable_for_pets(self):
-        from agent.pet.generate.imagegen import _REF_CAPABLE
-
-        assert "openrouter" in _REF_CAPABLE
-        assert "nous" in _REF_CAPABLE

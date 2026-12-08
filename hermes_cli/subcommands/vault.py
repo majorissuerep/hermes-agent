@@ -1,4 +1,4 @@
-"""``hermes vault`` subcommand parser (browser autofill vault — upstream)."""
+"""``hermes vault`` subcommand parser."""
 
 from __future__ import annotations
 

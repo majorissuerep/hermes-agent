@@ -9,8 +9,12 @@ export function capturePromptResponseGuard<K extends 'approval' | 'clarify' | 's
   prompt: OverlayState[K]
 ): () => boolean {
   const destination = captureDestination()
+  const info = $uiState.get().info
 
-  return () => Boolean(prompt) && isCurrentDestination(destination) && $overlayState.get()[key] === prompt
+  return () => Boolean(prompt) && isCurrentDestination(destination) &&
+    $uiState.get().info?.execution_epoch === info?.execution_epoch &&
+    $uiState.get().info?.execution_generation === info?.execution_generation &&
+    $overlayState.get()[key] === prompt
 }
 
 const buildOverlayState = (): OverlayState => ({
@@ -29,6 +33,7 @@ const buildOverlayState = (): OverlayState => ({
   pager: null,
   petPicker: false,
   pluginsHub: false,
+  rewind: null,
   secret: null,
   vaultCode: null,
   vaultSaveLogin: null,
@@ -55,6 +60,7 @@ const BLOCKING_KEYS = [
   'pager',
   'petPicker',
   'pluginsHub',
+  'rewind',
   'secret',
   'sessions',
   'skillsHub',
@@ -153,23 +159,6 @@ export const getOverlayState = () => $overlayState.get()
 
 export const patchOverlayState = (next: Partial<OverlayState> | ((state: OverlayState) => OverlayState)) =>
   $overlayState.set(typeof next === 'function' ? next($overlayState.get()) : { ...$overlayState.get(), ...next })
-
-/** The channel delivers open requests before the session response; retain those cards across reset. */
-export function sessionRequestOverlays(requests: Array<{ id: string }> | null | undefined): Partial<OverlayState> {
-  const ids = new Set(requests?.map(request => request.id))
-  const state = $overlayState.get()
-  const retained: Partial<OverlayState> = {}
-
-  for (const key of ['approval', 'clarify', ...SENSITIVE_PROMPTS] as const) {
-    const card = state[key]
-
-    if (card && ids.has(card.requestId)) {
-      Object.assign(retained, { [key]: card })
-    }
-  }
-
-  return retained
-}
 
 /** Full reset — used by session/turn teardown and tests. */
 export const resetOverlayState = () => $overlayState.set(buildOverlayState())

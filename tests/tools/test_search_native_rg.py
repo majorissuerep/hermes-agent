@@ -10,9 +10,8 @@ import json
 
 import pytest
 
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 from tools.file_operations import ShellFileOperations
-from tests.tools.file_ops_fixtures import bash_program
 
 pytestmark = pytest.mark.platforms("posix")  # native rg lane is POSIX-only
 
@@ -41,7 +40,7 @@ def ops_factory(_local_env):
         _local_env.cwd = str(tree)
 
         def recording(command, *a, **kw):
-            spy.append(bash_program(command))
+            spy.append(command)
             return real(command, *a, **kw)
 
         _local_env.execute = recording
@@ -90,7 +89,7 @@ def test_native_runner_honours_deadline_and_interrupt_while_rg_is_silent(tree, o
     import threading
     import time
 
-    from tools import interrupt
+    from tools import context as interrupt
 
     ops = ops_factory(tree, [])
     started = time.monotonic()

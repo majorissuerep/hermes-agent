@@ -4,7 +4,7 @@ hardening, durable lazy-install target, and dual-stack (Happy Eyeballs) connects
 Windows binds stdio to the console code page (cp1252), so ``print("café")`` raises
 ``UnicodeEncodeError``, and Python children inherit the same default unless
 ``PYTHONUTF8``/``PYTHONIOENCODING`` are set. Import this module first in every entry
-point (``hermes``, ``hermes-agent``, ``hermes-acp``, ``gateway.run``, ``batch_runner``,
+point (``hermes``, ``hermes-agent``, ``gateway.run``, ``batch_runner``,
 ``cron/scheduler``). It does NOT re-exec with ``-X utf8``: ``open()`` in the current
 process still needs an explicit ``encoding="utf-8"`` (ruff ``PLW1514``). POSIX is left
 alone deliberately — users' ``LANG``/``LC_*`` choices are respected.
@@ -14,6 +14,7 @@ here may pull in a Hermes package that a project-local directory could shadow.
 """
 
 from __future__ import annotations
+from typing import Any
 
 import errno
 import importlib.abc
@@ -215,7 +216,8 @@ def install_happy_eyeballs_socket_connect() -> None:
         return _happy_eyeballs_create_connection(address, effective, source_address=source_address)
 
     _socket_racer._hermes_happy_eyeballs = True  # type: ignore[attr-defined]
-    socket.create_connection = _socket_racer
+    socket_mod: Any = socket
+    socket_mod.create_connection = _socket_racer
 
     urllib3_connection = sys.modules.get(_URLLIB3_CONNECTION_MODULE)
     if urllib3_connection is not None:
@@ -412,9 +414,9 @@ def install_never_free_environ() -> None:
             # order on x86-64 (TSO). aarch64 may reorder them, which is theoretical there and
             # matches glibc < 2.41's own plain-store publish; Python has no cheap portable fence.
             gen[0] += 1
-            if hit:
+            if hit and live is not None:
                 live[n] = entry  # replace in place, as glibc does
-            elif not grow:
+            elif not grow and own is not None:
                 own[n + 1] = None  # terminator first, so a walker never runs past the new entry
                 own[n] = entry
             else:
@@ -428,7 +430,8 @@ def install_never_free_environ() -> None:
 
     _putenv._hermes_never_free_environ = True  # type: ignore[attr-defined]
     _unsetenv._hermes_never_free_environ = True  # type: ignore[attr-defined]
-    os.putenv, os.unsetenv = _putenv, _unsetenv
+    os_mod: Any = os
+    os_mod.putenv, os_mod.unsetenv = _putenv, _unsetenv
 
 
 def harden_import_path(src_root: str | None = None) -> None:
@@ -440,44 +443,14 @@ def harden_import_path(src_root: str | None = None) -> None:
     absolute path (venv activation, PYTHONPATH), so both are handled: relative forms are
     dropped and the Hermes root is *relocated* to the front, not merely inserted when
     absent. ``src_root`` defaults to this module's directory (the repo root for every
-    shipped entry point), so no spawner env var is required.
-
-    Fork: a spawner that exports ``PYTHONPATH`` pointing at ANOTHER Hermes checkout
-    (an installed ``~/.hermes/hermes-agent``, a sibling worktree) lets the foreign
-    tree's ``hermes_cli``/``hermes_security`` win the import — the fork then runs the
-    other tree's code against THIS tree's encrypted home and surfaces ciphertext as
-    "corrupt config". A foreign root is recognizable structurally (it ships
-    ``hermes_bootstrap.py``); every such entry ahead of the true root is dropped, not
-    reordered — the checkout that owns this process must never execute foreign state
-    code. Entries AFTER the true root are harmless (it wins) and left for tools.
+    shipped entry point), never an inherited ``HERMES_PYTHON_SRC_ROOT``: a checkout's dev
+    shell exports that, and an install started from it would import the checkout's code.
     """
-    root = src_root or os.environ.get("HERMES_PYTHON_SRC_ROOT") or os.path.dirname(
-        os.path.abspath(__file__)
-    )
+    root = src_root or os.path.dirname(os.path.abspath(__file__))
 
     sys.path[:] = [p for p in sys.path if p not in ("", ".")]
 
     root_abs = os.path.abspath(root)
-
-    def _foreign_hermes_root(entry: str) -> bool:
-        # Structural marker, not a name: another checkout's bootstrap beside its
-        # packages. The true root never matches (it is removed after this scan).
-        try:
-            candidate = os.path.abspath(entry)
-        except (TypeError, ValueError):
-            return False
-        return candidate != root_abs and os.path.isfile(os.path.join(candidate, "hermes_bootstrap.py"))
-
-    # Only entries AHEAD of the own root can shadow the packages it ships. The
-    # tail may legitimately SUPPLY packages a minimal source tree does not ship
-    # (a disposable launch fixture importing pm/hermes_cli from the real
-    # checkout) — those survive; the own root still wins everything it serves.
-    try:
-        own_index = next(i for i, p in enumerate(sys.path) if os.path.abspath(p) == root_abs)
-    except StopIteration:
-        own_index = 0  # root not listed yet: it is inserted at the front below,
-        # so every existing foreign entry would precede it.
-    sys.path[:] = [p for i, p in enumerate(sys.path) if i >= own_index or not _foreign_hermes_root(p)]
     sys.path[:] = [p for p in sys.path if os.path.abspath(p) != root_abs]
     sys.path.insert(0, root)
 
@@ -572,6 +545,11 @@ def _settle_interrupted_update() -> None:
 
 _settle_interrupted_update()
 
+# After the repair above: a merge killed while writing hermes_agent/ must not keep the repair from running.
+from hermes_agent.compat import install as _install_compat
+
+_install_compat()
+
 
 def _pin_launcher_home() -> None:
     """A minted launcher (``hermes_cli._launchers``) pins ``HERMES_HOME`` to the install's default
@@ -608,14 +586,6 @@ from hermes_cli._early_recovery import recover_if_needed
 
 from hermes_cli._parser import command_argv
 
-# Only this read-only stdlib admission runs before dependency activation. Source
-# update/repair continuations retain their fixed prepare/relaunch transition and
-# never import this command module in the pre-pull interpreter.
-if command_argv(sys.argv[1:])[:1] == ["secure-vault"]:
-    from hermes_cli.vault_startup_admission import admit_vault_command
-
-    admit_vault_command(sys.argv[1:])
-
 # Repair needs only stdlib. Do not activate the damaged tree to reach it.
 _pm_repair = command_argv(sys.argv[1:])[:2] == ["pm", "repair"]
 if not _pm_repair:
@@ -630,28 +600,11 @@ if not _pm_repair:
                 getattr(_main_spec, "name", None),
             )
             if os.name == "nt":
-                import subprocess
+                # Not a bare subprocess.call: the child must keep the launcher's job (see helper).
+                from hermes_cli.update_lock import call_relaunched
 
-                raise RelaunchExit(subprocess.call(_command))
-            # PM may have consumed the launcher's one-shot pipe while reading
-            # config. Re-key the trusted exec, or selection loses the unlock.
-            _key_handoff = None
-            if "hermes_security.vault" in sys.modules:
-                from hermes_security.handoff import prepare_child_key
-
-                _key_handoff = prepare_child_key()
-                if _key_handoff is not None:
-                    os.environ.update(_key_handoff[1])
-            try:
-                os.execv(str(_launch_python), _command)
-            finally:
-                # Reached only when exec failed: the closed pipe's number may be reused by any
-                # later descriptor, so it must not stay advertised as the key FD.
-                if _key_handoff is not None:
-                    for _name, _value in _key_handoff[1].items():
-                        if os.environ.get(_name) == _value:
-                            del os.environ[_name]
-                    os.close(_key_handoff[0])
+                raise RelaunchExit(call_relaunched(_command))
+            os.execv(str(_launch_python), _command)
     except Exception as exc:
         if isinstance(exc, PermissionError) and (message := install_state_permission_message(_root, exc)):
             print(f"hermes: {message}", file=sys.stderr)
@@ -671,7 +624,49 @@ if not _pm_repair:
             print(f"hermes: {message}", file=sys.stderr)
             raise SystemExit(1) from None
         if command_argv(sys.argv[1:])[:1] != ["pm"]:
+            from hermes_cli.venv_sync import unbootable_launch_exit_code
+
             print(f"hermes: {exc}; run `hermes pm repair`", file=sys.stderr)
-            raise SystemExit(1) from None
+            raise SystemExit(unbootable_launch_exit_code(_root)) from None
 install_happy_eyeballs_socket_connect()
-export_scratch_tmp_env()
+
+
+def _opened_for_this_process(home: Path) -> bool:
+    """Whether the Hermes process this one works for already opened *home*: the parent that passed
+    these checks (or ``hermes``' startup gate) on it, or the owner that bound this managed worker's
+    session config. Such a process reads nothing of the home here: a safe-mode worker must not open
+    the profile's settings at all (``agent.safe_worker_policy``)."""
+    from hermes_constants import home_opened
+
+    worker_policy = sys.modules.get("agent.safe_worker_policy")  # bound before this import, or never
+    return home_opened(home) or (worker_policy is not None and worker_policy.worker_config_snapshot() is not None)
+
+
+def prepare_home_io() -> None:
+    """Refuse a home whose settings come from a newer Hermes before the scratch export writes into it
+    (a ``-p`` home is checked once main resolves it), then point temp files at its scratch dir. For an
+    encrypted home, write nothing yet (main's startup gate unlocks it, then exports the scratch dir)
+    and keep every database it holds SQLCipher in this process, unlocked or not: none may be created
+    in the clear. Stat calls only on a home the process this one works for already opened."""
+    from hermes_constants import get_hermes_home, mark_home_opened
+    from hermes_security.detect import HomeEncryption, home_encryption, vault_home  # crypto-free
+
+    home = get_hermes_home()
+    if _opened_for_this_process(home):
+        vouched, plain = False, vault_home(home) is None
+    else:
+        from hermes_cli.newer_home_guard import refuse_newer_home
+
+        vouched = refuse_newer_home(sys.argv[1:], before_profile_override=True)
+        plain = home_encryption(home) is HomeEncryption.PLAIN
+    if plain:
+        if vouched:
+            mark_home_opened(home)
+        export_scratch_tmp_env()
+        return
+    from hermes_security.sqlite import guard_stdlib_connect
+
+    guard_stdlib_connect()
+
+
+prepare_home_io()

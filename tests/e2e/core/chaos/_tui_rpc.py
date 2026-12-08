@@ -1,6 +1,6 @@
-"""Stdio JSON-RPC driver for a real, explicitly prepared ``python -m tui_runtime`` child.
+"""Stdio JSON-RPC driver for a REAL ``python -m tui_gateway.entry`` subprocess.
 
-This is the private process the Ink terminal talks to: newline-delimited JSON-RPC 2.0 on
+This is the process the Ink TUI and Desktop talk to: newline-delimited JSON-RPC 2.0 on
 stdin/stdout, responses carry the request ``id``, server-pushed events are
 ``{"method": "event", "params": {"type", "session_id", "payload"}}``. The driver keeps
 one reader thread that routes responses to waiters and appends every event to a log,
@@ -19,21 +19,18 @@ from pathlib import Path
 from typing import Any, Callable
 
 from tests.e2e.core.chaos._helpers import REPO_ROOT, python_exe
-from tests.e2e.vault_home import prepare_fixture_runtime, spawn_unlocked
 
 
 class RpcError(AssertionError):
     pass
 
 
-class TuiRuntimeProcess:
+class TuiGatewayProcess:
     def __init__(self, env: dict[str, str], cwd: Path, stderr_path: Path) -> None:
-        # Dependency selection and encryption are setup, never part of a fault/ready deadline.
-        prepare_fixture_runtime(Path(env["HERMES_HOME"]), REPO_ROOT)
         self._stderr_fh = open(stderr_path, "wb")
         self.stderr_path = stderr_path
-        self.proc = spawn_unlocked(
-            [python_exe(), "-X", "faulthandler", "-m", "tui_runtime"],
+        self.proc = subprocess.Popen(
+            [python_exe(), "-X", "faulthandler", "-m", "tui_gateway.entry"],
             cwd=str(cwd),
             env=env,
             stdin=subprocess.PIPE,
@@ -45,7 +42,6 @@ class TuiRuntimeProcess:
         self._lock = threading.Condition()
         self._responses: dict[Any, dict[str, Any]] = {}
         self.events: list[dict[str, Any]] = []
-        self.server_requests: list[dict[str, Any]] = []
         self.malformed: list[bytes] = []
         self._write_lock = threading.Lock()
         self._reader = threading.Thread(target=self._read_loop, name="tui-rpc-reader", daemon=True)
@@ -68,8 +64,6 @@ class TuiRuntimeProcess:
                     self.events.append(params)
                 elif "id" in frame and ("result" in frame or "error" in frame):
                     self._responses[frame["id"]] = frame
-                elif "id" in frame and "method" in frame:
-                    self.server_requests.append(frame)
                 self._lock.notify_all()
         with self._lock:
             self._lock.notify_all()
@@ -136,25 +130,6 @@ class TuiRuntimeProcess:
             evs = list(self.events[start:])
         return [e for e in evs if sid is None or e.get("session_id") == sid]
 
-    def wait_request(self, method: str, sid: str, timeout: float) -> dict[str, Any]:
-        deadline = time.monotonic() + timeout
-        with self._lock:
-            while True:
-                for frame in self.server_requests:
-                    if frame["method"] == method and frame.get("params", {}).get("session_id") == sid:
-                        return frame
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or self.proc.poll() is not None:
-                    raise AssertionError(f"No {method} request for {sid}: {self.tail()}")
-                self._lock.wait(min(remaining, 0.5))
-
-    def respond(self, request_id: str, result: dict[str, Any]) -> None:
-        line = json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result})
-        assert self.proc.stdin is not None
-        with self._write_lock:
-            self.proc.stdin.write((line + "\n").encode())
-            self.proc.stdin.flush()
-
     # ── lifecycle ──────────────────────────────────────────────────────────
     def close_stdin_and_wait(self, timeout: float) -> int | None:
         """EOF on stdin is how the TUI/Desktop parent says goodbye; the gateway must exit
@@ -198,7 +173,7 @@ class Heartbeat:
     """Issue cheap existing RPCs (round-robin) every ``interval`` s on their own thread and
     record each round-trip latency — the dispatcher must keep answering while a turn is wedged."""
 
-    def __init__(self, gw: TuiRuntimeProcess, calls: list[tuple[str, dict[str, Any]]], *,
+    def __init__(self, gw: TuiGatewayProcess, calls: list[tuple[str, dict[str, Any]]], *,
                  interval: float = 0.15, per_call_timeout: float = 30.0) -> None:
         self.gw, self.calls = gw, calls
         self.interval, self.per_call_timeout = interval, per_call_timeout

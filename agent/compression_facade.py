@@ -198,6 +198,12 @@ def _mirror_result_onto_live_lists(agent, result, messages, *, direct_path: bool
     if isinstance(session_messages, list) and session_messages is not messages:
         # Durable-parent adoption can leave `_session_messages` on the pre-adoption list.
         _sync_persisted_markers(session_messages, result_messages)
+    if result_messages is not messages:
+        # The token-estimate memo pins message strings; bodies the summary replaced can never hit again,
+        # and close() only sees the compressed history.
+        from agent.model_metadata_token_memo import forget_message_token_memo
+        with contextlib.suppress(Exception):
+            forget_message_token_memo(messages, keep=result_messages)
 
 
 def _rebind_caller_session_context(agent) -> None:
@@ -208,7 +214,7 @@ def _rebind_caller_session_context(agent) -> None:
         from hermes_logging import set_session_context
         set_session_context(agent.session_id)
     try:
-        from agent.session_context import set_current_session_id
+        from gateway.session_context import set_current_session_id
         if agent.session_id:
             set_current_session_id(agent.session_id)
     except Exception:
@@ -312,7 +318,7 @@ class CompressionFacadeMixin:
             with fence_registration_lock:
                 # Re-read rather than reuse the try-block local: an early exception before
                 # the append would otherwise raise NameError here and mask the real failure.
-                fence_stack = vars(self).get("_compression_commit_fence_stack") or ()
+                fence_stack = vars(self).get("_compression_commit_fence_stack") or []
                 for idx in range(len(fence_stack) - 1, -1, -1):
                     if fence_stack[idx] is registration:
                         del fence_stack[idx]

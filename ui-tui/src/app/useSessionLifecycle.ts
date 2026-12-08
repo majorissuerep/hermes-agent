@@ -1,37 +1,46 @@
+import { randomUUID } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 
 import type { ScrollBoxHandle } from '@hermes/ink'
 import { evictInkCaches } from '@hermes/ink'
 import type { InflightTurn, SessionResumeResult, Usage } from '@hermes/shared/gateway-events'
+import type {
+  SessionActivateResponse,
+  SessionCloseResponse,
+  SessionCreateResponse,
+  SessionDetachResponse,
+  SessionInfo,
+  SessionTitleResponse,
+  SetupStatusResponse
+} from '@hermes/shared/gateway-types'
 import { type RefObject, useCallback, useEffect, useMemo, useRef } from 'react'
 
 import { STARTUP_WORKSPACE_CWD } from '../config/env.js'
 import { buildSetupRequiredSections, setupRequiredTitle } from '../content/setup.js'
 import { introMsg, toTranscriptMessages } from '../domain/messages.js'
 import { ZERO } from '../domain/usage.js'
-import type {
-  SessionActivateResponse,
-  SessionCloseResponse,
-  SessionCreateResponse,
-  SessionTitleResponse,
-  SetupStatusResponse
-} from '../gatewayTypes.js'
+import { type GatewayClient } from '../gatewayClient.js'
 import { t } from '../i18n/runtime.js'
+import { launchRouteServes, localCreationOptions } from '../launchOptions.js'
 import { migratePendingInputs } from '../lib/pendingInputs.js'
+import { markSessionPersisted } from '../lib/programResume.js'
 import { asRpcResult } from '../lib/rpc.js'
-import { type LocalAgentClient } from '../localAgentClient.js'
-import type { Msg, PanelSection, SessionInfo } from '../types.js'
+import type { Msg, PanelSection } from '../types.js'
 
+import { noteBackgroundHandoff } from './backgroundSessionNotices.js'
 import { applyConnectionRequest, clearConnectionOperation } from './connectionOperationStore.js'
 import type { ComposerActions, GatewayRpc, StateSetter } from './interfaces.js'
-import { patchOverlayState, sessionRequestOverlays } from './overlayStore.js'
+import { patchOverlayState } from './overlayStore.js'
 import { scheduleResumeScrollToBottom } from './sessionResumeView.js'
+import { renameCanonicalSession } from './slash/canonicalSessionCommands.js'
 import { captureDestination } from './submissionDestination.js'
 import { turnController } from './turnController.js'
 import { patchTurnState } from './turnStore.js'
 import { getUiState, patchUiState } from './uiStore.js'
 import { describeCredentialWarning } from './userMessages.js'
+
 export { refreshSessionView, scheduleResumeScrollToBottom } from './sessionResumeView.js'
+
 const usageFrom = (info: null | SessionInfo): Usage => (info?.usage ? { ...ZERO, ...info.usage } : ZERO)
 
 const statusFromLiveSession = (status?: string, running = false) => {
@@ -69,7 +78,7 @@ export const writeActiveSessionFile = (sessionId: null | string, file = process.
   try {
     writeFileSync(file, JSON.stringify({ session_id: sessionId }), { mode: 0o600 })
   } catch {
-    // The optional active-session breadcrumb must not prevent session startup.
+    // Best-effort shell epilogue hint only; never break live session changes.
   }
 }
 
@@ -126,12 +135,12 @@ const trimTail = (items: Msg[]) => {
   return q
 }
 
+type CanonicalEndReason = 'tui_close' | 'tui_shutdown'
+
 export interface UseSessionLifecycleOptions {
-  colsRef: {
-    current: number
-  }
+  colsRef: { current: number }
   composerActions: ComposerActions
-  gw: LocalAgentClient
+  gw: GatewayClient
   onFreshSessionStarted?: (sessionId: string) => void
   panel: (title: string, sections: PanelSection[]) => void
   rpc: GatewayRpc
@@ -143,6 +152,24 @@ export interface UseSessionLifecycleOptions {
   setVoiceProcessing: StateSetter<boolean>
   setVoiceRecording: StateSetter<boolean>
   sys: (text: string) => void
+}
+
+/** The subscription a view hands back when it leaves *sid*. A session left mid-turn while it stays
+ * live (`/new`, the switcher) keeps working in the background and keeps this view's subscription:
+ * the owner asks its questions (clarify, sudo, secret, vault) only while a viewer is attached and
+ * settles them as unanswered otherwise, so they must stay routed here until the user answers. */
+function releasedOnLeave(sid: null | string, held: Map<string, string>, staysLive: boolean): string | undefined {
+  if (!sid) {
+    return undefined
+  }
+
+  if (staysLive && getUiState().busy) {
+    noteBackgroundHandoff(sid)
+
+    return undefined
+  }
+
+  return held.get(sid)
 }
 
 export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
@@ -165,9 +192,11 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
 
   // Plugin on_session_finalize text comes back on the close result and is shown as system lines (never a
   // model turn). `deferMessages`: the caller resets the transcript next and shows them itself afterwards.
+  // A canonical session is the gateway's: the view detaches, it never closes the owner's session.
   const closeSession = useCallback(
     async (targetSid?: null | string, deferMessages = false) => {
-      const closed = targetSid ? await rpc<SessionCloseResponse>('session.close', { session_id: targetSid }) : null
+      const closed =
+        targetSid && !gw.isCanonical ? await rpc<SessionCloseResponse>('session.close', { session_id: targetSid }) : null
 
       if (!deferMessages) {
         closed?.messages?.forEach(message => sys(message))
@@ -175,15 +204,181 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
 
       return closed
     },
-    [rpc, sys]
+    [gw.isCanonical, rpc, sys]
   )
 
   const cancelResumeScrollRef = useRef<null | (() => void)>(null)
   const attachmentFlight = useRef(0)
+  const pendingAttachments = useRef(new Set<number>())
+  const canonicalSubscriptions = useRef(new Map<string, string>())
+  const canonicalDetachFlights = useRef(new Map<string, Promise<void>>())
+  const staleAttachments = useRef(new Map<string, { session_id: string; subscription_id: string }>())
 
+  // `endReason`: main's `session.close` stamp for a view this TUI closes for good (`tui_close` on /new or
+  // a resume switch, `tui_shutdown` on exit); the owner applies it once no other viewer remains.
+  // The one path that sends `session.detach`: it serializes detaches per session (flight tracking) and
+  // forgets the subscription only while it is still the one this view holds. Resolves the owner's
+  // reply, or null when nothing was sent; a failed RPC resolves null unless `surfaceErrors` asks for
+  // the rejection (the switcher's close reports it; background detaches never do). `onlyIfHeld`: when
+  // its turn in the flight comes, send only if this view still holds that subscription (a close that
+  // queued behind another close of the same row has nothing left to end).
+  const detachCanonical = useCallback(
+    (
+      sessionId?: null | string,
+      subscriptionId?: null | string,
+      endReason?: CanonicalEndReason,
+      { onlyIfHeld = false, surfaceErrors = false }: { onlyIfHeld?: boolean; surfaceErrors?: boolean } = {}
+    ): Promise<null | SessionDetachResponse> => {
+      if (!gw.isCanonical || !sessionId || !subscriptionId) {
+        return Promise.resolve(null)
+      }
+
+      const detach = (): Promise<null | SessionDetachResponse> =>
+        onlyIfHeld && canonicalSubscriptions.current.get(sessionId) !== subscriptionId
+          ? Promise.resolve(null)
+          : rpc<SessionDetachResponse>('session.detach', {
+              session_id: sessionId,
+              subscription_id: subscriptionId,
+              ...(endReason ? { end_reason: endReason } : {})
+            }).then(raw => {
+              const result = asRpcResult<SessionDetachResponse>(raw)
+
+              if (result?.detached && canonicalSubscriptions.current.get(sessionId) === subscriptionId) {
+                canonicalSubscriptions.current.delete(sessionId)
+              }
+
+              return result
+            })
+
+      const previous = canonicalDetachFlights.current.get(sessionId)
+      const run = previous ? previous.then(detach) : detach()
+
+      const pending: Promise<void> = run.then(
+        () => undefined,
+        () => undefined
+      )
+
+      canonicalDetachFlights.current.set(sessionId, pending)
+      void pending.then(() => {
+        if (canonicalDetachFlights.current.get(sessionId) === pending) {
+          canonicalDetachFlights.current.delete(sessionId)
+        }
+      })
+
+      return surfaceErrors ? run : run.catch(() => null)
+    },
+    [gw.isCanonical, rpc]
+  )
+
+  // Exit (`/quit`, Ctrl+D): main's sidecar stamped every session it held `tui_shutdown` at shutdown.
   const closeForExit = useCallback(async () => {
-    await closeSession(getUiState().sid)
-  }, [closeSession])
+    const open = [...canonicalSubscriptions.current.entries()]
+
+    await Promise.all(open.map(([sessionId, subscriptionId]) => detachCanonical(sessionId, subscriptionId, 'tui_shutdown')))
+  }, [detachCanonical])
+
+  // The Ink session switcher's `^d` close of a live row. On the legacy transport it is main's
+  // `session.close`; on a canonical gateway that method is not in the contract (-32601), so the view
+  // can only drop its own hold with main's `tui_close` stamp: the owner ends the idle local session
+  // once the last viewer leaves, which is what takes the row out of the live feed.
+  const closeLiveView = useCallback(
+    async (targetSid: string): Promise<null | SessionCloseResponse> => {
+      if (!gw.isCanonical) {
+        const closed = await rpc<SessionCloseResponse>('session.close', { session_id: targetSid })
+
+        closed?.messages?.forEach(message => sys(message))
+
+        return closed
+      }
+
+      // An in-flight detach for this row (a resume switch, /new) wins: this view no longer holds it.
+      await canonicalDetachFlights.current.get(targetSid)
+
+      const subscriptionId = canonicalSubscriptions.current.get(targetSid)
+
+      if (!subscriptionId) {
+        // A live row this view holds nothing for is not ours to end (another viewer's session, or an
+        // ownerless row the gateway kept): nothing is sent, and the caller reports no close at all.
+        return null
+      }
+
+      const result = await detachCanonical(targetSid, subscriptionId, 'tui_close', {
+        onlyIfHeld: true,
+        surfaceErrors: true
+      })
+
+      if (!result?.detached) {
+        // The subscription was already stale: main had dropped this view's hold, so nothing was closed.
+        return null
+      }
+
+      return { closed: true }
+    },
+    [detachCanonical, gw.isCanonical, rpc, sys]
+  )
+
+  const disposeStaleAttachments = useCallback(() => {
+    // In-flight attaches can share a token before either result is adopted.
+    // Decide disposal only after their handlers have adopted (or refused) it.
+    if (pendingAttachments.current.size) {
+      return
+    }
+
+    const stale = [...staleAttachments.current.values()]
+    staleAttachments.current.clear()
+
+    for (const result of stale) {
+      if (canonicalSubscriptions.current.get(result.session_id) !== result.subscription_id) {
+        detachCanonical(result.session_id, result.subscription_id)
+      }
+    }
+  }, [detachCanonical])
+
+  const finishAttachment = useCallback(
+    (flight: number) => {
+      pendingAttachments.current.delete(flight)
+      disposeStaleAttachments()
+    },
+    [disposeStaleAttachments]
+  )
+
+  const discardStaleAttachment = useCallback(
+    (result?: null | { session_id: string; subscription_id?: string }) => {
+      if (result?.subscription_id) {
+        staleAttachments.current.set(JSON.stringify([result.session_id, result.subscription_id]), {
+          session_id: result.session_id,
+          subscription_id: result.subscription_id
+        })
+      }
+
+      disposeStaleAttachments()
+    },
+    [disposeStaleAttachments]
+  )
+
+  const adoptAttachment = useCallback(
+    (
+      result: { session_id: string; subscription_id?: string },
+      previousSid?: null | string,
+      previousSubscription?: null | string,
+      closePrevious = false
+    ) => {
+      if (!gw.isCanonical || !result.subscription_id) {
+        return
+      }
+
+      canonicalSubscriptions.current.set(result.session_id, result.subscription_id)
+
+      if (
+        previousSid &&
+        previousSubscription &&
+        (previousSid !== result.session_id || previousSubscription !== result.subscription_id)
+      ) {
+        detachCanonical(previousSid, previousSubscription, closePrevious && previousSid !== result.session_id ? 'tui_close' : undefined)
+      }
+    },
+    [detachCanonical, gw.isCanonical]
+  )
 
   const resetSession = useCallback(() => {
     cancelResumeScrollRef.current?.()
@@ -191,7 +386,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
     turnController.fullReset()
     setVoiceRecording(false)
     setVoiceProcessing(false)
-    patchUiState({ bgTasks: new Set(), info: null, sessionTitle: '', sid: null, storedSid: null, usage: ZERO })
+    patchUiState({ bgTasks: new Set(), info: null, sid: null, storedSid: null, usage: ZERO })
     setHistoryItems([])
     setLastUserMsg('')
     setStickyPrompt('')
@@ -216,6 +411,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
       turnController.clearReasoning()
       turnController.turnTools = []
       turnController.persistedToolLabels.clear()
+
       setHistoryItems(info ? [introMsg(info)] : [])
       setStickyPrompt('')
       setLastUserMsg('')
@@ -230,15 +426,20 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
     async (msg?: string, title?: string, keepCurrent = false) => {
       const flight = ++attachmentFlight.current
       const previousSid = getUiState().sid
+      const previousSubscription = releasedOnLeave(previousSid, canonicalSubscriptions.current, keepCurrent)
+      pendingAttachments.current.add(flight)
 
-      {
+      try {
         const setup = await rpc<SetupStatusResponse>('setup.status', {})
+
+        const ready =
+          setup?.provider_configured !== false || (gw.isCanonical && (await launchRouteServes(rpc)))
 
         if (flight !== attachmentFlight.current) {
           return null
         }
 
-        if (setup?.provider_configured === false) {
+        if (!ready) {
           panel(setupRequiredTitle(), buildSetupRequiredSections())
           patchUiState({ status: t('session.status.setupRequired') })
 
@@ -254,12 +455,16 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
         // HERMES_TUI_CWD is the dashboard-picked workspace: an explicit cwd on
         // session.create on both transports, so /new stays in that workspace.
         const workspaceCwd = STARTUP_WORKSPACE_CWD ? { cwd: STARTUP_WORKSPACE_CWD } : {}
-        const r = await rpc<SessionCreateResponse>('session.create', { cols: colsRef.current, ...workspaceCwd })
+
+        const r = await rpc<SessionCreateResponse>(
+          'session.create',
+          gw.isCanonical
+            ? { request_id: randomUUID(), ...localCreationOptions(), ...workspaceCwd }
+            : { cols: colsRef.current, ...workspaceCwd }
+        )
 
         if (flight !== attachmentFlight.current) {
-          if (r?.session_id) {
-            void closeSession(r.session_id)
-          }
+          discardStaleAttachment(r)
 
           return null
         }
@@ -275,14 +480,16 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
         const storedSid = r.stored_session_id || r.info?.stored_session_id || r.session_id
         const info = r.info ? { ...r.info, stored_session_id: storedSid } : null
         const requestedTitle = title?.trim() ?? ''
+
         resetSession()
         setSessionStartedAt(Date.now())
+
         writeActiveSessionFile(storedSid)
         patchUiState({
           gatewayConnected: true,
           info,
           sid: r.session_id,
-          status: info?.version ? 'ready' : t('session.status.startingAgent'),
+          status: gw.isCanonical || info?.version ? 'ready' : t('session.status.startingAgent'),
           storedSid,
           usage: usageFrom(info)
         })
@@ -292,11 +499,17 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
         }
 
         reportNewSessionNotices(info, msg, sys)
+
         // After the reset above, so the closed session's plugin messages stay visible.
         closed?.messages?.forEach(message => sys(message))
 
         if (requestedTitle) {
-          rpc<SessionTitleResponse>('session.title', { session_id: r.session_id, title: requestedTitle })
+          ;(gw.isCanonical
+            ? renameCanonicalSession(gw, r.session_id, requestedTitle).then(title =>
+                title === undefined ? null : ({ title } as SessionTitleResponse)
+              )
+            : rpc<SessionTitleResponse>('session.title', { session_id: r.session_id, title: requestedTitle })
+          )
             .then(result => {
               if (!result || getUiState().sid !== r.session_id) {
                 return
@@ -319,11 +532,28 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
 
         signalFreshSessionBoundary(previousSid, r.session_id, onFreshSessionStarted)
         // Main closed the previous session here (`closeSession` → `tui_close`) unless kept live.
+        adoptAttachment(r, previousSid, previousSubscription, !keepCurrent)
 
         return r.session_id
+      } finally {
+        finishAttachment(flight)
       }
     },
-    [closeSession, colsRef, onFreshSessionStarted, panel, resetSession, rpc, setHistoryItems, setSessionStartedAt, sys]
+    [
+      adoptAttachment,
+      closeSession,
+      colsRef,
+      discardStaleAttachment,
+      finishAttachment,
+      gw,
+      onFreshSessionStarted,
+      panel,
+      resetSession,
+      rpc,
+      setHistoryItems,
+      setSessionStartedAt,
+      sys
+    ]
   )
 
   const newSession = useCallback(
@@ -341,19 +571,34 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
   )
 
   const activateLiveSession = useCallback(
-    (id: string, profile?: string) => {
+    (id: string) => {
       const flight = ++attachmentFlight.current
+      pendingAttachments.current.add(flight)
+      const previousSid = getUiState().sid
+      const previousSubscription = releasedOnLeave(previousSid, canonicalSubscriptions.current, previousSid !== id)
       patchOverlayState({ sessions: false })
       patchUiState({ status: t('session.status.switchingSession') })
       // The card belongs to the session being left; the activated one answers with its own.
       clearConnectionOperation()
-      const request = gw.request<SessionActivateResponse>('session.activate', { session_id: id })
+
+      const pendingDetach = canonicalDetachFlights.current.get(id)
+      const hold = gw.holdAttach?.(id) ?? null
+
+      const request = pendingDetach
+        ? pendingDetach.then(() =>
+            flight === attachmentFlight.current
+              ? gw.request<SessionActivateResponse>('session.activate', { session_id: id })
+              : null
+          )
+        : gw.request<SessionActivateResponse>('session.activate', { session_id: id })
 
       request
         .then(raw => {
           const r = asRpcResult<SessionActivateResponse>(raw)
 
           if (flight !== attachmentFlight.current) {
+            discardStaleAttachment(r)
+
             return
           }
 
@@ -369,9 +614,8 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
           const storedSid = r.session_key || r.stored_session_id || r.info?.stored_session_id || r.session_id
           const info = r.info ? { ...r.info, stored_session_id: storedSid } : null
           const running = Boolean(r.running || r.status === 'working' || r.status === 'waiting')
-          const requestCards = sessionRequestOverlays(r.open_requests)
+
           resetSession()
-          patchOverlayState(requestCards)
           setSessionStartedAt(r.started_at ? r.started_at * 1000 : Date.now())
           const transcript = [...toTranscriptMessages(r.messages), ...liveSessionInflightMessages(r.inflight)]
           setHistoryItems(info ? [introMsg(info), ...transcript] : transcript)
@@ -385,7 +629,11 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
             storedSid,
             usage: usageFrom(info)
           })
+          // resetSession dropped the previous session's controls; the snapshot's
+          // still-pending approval/clarify prompts are the only way they come back.
+          gw.hydrateSharedPrompts?.(r)
           hydrateLiveSessionInflight(r.inflight)
+          gw.settleAttach?.(hold, r)
 
           if (r.pending_connection) {
             applyConnectionRequest(r.pending_connection)
@@ -393,6 +641,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
 
           cancelResumeScrollRef.current?.()
           cancelResumeScrollRef.current = scheduleResumeScrollToBottom(scrollRef)
+          adoptAttachment(r, previousSid, previousSubscription)
         })
         .catch((e: Error) => {
           if (flight !== attachmentFlight.current) {
@@ -402,16 +651,32 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
           sys(`error: ${e.message}`)
           patchUiState({ status: 'ready' })
         })
+        .finally(() => {
+          // A failed or superseded attach releases what it held (no-op after a settled snapshot).
+          gw.settleAttach?.(hold)
+          finishAttachment(flight)
+        })
     },
-    [gw, resetSession, scrollRef, setHistoryItems, setSessionStartedAt, sys]
+    [
+      adoptAttachment,
+      discardStaleAttachment,
+      finishAttachment,
+      gw,
+      resetSession,
+      scrollRef,
+      setHistoryItems,
+      setSessionStartedAt,
+      sys
+    ]
   )
 
-  // ``profile`` (deck mode): the deck spans profiles, so a row carries the profile its session lives in.
   const resumeById = useCallback(
-    (id: string, profile?: string) => {
+    (id: string) => {
       const flight = ++attachmentFlight.current
+      pendingAttachments.current.add(flight)
       const current = captureDestination()
       const previousSid = current.sid
+      const previousSubscription = previousSid ? canonicalSubscriptions.current.get(previousSid) : undefined
 
       const destination =
         current.sid === id || current.storedSid === id ? current : { ...current, sid: id, storedSid: id }
@@ -419,82 +684,136 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
       patchOverlayState({ sessions: false })
       patchUiState({ status: t('session.status.resuming') })
 
-      return rpc<SetupStatusResponse>('setup.status', {}).then(setup => {
-        if (flight !== attachmentFlight.current) {
-          return
-        }
+      // The legacy transport builds the resumed agent from the profile's config. On the shared gateway
+      // the stored session's frozen policy carries its own route, so only a failed resume asks.
+      return (gw.isCanonical ? Promise.resolve(null) : rpc<SetupStatusResponse>('setup.status', {}))
+        .then(setup => {
+          if (flight !== attachmentFlight.current) {
+            return
+          }
 
-        if (setup?.provider_configured === false) {
-          panel(setupRequiredTitle(), buildSetupRequiredSections())
-          patchUiState({ status: t('session.status.setupRequired') })
+          if (setup?.provider_configured === false) {
+            panel(setupRequiredTitle(), buildSetupRequiredSections())
+            patchUiState({ status: t('session.status.setupRequired') })
 
-          return
-        }
+            return
+          }
 
-        const request = gw.request<SessionResumeResult>('session.resume', { cols: colsRef.current, session_id: id })
+          const pendingDetach = canonicalDetachFlights.current.get(id)
+          const hold = gw.holdAttach?.(id) ?? null
 
-        return request
-          .then(raw => {
-            const r = asRpcResult<SessionResumeResult>(raw)
+          const request = pendingDetach
+            ? pendingDetach.then(() =>
+                flight === attachmentFlight.current
+                  ? gw.request<SessionResumeResult>('session.resume', { cols: colsRef.current, session_id: id })
+                  : null
+              )
+            : gw.request<SessionResumeResult>('session.resume', { cols: colsRef.current, session_id: id })
 
-            if (flight !== attachmentFlight.current) {
-              return
-            }
+          return request
+            .then(raw => {
+              const r = asRpcResult<SessionResumeResult>(raw)
 
-            if (!r) {
-              sys(`error: ${t('session.common.invalidResponse', 'session.resume')}`)
+              if (flight !== attachmentFlight.current) {
+                discardStaleAttachment(r)
 
-              return patchUiState({ status: 'ready' })
-            }
+                return
+              }
 
-            const storedSid = r.session_key || r.info?.stored_session_id || r.stored_session_id || r.resumed || id
-            const info = r.info ? { ...r.info, stored_session_id: storedSid } : null
-            const running = Boolean(r.running || r.status === 'working' || r.status === 'waiting')
-            // A successful resume authorizes the requested source → canonical
-            // successor mapping; ordinary focus changes never migrate input.
-            migratePendingInputs(destination, r.session_id, info?.stored_session_id)
-            const requestCards = sessionRequestOverlays(r.open_requests)
-            resetSession()
-            patchOverlayState(requestCards)
-            setSessionStartedAt(r.started_at ? r.started_at * 1000 : Date.now())
-            const resumed = [...toTranscriptMessages(r.messages), ...liveSessionInflightMessages(r.inflight)]
-            setHistoryItems(info ? [introMsg(info), ...resumed] : resumed)
-            writeActiveSessionFile(storedSid)
-            patchUiState({
-              busy: running,
-              info,
-              sid: r.session_id,
-              gatewayConnected: true,
-              status: statusFromLiveSession(r.status ?? undefined, running),
-              storedSid,
-              usage: usageFrom(info)
+              if (!r) {
+                sys(`error: ${t('session.common.invalidResponse', 'session.resume')}`)
+
+                return patchUiState({ status: 'ready' })
+              }
+
+              const storedSid = r.session_key || r.info?.stored_session_id || r.stored_session_id || r.resumed || id
+              const info = r.info ? { ...r.info, stored_session_id: storedSid } : null
+
+              const running = Boolean(r.running || r.status === 'working' || r.status === 'waiting')
+
+              // A successful resume authorizes the requested source → canonical
+              // successor mapping; ordinary focus changes never migrate input.
+              migratePendingInputs(destination, r.session_id, info?.stored_session_id)
+              resetSession()
+              setSessionStartedAt(r.started_at ? r.started_at * 1000 : Date.now())
+
+              const resumed = [...toTranscriptMessages(r.messages), ...liveSessionInflightMessages(r.inflight)]
+
+              setHistoryItems(info ? [introMsg(info), ...resumed] : resumed)
+              writeActiveSessionFile(storedSid)
+
+              if (r.messages?.length || r.message_count) {
+                markSessionPersisted(storedSid) // stored history (message_count covers a hydrating resume)
+              }
+
+              patchUiState({
+                busy: running,
+                info,
+                sid: r.session_id,
+                gatewayConnected: true,
+                status: statusFromLiveSession(r.status ?? undefined, running),
+                storedSid,
+                usage: usageFrom(info)
+              })
+              gw.hydrateSharedPrompts?.(r)
+              hydrateLiveSessionInflight(r.inflight)
+              gw.settleAttach?.(hold, r)
+
+              if (r.pending_connection) {
+                applyConnectionRequest(r.pending_connection)
+              } else {
+                clearConnectionOperation()
+              }
+
+              cancelResumeScrollRef.current?.()
+              cancelResumeScrollRef.current = scheduleResumeScrollToBottom(scrollRef)
+
+              if (previousSid && previousSid !== r.session_id) {
+                void closeSession(previousSid)
+              }
+
+              adoptAttachment(r, previousSid, previousSubscription, true)
             })
-            hydrateLiveSessionInflight(r.inflight)
+            .catch(async (e: Error) => {
+              if (flight !== attachmentFlight.current) {
+                return
+              }
 
-            if (r.pending_connection) {
-              applyConnectionRequest(r.pending_connection)
-            } else {
-              clearConnectionOperation()
-            }
+              sys(`error: ${e.message}`)
 
-            cancelResumeScrollRef.current?.()
-            cancelResumeScrollRef.current = scheduleResumeScrollToBottom(scrollRef)
+              const setup = gw.isCanonical ? await rpc<SetupStatusResponse>('setup.status', {}) : null
 
-            if (previousSid && previousSid !== r.session_id) {
-              void closeSession(previousSid)
-            }
-          })
-          .catch((e: Error) => {
-            if (flight !== attachmentFlight.current) {
-              return
-            }
+              if (flight !== attachmentFlight.current) {
+                return
+              }
 
-            sys(`error: ${e.message}`)
-            patchUiState({ status: 'ready' })
-          })
-      })
+              if (setup?.provider_configured === false) {
+                panel(setupRequiredTitle(), buildSetupRequiredSections())
+
+                return patchUiState({ status: t('session.status.setupRequired') })
+              }
+
+              patchUiState({ status: 'ready' })
+            })
+            .finally(() => gw.settleAttach?.(hold))
+        })
+        .finally(() => finishAttachment(flight))
     },
-    [closeSession, colsRef, gw, panel, resetSession, rpc, scrollRef, setHistoryItems, setSessionStartedAt, sys]
+    [
+      adoptAttachment,
+      closeSession,
+      colsRef,
+      discardStaleAttachment,
+      finishAttachment,
+      gw,
+      panel,
+      resetSession,
+      rpc,
+      scrollRef,
+      setHistoryItems,
+      setSessionStartedAt,
+      sys
+    ]
   )
 
   const guardBusySessionSwitch = useCallback(
@@ -514,9 +833,9 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
     () => ({
       activateLiveSession,
       closeForExit,
+      closeLiveView,
       closeSession,
       guardBusySessionSwitch,
-      hasSessionSelection: () => attachmentFlight.current > 0,
       newLiveSession,
       newSession,
       resetSession,
@@ -527,6 +846,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
     [
       activateLiveSession,
       closeForExit,
+      closeLiveView,
       closeSession,
       guardBusySessionSwitch,
       newLiveSession,

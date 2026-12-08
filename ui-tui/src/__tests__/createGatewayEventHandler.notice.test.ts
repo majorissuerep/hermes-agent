@@ -32,7 +32,6 @@ const buildCtx = (appended: Msg[]) =>
     },
     session: {
       STARTUP_RESUME_ID: '',
-      hasSessionSelection: () => false,
       colsRef: ref(80),
       newSession: vi.fn(),
       resetSession: vi.fn(),
@@ -402,7 +401,7 @@ describe('createGatewayEventHandler', () => {
           'Command failed: python gateway_bootstrap.py --start\ngateway incompatible: runtime_protocol\n' +
           "gateway incompatible: another Hermes install's gateway owns this profile; stop it there: hermes gateway stop"
       },
-      type: 'runtime.start_timeout'
+      type: 'gateway.start_timeout'
     } as any)
 
     const messages = getTurnState().activity.map(a => a.text)

@@ -40,14 +40,7 @@ def boba_like(tmp_path, monkeypatch):
     (pet_dir / "pet.json").write_text(
         '{"id":"boba","displayName":"Boba","description":"d","spritesheetPath":"spritesheet.webp"}'
     )
-    from hermes_security import vault
-    from hermes_security.migrate import migrate_home
-
-    monkeypatch.setattr(vault, "_SCRYPT_N", 1024)
-    result = migrate_home(home, "synthetic pet consumer fixture password")
-    assert result.ok
-    yield "boba"
-    vault.clear_vault_cache()
+    return "boba"
 
 
 def _make_cli():
@@ -147,6 +140,7 @@ def test_pet_resolve_config_enables_and_disables(boba_like):
 
 
 def test_pet_fragments_render_kitty_placeholders(boba_like):
+    from agent import terminal_image
     from agent.pet import render
 
     cli_obj = _make_cli()
@@ -162,7 +156,7 @@ def test_pet_fragments_render_kitty_placeholders(boba_like):
     assert any("\U0010eeee" in text for _, text in frags)
     payload = cli_obj._pet_kitty_payload_for("idle")
     assert payload is not None
-    color = render.kitty_color_hex(payload["image_id"])
+    color = terminal_image.kitty_color_hex(payload["image_id"])
     assert all(f"fg:{color}" in style for style, text in frags if text != "\n")
     assert cli_obj._pet_widget_height() > 0
 

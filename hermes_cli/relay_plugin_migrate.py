@@ -152,13 +152,14 @@ def _comment_out_legacy_lines(lines: list[str], names: set[str]) -> list[str]:
 def migrate_profile_relay_env(home: Path, *, validate: bool = True) -> RelayMigrationResult:
     """Migrate ONE profile home's ``.env``. Never raises for a no-op; a Relay import/validation failure
     leaves ``.env`` untouched and is reported in ``validation_error``."""
-    from hermes_cli.config import _env_line_defines_key, _quote_env_value, _read_env_lines, _write_env_lines
+    from hermes_cli.config import _env_line_defines_key, _quote_env_value
+    from hermes_cli.env_file_io import read_env_lines, write_env_lines
     result = RelayMigrationResult(home=home)
     env_path = home / ".env"
     if not env_path.is_file():
         result.skipped_reason = "no .env"
         return result
-    lines = _read_env_lines(env_path)
+    lines = read_env_lines(env_path)
     env: dict[str, str] = {}
     for line in lines:
         stripped = line.strip()
@@ -196,7 +197,7 @@ def migrate_profile_relay_env(home: Path, *, validate: bool = True) -> RelayMigr
         if new_lines and not new_lines[-1].endswith("\n"):
             new_lines[-1] += "\n"
         new_lines.append(f"{RELAY_PLUGINS_CONFIG_ENV}={_quote_env_value(str(toml_path))}\n")
-    _write_env_lines(env_path, new_lines, preserve_mode=True)
+    write_env_lines(env_path, new_lines, preserve_mode=True)
     result.toml_path = toml_path
     result.migrated_vars = legacy
     return result

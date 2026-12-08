@@ -191,12 +191,12 @@ class TestSpentShrinkFallsBack:
         agent = self._Agent()
         err = _FakeApiError(400, "Please make sure your payload is below 26214400 bytes in size.")
         retry = SimpleNamespace(
-            image_shrink_retry_attempted=shrink_attempted, copilot_stale_cred_retry_attempted=False,
+            image_shrink_retry_attempted=shrink_attempted, provider_stale_refresh_attempted=False,
             primary_recovery_attempted=False, restart_with_redirected_messages=False,
         )
         classified = classify_api_error(err, provider="custom")
         assert classified.reason == FailoverReason.image_too_large
-        with patch("agent.conversation_loop._is_copilot_provider", lambda a: False), patch(
+        with patch("agent.conversation_loop._credential_refresh_profile", lambda a: None), patch(
             "agent.conversation_loop._arm_fallback_restart", lambda agent, msgs, prompt, retry: prompt
         ), patch("agent.turn_api_error.compute_error_backoff", lambda *a, **k: 0), patch(
             "agent.turn_api_error.interruptible_backoff_sleep", lambda *a, **k: None
@@ -231,7 +231,7 @@ class TestImagePatchBudgetShrink:
 
         from PIL import Image
 
-        from agent.conversation_compression import try_shrink_image_parts_in_messages
+        from agent.conversation_compression_image_shrink import try_shrink_image_parts_in_messages
 
         err = _FakeApiError(
             status_code=400,
@@ -493,9 +493,13 @@ class TestShrinkImagePartsHelper:
 
         # _resize_image_for_vision returns small for the shrinkable input but
         # echoes the oversized payload back for the unshrinkable one.
-        def fake_resize(data, *a, **kw):
-            # The helper passes decoded bytes directly; the 6000 KB source stays "big".
-            size = len(data)
+        def fake_resize(path, *a, **kw):
+            # The temp file written by the helper contains the decoded bytes;
+            # distinguish by size — the 6000 KB source stays "big".
+            try:
+                size = path.stat().st_size
+            except Exception:
+                size = 0
             if size > 5500 * 1024:
                 return unshrinkable  # can't reduce — echo oversized back
             return small

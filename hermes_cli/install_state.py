@@ -16,7 +16,6 @@ import enum
 import json
 import os
 import re
-import sqlite3
 import sys
 import threading
 from collections.abc import Callable, Iterable, Iterator
@@ -78,7 +77,7 @@ class Places:
 
         return cls(
             markers=tuple(_expand_all(known_dirs.machine_marker_files())),
-            sources=(_active_root, _home_globs, _shared_auth_dir, _registry_home, _launcher_root),
+            sources=(_active_root, _home_globs, _shared_auth_dir, _registry_home, _service_homes, _launcher_root),
             protected=_protected_dirs(),
         )
 
@@ -236,7 +235,8 @@ def _shared_auth_dir() -> Iterable[Path]:
 
 def _registry_home() -> Iterable[Path]:
     """The ``HERMES_HOME`` older Windows installers saved for the user (the desktop honours it)."""
-    return ()
+    if sys.platform != "win32":
+        return ()
     import winreg
 
     try:
@@ -247,8 +247,38 @@ def _registry_home() -> Iterable[Path]:
     return (Path(os.path.expandvars(str(value))),) if str(value).strip() else ()
 
 
+def _service_homes() -> Iterable[Path]:
+    """The ``HERMES_HOME`` of every gateway service this OS user runs: its own definitions, the
+    machine-wide units that run as it, and the launchers its Scheduled Tasks start. Another account's
+    gateway is that account's install."""
+    from hermes_cli import gateway_windows
+    from hermes_platform.resolver import known_dirs
+
+    for machine_wide, globs in ((False, known_dirs.gateway_service_definition_globs()),
+                                (True, known_dirs.system_gateway_service_definition_globs())):
+        for definition in _expand_all(globs):
+            yield from _definition_homes(definition, machine_wide=machine_wide)
+    for launcher in gateway_windows.registered_task_launchers():
+        yield from _definition_homes(Path(launcher), machine_wide=False, follow=False)
 
 
+def _definition_homes(definition: Path, *, machine_wide: bool, follow: bool = True) -> Iterator[Path]:
+    """The homes one definition names, and those named by the launchers it starts (the Windows
+    Startup-folder fallback names only its launcher). Unreadable: none."""
+    from hermes_cli.gateway_runtime_service_identity import launcher_text
+    from hermes_cli.gateway_service_owner import service_definition_homes, service_definition_launchers
+
+    try:
+        text = launcher_text(_read_bytes(definition))
+    except (OSError, UnicodeError, ValueError):
+        return
+    account = _unit_account(text) or ("root" if machine_wide else None)
+    if account is not None and not _is_this_account(account):
+        return
+    yield from (Path(home.strip().strip('"')) for home in service_definition_homes(text))
+    if follow:
+        for launcher in service_definition_launchers(text):
+            yield from _definition_homes(Path(launcher), machine_wide=False, follow=False)
 
 
 def _unit_account(unit: str) -> str | None:
@@ -292,6 +322,8 @@ def _launcher_root() -> Iterable[Path]:
 
 
 def root_evidence(root: Path, places: Places) -> Finding | None:
+    from persistence.core.errors import STORE_FAILURES
+
     if _is_protected(root, places):
         return Finding(Evidence.UNREADABLE, root)
     home = _Root(root, places.protected)
@@ -299,7 +331,7 @@ def root_evidence(root: Path, places: Places) -> Finding | None:
         try:
             if check(home):
                 return Finding(evidence, root)
-        except (OSError, ValueError, UnicodeError, sqlite3.Error):
+        except (OSError, ValueError, UnicodeError, *STORE_FAILURES):
             return Finding(Evidence.UNREADABLE, root)
     return None
 
@@ -399,25 +431,23 @@ def _provider_login(home: _Root) -> bool:
 
 
 _DB_BUSY_SECONDS = 1.0
-_DB_BUSY_ERRORS = frozenset({"SQLITE_BUSY", "SQLITE_LOCKED"})
 
 
 def _messages(home: _Root) -> bool:
+    from persistence.core.errors import StoreContention
+    from persistence_assembly import open_persistence_reader
+
     db = home.file("state.db")
     if not db.is_file():
         return False
-    # Read-only URI, never the state registry: that opens a writer and migrates a schema we do not own.
+    # The read-only door, never a writer: that would migrate a schema we do not own.
     try:
-        with contextlib.closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=_DB_BUSY_SECONDS)) as conn:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone() is None:
-                return False
-            return conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None
-    except sqlite3.OperationalError as exc:
-        # Still locked after sqlite's own retries: a first boot is creating or healing this database
+        with open_persistence_reader(db, patience_s=_DB_BUSY_SECONDS) as store:
+            return store.messages.has_any_message()
+    except StoreContention:
+        # Still locked after the reader's wait: a first boot is creating or healing this database
         # right now. A lock is not a message, and reading it as "unreadable" would cost a new user the trial.
-        if getattr(exc, "sqlite_errorname", "") in _DB_BUSY_ERRORS:
-            return False
-        raise
+        return False
 
 
 CHECKS: tuple[tuple[Evidence, Callable[[_Root], bool]], ...] = (
@@ -433,10 +463,14 @@ CHECKS: tuple[tuple[Evidence, Callable[[_Root], bool]], ...] = (
 # ── small readers ─────────────────────────────────────────────────────────────────────────────
 
 
-def _read_text(path: Path) -> str:
+def _read_bytes(path: Path) -> bytes:
     if path.stat().st_size > _MAX_FILE_BYTES:
         raise ValueError(f"{path} is larger than {_MAX_FILE_BYTES} bytes")
-    return path.read_text(encoding="utf-8-sig")
+    return path.read_bytes()
+
+
+def _read_text(path: Path) -> str:
+    return _read_bytes(path).decode("utf-8-sig")
 
 
 def _read_mapping(path: Path, parse: Callable[[str], Any]) -> dict[str, Any]:

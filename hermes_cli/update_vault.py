@@ -1,144 +1,177 @@
-"""Private vault transport across source-update interpreters.
+"""The key of an encrypted home across the interpreters of a source update. Stdlib only.
 
-Preparation runs without site-packages. Its envelope operations stay in the
-unlocked parent; only the selected application interpreter adopts vault keys.
-The channel is an inherited OS pipe, never a password or key in the environment,
-request files, or a package-manager worker.
+An update's preparation stages run without site-packages (``-I -S``: the completion bootstrap, the
+historical takeover), so they cannot decrypt anything. They only carry the key they are handed:
+
+- a fork updater before 2.0 hands it over the inherited pipe named by ``HERMES_UPDATE_VAULT_CHANNEL``
+  (its ``hermes_cli/update_vault.py``: a JSON list of ``{home, key}``, then envelope requests this tree
+  never sends);
+- this tree hands it over the one-shot pipe ``HERMES_VAULT_KEY_FD`` (``hermes_security.handoff``).
+
+A stage gives it to a helper that reads the encrypted homes' plugin selection for PM, whose runtime
+cannot decrypt (``pm.sealed_selections``), and to the next application interpreter, whose startup gate
+adopts it (``hermes_cli.encrypted_home_gate``). Never argv, environment or disk.
+
+``has_owner`` and ``child_vault`` keep the names a fork updater before 2.0 imports from this module
+after its checkout swap (tests/compat/old_updater_surface.json).
 """
+
 from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
-from contextvars import copy_context
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 
-_CHANNEL = "HERMES_UPDATE_VAULT_CHANNEL"
-_parent = None
-_keys: list[dict] = []
-_exchange_lock = threading.Lock()
+CHANNEL_ENV = "HERMES_UPDATE_VAULT_CHANNEL"
+_HELPER_TIMEOUT_S = 300
 
 
-def _send(connection, value):
-    connection.send_bytes(json.dumps(value).encode("utf-8"))
+def _channel_keys() -> list[dict]:
+    """The ``{home, key}`` entries a fork updater before 2.0 sent over its channel, which is then closed
+    (that updater serves envelope requests until the channel ends; this tree sends none)."""
+    handle = os.environ.pop(CHANNEL_ENV, None)
+    if not handle or not handle.isdigit():
+        return []
+    from multiprocessing.connection import Connection
+
+    connection = Connection(int(handle))
+    try:
+        entries = json.loads(connection.recv_bytes().decode("utf-8"))
+    except (EOFError, OSError, ValueError):
+        return []
+    finally:
+        connection.close()
+    return [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
 
 
-def _receive(connection):
-    return json.loads(connection.recv_bytes().decode("utf-8"))
+def take_update_key(home: str | Path) -> bytes | None:
+    """The key of *home*'s encrypted home handed to this stage (consumed), or None: a plain home, or
+    an updater that handed none over."""
+    from hermes_security.detect import vault_home
+    from hermes_security.handoff import take_inherited_key
+
+    key = take_inherited_key()
+    entries = _channel_keys()
+    owner = vault_home(home)
+    if owner is None or key is not None:
+        return key if owner is not None else None
+    for entry in entries:
+        if Path(str(entry.get("home"))).resolve() == owner:
+            return base64.b64decode(str(entry.get("key")), validate=True)
+    return None
+
+
+@contextmanager
+def key_for_child(key: bytes | None, env: dict[str, str]):
+    """The ``pass_fds`` that hand *key* to one child (its descriptor named in *env*); ``()`` without a key."""
+    from hermes_security.handoff import KEY_FD_ENV, pipe_key
+
+    env.pop(KEY_FD_ENV, None)
+    if key is None:
+        yield ()
+        return
+    read_fd, additions = pipe_key(key)
+    env.update(additions)
+    try:
+        yield (read_fd,)
+    finally:
+        os.close(read_fd)
+        env.pop(KEY_FD_ENV, None)
+
+
+# Runs in the update's interpreter WITH its site-packages (or the selected generation's, activated):
+# adopts the handed key and prints the sealed homes' plugin selection (only what PM reads) as JSON.
+_SELECTION_HELPER = """
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root))
+try:
+    import cryptography  # noqa: F401
+except ImportError:
+    from pm.environments import activate_dependencies
+    activate_dependencies(root)
+from hermes_constants import get_hermes_home
+from hermes_security.detect import vault_home
+from hermes_security.handoff import take_inherited_key
+from hermes_security.vault import adopt_key
+from pm import sealed_selections
+from pm.plugins_state import dependency_homes, read_home_selection
+adopt_key(vault_home(get_hermes_home()), take_inherited_key())
+found = {}
+for home in dependency_homes():
+    if sealed_selections.is_sealed(home / "config.yaml"):
+        selection = read_home_selection(home)
+        if selection is not None:
+            found[str((home / "config.yaml").resolve())] = sealed_selections.projection(selection)
+print(json.dumps(found))
+"""
+
+
+def supply_sealed_selections(root: Path, key: bytes | None) -> None:
+    """Give PM the plugin selection of every encrypted dependency home (``pm.sealed_selections``), read
+    by a helper that holds *key*. Nothing to do when no selection is sealed; without a key PM refuses
+    the sealed one, and the update leaves its dependencies owed."""
+    from pm import sealed_selections
+    from pm.plugins_state import dependency_homes
+
+    if key is None or not sealed_selections.unreadable(dependency_homes()):
+        return
+    env = {name: value for name, value in os.environ.items() if not name.startswith("PYTHON")}
+    with key_for_child(key, env) as fds:
+        done = subprocess.run([sys.executable, "-I", "-B", "-c", _SELECTION_HELPER, str(root)], env=env,
+                              pass_fds=fds, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=_HELPER_TIMEOUT_S, check=False)
+    lines = done.stdout.strip().splitlines()
+    if done.returncode != 0 or not lines:
+        detail = (done.stderr.strip().splitlines() or ["no output"])[-1]
+        raise RuntimeError(f"could not read the encrypted home's plugin selection: {detail}")
+    sealed_selections.supply(json.loads(lines[-1]))
 
 
 def has_owner() -> bool:
-    global _parent, _keys
-    handle = os.environ.pop(_CHANNEL, None)
-    if handle is not None:
-        if os.name == "nt":
-            from multiprocessing.connection import PipeConnection as Connection
-        else:
-            from multiprocessing.connection import Connection
-        _parent = Connection(int(handle))
-        _keys = _receive(_parent)
-    return _parent is not None
-
-
-def envelope_operation(operation: str, path: str, payload: str, purpose: str) -> str:
-    """Proxy only the PM envelope protocol, without loading application imports."""
-    if not has_owner():
-        raise RuntimeError("update vault owner is unavailable")
-    with _exchange_lock:
-        _send(_parent, [operation, path, payload, purpose])
-        result = _receive(_parent)
-    if "error" in result:
-        raise RuntimeError(result["error"])
-    return result["value"]
-
-
-def adopt_keys() -> None:
-    """Called after activating the selected interpreter, before state readers."""
-    if not has_owner():
-        if os.environ.get("HERMES_VAULT_KEY_FD") or os.environ.get("HERMES_SESSION_VAULT"):
-            from hermes_security.handoff import adopt_inherited_key
-
-            adopt_inherited_key()
-        return
-    from hermes_security.vault import adopt_unlocked_key
-
-    for entry in _keys:
-        adopt_unlocked_key(entry["home"], base64.b64decode(entry["key"], validate=True))
-
-
-def _serve(connection, keys, vault_module, inherited):
-    from pm.state_io import envelope_home
-
-    homes = {Path(entry["home"]).resolve() for entry in keys}
-    try:
-        _send(connection, keys)
-        while True:
-            operation, path, payload, purpose = _receive(connection)
-            try:
-                target = Path(path).resolve()
-                home = envelope_home(operation, path, purpose)
-                if home not in homes:
-                    raise ValueError("not an authorized update envelope operation")
-                if inherited:
-                    value = envelope_operation(operation, path, payload, purpose)
-                else:
-                    vault = vault_module.get_vault(home, allow_env_unlock=False)
-                    data = getattr(vault, operation)(base64.b64decode(payload, validate=True),
-                                                    purpose=purpose, relpath=target.relative_to(home).as_posix())
-                    value = base64.b64encode(data).decode("ascii")
-                result = {"value": value}
-            except Exception as exc:
-                result = {"error": f"{type(exc).__name__}: {exc}"}
-            _send(connection, result)
-    except (EOFError, BrokenPipeError, OSError):
-        pass  # The exclusively owned child has exited or failed to spawn.
-    finally:
-        connection.close()
+    """A fork updater before 2.0 asks whether this process proxies its envelopes: this tree never does."""
+    return False
 
 
 @contextmanager
 def child_vault(env: dict[str, str]):
-    """Popen kwargs for one trusted update child; works before/after a source swap.
-
-    Only ALREADY LOADED vault code is used in the pre-swap parent. A preparation
-    process forwards the same authority without importing cryptography itself.
-    """
-    inherited = has_owner()
-    vault_module = sys.modules.get("hermes_security.vault")
-    keys = list(_keys) if inherited else []
-    if not inherited and vault_module is not None:
-        keys = [{"home": str(home), "key": base64.b64encode(
-            vault_module.export_unlocked_key(home)).decode("ascii")}
-            for home in vault_module.unlocked_homes()]
-    env.pop(_CHANNEL, None)
+    """``Popen`` kwargs for a fork updater before 2.0 that first imports this module after its swap: its
+    unlocked keys go to the child over the channel it knows (``HERMES_UPDATE_VAULT_CHANNEL``)."""
+    vault = sys.modules.get("hermes_security.vault")
+    export = getattr(vault, "export_unlocked_key", None)
+    homes = getattr(vault, "unlocked_homes", None)
+    env.pop(CHANNEL_ENV, None)
+    keys = ([{"home": str(home), "key": base64.b64encode(export(home)).decode("ascii")} for home in homes()]
+            if callable(export) and callable(homes) else [])
     if not keys:
         yield {}
         return
-
     from multiprocessing import Pipe
 
     parent, child = Pipe(duplex=True)
-    handle = child.fileno()
-    if os.name == "nt":
-        import subprocess
-
-        os.set_handle_inheritable(handle, True)
-        startup = subprocess.STARTUPINFO()
-        startup.lpAttributeList = {"handle_list": [handle]}
-        kwargs = {"startupinfo": startup}
-    else:
-        kwargs = {"pass_fds": (handle,)}
-    env[_CHANNEL] = str(handle)
-    context = copy_context()
-    thread = threading.Thread(target=context.run, args=(_serve, parent, keys, vault_module, inherited),
-                              name="update-vault", daemon=True)
+    env[CHANNEL_ENV] = str(child.fileno())
+    # health: allow HX012 -- runs in a pre-2.0 updater's own interpreter: only its loaded modules, no profile scope to carry
+    thread = threading.Thread(target=_send_keys, args=(parent, keys), name="update-vault", daemon=True)
     thread.start()
     try:
-        yield kwargs
+        yield {"pass_fds": (child.fileno(),)}
     finally:
-        env.pop(_CHANNEL, None)
+        env.pop(CHANNEL_ENV, None)
         child.close()
         thread.join(timeout=5)
+
+
+def _send_keys(connection, keys: list[dict]) -> None:
+    try:
+        connection.send_bytes(json.dumps(keys).encode("utf-8"))
+        connection.recv_bytes()  # returns at the child's end of the channel
+    except (EOFError, OSError):
+        pass  # the child took the keys and closed the channel, or never started
+    finally:
+        connection.close()

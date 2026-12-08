@@ -1,20 +1,19 @@
-"""Release-channel checks and updates against actual repositories and HTTP feeds."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
-from threading import Thread
-from types import SimpleNamespace
+"""The fork's release channels against real repositories: stable is origin's highest annotated
+vX.Y.Z tag, main is origin's branch, and nothing else is published. No HTTP is involved."""
 import subprocess
-import urllib.request
-from urllib.parse import urlsplit
+from types import SimpleNamespace
 
 import pytest
 
-from hermes_cli import main, update_cmd
-from hermes_cli.source_releases import resolve_source_release
-from hermes_cli.update_channel import set_install_channel
+from hermes_cli import main, source_releases, update_cmd
+from hermes_cli.update_channel import default_channel, set_install_channel
 
-# The fixture serves release metadata over loopback; stable's real GitHub path is the subject.
+# The real ls-remote lookup against each fixture's local origin is the subject.
 pytestmark = pytest.mark.real_release_channels
+
+MIRROR_URLS = ("https://github.com/majorissuerep/hermes-agent.git", "git@github.com:majorissuerep/hermes-agent")
+FORGE_URLS = ("git@git.theincompetent.dev:unpossible/hermes-agent.git",
+              "https://git.theincompetent.dev/unpossible/hermes-agent")
 
 
 def git(root, *args):
@@ -23,131 +22,50 @@ def git(root, *args):
     ).stdout.strip()
 
 
-@pytest.fixture(params=["utf-8", "utf-8-sig"])
-def releases(tmp_path, monkeypatch, request):
+@pytest.fixture
+def releases(tmp_path, monkeypatch):
     origin = tmp_path / "origin"
     origin.mkdir()
     git(origin, "init", "-b", "main")
-    git(origin, "config", "user.name", "Release Fixture")
-    git(origin, "config", "user.email", "fixture@example.invalid")
-    git(origin, "config", "commit.gpgsign", "false")
-    git(origin, "config", "tag.gpgsign", "false")
+    for key, value in (("user.name", "Release Fixture"), ("user.email", "fixture@example.invalid"),
+                       ("commit.gpgsign", "false"), ("tag.gpgsign", "false")):
+        git(origin, "config", key, value)
     commits = []
     for label in ("old", "stable", "canary", "unpublished"):
         (origin / "content.txt").write_text(label, encoding="utf-8")
         git(origin, "add", ".")
         git(origin, "commit", "-m", label)
         commits.append(git(origin, "rev-parse", "HEAD"))
-    tags = {"stable": "v1.2.3", "canary": "v1.2.3+canary.20260911T125822Z"}
-    git(origin, "tag", "-a", tags["stable"], commits[1], "-m", "stable")
-    git(origin, "tag", "-a", tags["canary"], commits[2], "-m", "canary")
+    # v1.10.0 outranks v1.9.0 numerically (a text sort would pick v1.9.0).
+    git(origin, "tag", "-a", "v1.9.0", commits[0], "-m", "older release")
+    git(origin, "tag", "-a", "v1.10.0", commits[1], "-m", "stable")
+    # Not stable releases: a canary claim, a pre-release and a lightweight tag.
+    git(origin, "tag", "-a", "canary.20260911T125822Z-v1.10.0", commits[2], "-m", "canary")
+    git(origin, "tag", "-a", "v1.11.0-rc.1", commits[2], "-m", "release candidate")
     git(origin, "tag", "v99.0.0", commits[3])
-    git(origin, "tag", "v99.0.1+canary.20260912T125822Z", commits[3])
     checkout = tmp_path / "checkout"
     git(tmp_path, "clone", str(origin), str(checkout))
     git(checkout, "config", "user.name", "Release Fixture")
     git(checkout, "config", "user.email", "fixture@example.invalid")
     git(checkout, "config", "commit.gpgsign", "false")
+    git(checkout, "config", "tag.gpgsign", "false")
+    # An upstream-style release this clone carries but origin never published.
+    git(checkout, "tag", "-a", "v50.0.0", commits[3], "-m", "upstream release, absent from origin")
     git(checkout, "checkout", "--detach", commits[0])
-    assert checkout.is_relative_to(tmp_path) and checkout.resolve() != main.PROJECT_ROOT.resolve()
     monkeypatch.setattr(main, "PROJECT_ROOT", checkout)
-    # This synthetic Git repository contains release payloads, not a Hermes install.
-    # Actual installed import-health refusal is covered by recovery/cold-upgrade tests.
-    monkeypatch.setattr(update_cmd, "_critical_module_import_failures", lambda *a, **k: {})
     monkeypatch.setenv("HERMES_INSTALL_ROOT", str(checkout))
     monkeypatch.delenv("HERMES_MANAGED", raising=False)
-
-    responses = {}
-    requests = []
-    for channel, tag in tags.items():
-        responses[f"/releases/{channel}/index.html"] = (
-            f'<meta name="hermes-build" content="{tag}">'
-        )
-        responses[f"/repos/NousResearch/hermes-agent/releases/tags/{tag}"] = {
-            "tag_name": tag, "draft": False, "prerelease": channel == "canary",
-        }
-        responses[f"/repos/NousResearch/hermes-agent/commits/{tag}"] = {
-            "sha": commits[1 if channel == "stable" else 2],
-        }
-    responses["/repos/NousResearch/hermes-agent/releases/latest"] = {
-        "tag_name": tags["stable"], "draft": False, "prerelease": False,
-    }
-    responses["/releases/stable/release-candidates.json"] = {
-        "tag": tags["stable"], "commit": commits[1],
-    }
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            requests.append(self.path)
-            data = responses.get(self.path)
-            self.send_response(404 if data is None else 200)
-            self.end_headers()
-            if data is not None:
-                self.wfile.write((data if isinstance(data, str) else json.dumps(data)).encode(request.param))
-
-        def log_message(self, format, *args):
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    open_url = urllib.request.urlopen
-
-    def local_urlopen(request, *args, **kwargs):
-        url = request.full_url if isinstance(request, urllib.request.Request) else request
-        parsed = urlsplit(url)
-        return open_url(f"http://127.0.0.1:{server.server_port}{parsed.path}"
-                        + (f"?{parsed.query}" if parsed.query else ""), *args, **kwargs)
-
-    monkeypatch.setattr(urllib.request, "urlopen", local_urlopen)
-    # Legacy pointer tests below retain their HTTP/tag boundary. New CLI callers
-    # consume the protocol reader, whose complete schema is tested independently.
-    from hermes_cli import source_releases
-    def resolve_channel(name, repository):
-        record = {"name": name, "repository": repository, "state": "active",
-                  "policy": "source-branch" if name == "main" else "preview"}
-        manifest = None
-        if name == "main":
-            record["delivery"] = {"kind": "source-branch", "branch": "main"}
-        else:
-            manifest = {"request": {"commit": commits[1 if name == "stable" else 2],
-                "sourceVersion": tags[name].removeprefix("v"), "buildId": "legacy-fixture"}}
-        return SimpleNamespace(requested=record, terminal=record, manifest=manifest)
-    monkeypatch.setattr(source_releases, "_resolve_channel", resolve_channel)
-    yield SimpleNamespace(root=checkout, origin=origin, commits=commits,
-                          tags=tags, responses=responses, requests=requests)
-    server.shutdown()
-    server.server_close()
-    thread.join()
+    return SimpleNamespace(root=checkout, origin=origin, commits=commits)
 
 
-@pytest.mark.parametrize("git_cmd", [["git"], None], ids=["git", "no-git"])
-def test_stable_resolution_uses_promoted_pointer_not_highest_tag(releases, git_cmd):
-    assert resolve_source_release("stable", git_cmd, releases.root) == (
-        releases.tags["stable"], releases.commits[1],
-    )
-    assert releases.requests
+def _track(releases, url):
+    """Point origin at ``url``, served by the fixture's local origin (no network)."""
+    git(releases.root, "remote", "set-url", "origin", url)
+    git(releases.root, "config", f"url.{releases.origin.as_uri()}.insteadOf", url)
 
 
-@pytest.mark.parametrize("channel", ["stable", "canary"])
-@pytest.mark.parametrize("start", ["old", "ahead", "local"])
-def test_source_check_and_apply_land_on_selected_release(releases, monkeypatch, capsys, channel, start):
-    if start != "old":
-        git(releases.root, "checkout", "-b", "my-work", releases.commits[3])
-    if start == "local":
-        (releases.root / "my-work.txt").write_text("committed local work\n", encoding="utf-8")
-        git(releases.root, "add", ".")
-        git(releases.root, "commit", "-m", "local work")
-        (releases.root / "notes.txt").write_text("uncommitted notes\n", encoding="utf-8")
-    branch_sha = git(releases.root, "rev-parse", "HEAD")
-    set_install_channel(channel, releases.root)
-    before = git(releases.root, "rev-parse", "HEAD")
-    update_cmd._cmd_update_check()
-    assert releases.tags[channel] in capsys.readouterr().out
-    assert git(releases.root, "rev-parse", "HEAD") == before
-
-    # Exercise the real selection/fetch/checkout path, not dependency installation
-    # or live service management. No host OS is simulated.
+def _apply(monkeypatch, args):
+    """Run the real selection/fetch/checkout path, not dependency installation or services."""
     opts = update_cmd._UpdateOptions(
         pre_update_version=None, gw_input_fn=None,
         assume_yes=True, keep_stash=False, switch_branch=False, discard_local_changes=False,
@@ -159,13 +77,55 @@ def test_source_check_and_apply_land_on_selected_release(releases, monkeypatch, 
     monkeypatch.setattr(update_cmd, "_prepare_git_command", lambda **_: (False, ["git"], False))
     applied = []
     monkeypatch.setattr(update_cmd, "_complete_source_update", lambda request: applied.append(request))
-    args = SimpleNamespace(branch=None, channel=None, force_venv=True)
     update_cmd._cmd_update_impl(args, False)
-    expected = releases.commits[1 if channel == "stable" else 2]
+    return applied
+
+
+def test_stable_is_the_highest_annotated_release_tag_on_origin(releases):
+    """Lightweight, canary, pre-release and clone-only tags never become stable."""
+    assert source_releases.highest_stable_tag(["git"], "origin", releases.root) == ("v1.10.0", releases.commits[1])
+    target = source_releases.resolve_source_target("stable", ["git"], releases.root)
+    assert (target.commit, target.version) == (releases.commits[1], "1.10.0")
+
+
+def test_an_origin_without_an_annotated_release_has_no_stable(releases):
+    for tag in ("v1.9.0", "v1.10.0", "v1.11.0-rc.1"):
+        git(releases.origin, "tag", "-d", tag)
+    with pytest.raises(ValueError, match="no annotated vX.Y.Z release tag"):
+        source_releases.resolve_source_target("stable", ["git"], releases.root)
+
+
+def test_the_release_lookup_an_old_updater_loads_answers_with_the_annotated_tag(releases):
+    """``resolve_source_release`` (loaded by a pre-PM updater after the checkout swap) names stable's
+    tag and commit, and no release for a channel this fork does not publish or an origin without one."""
+    assert source_releases.resolve_source_release("stable", ["git"], releases.root) == ("v1.10.0", releases.commits[1])
+    assert source_releases.resolve_source_release("canary", ["git"], releases.root) == (None, None)
+    for tag in ("v1.9.0", "v1.10.0"):
+        git(releases.origin, "tag", "-d", tag)
+    assert source_releases.resolve_source_release("stable", ["git"], releases.root) == (None, None)
+
+
+@pytest.mark.parametrize("start", ["old", "ahead", "local"])
+def test_source_check_and_apply_land_on_the_stable_release(releases, monkeypatch, capsys, start):
+    if start != "old":
+        git(releases.root, "checkout", "-b", "my-work", releases.commits[3])
+    if start == "local":
+        (releases.root / "my-work.txt").write_text("committed local work\n", encoding="utf-8")
+        git(releases.root, "add", ".")
+        git(releases.root, "commit", "-m", "local work")
+        (releases.root / "notes.txt").write_text("uncommitted notes\n", encoding="utf-8")
+    branch_sha = git(releases.root, "rev-parse", "HEAD")
+    set_install_channel("stable", releases.root)
+    before = git(releases.root, "rev-parse", "HEAD")
+    update_cmd._cmd_update_check()
+    assert "v1.10.0" in capsys.readouterr().out
+    assert git(releases.root, "rev-parse", "HEAD") == before
+
+    applied = _apply(monkeypatch, SimpleNamespace(branch=None, channel=None, force_venv=True))
     assert len(applied) == 1
-    assert applied[0]["expected_sha"] == expected
+    assert applied[0]["expected_sha"] == releases.commits[1]
     assert applied[0]["source"] == str(releases.root.resolve())
-    assert git(releases.root, "rev-parse", "HEAD") == expected
+    assert git(releases.root, "rev-parse", "HEAD") == releases.commits[1]
     if start != "old":
         assert git(releases.root, "rev-parse", "my-work") == branch_sha
     if start == "local":
@@ -174,27 +134,31 @@ def test_source_check_and_apply_land_on_selected_release(releases, monkeypatch, 
     assert "Up to date with" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("channel", ["canary", "pm-preview"])
+def test_a_channel_the_fork_does_not_publish_is_refused(releases, monkeypatch, capsys, channel):
+    with pytest.raises(ValueError, match="only the stable and main update channels"):
+        set_install_channel(channel, releases.root)
+    with pytest.raises(SystemExit):
+        update_cmd._cmd_update_check(channel=channel)
+    assert "only the stable and main update channels" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        _apply(monkeypatch, SimpleNamespace(branch=None, channel=channel, force_venv=True))
+    assert "only the stable and main update channels" in capsys.readouterr().out
+    assert git(releases.root, "rev-parse", "HEAD") == releases.commits[0]
+
+
 def test_source_check_honors_transient_channel_without_rewriting_record(releases, capsys):
     set_install_channel("stable", releases.root)
-    args = SimpleNamespace(branch=None, channel="canary", check=True)
-    main.cmd_update(args)
-    assert releases.tags["canary"] in capsys.readouterr().out
+    main.cmd_update(SimpleNamespace(branch=None, channel="main", check=True))
+    assert "behind origin/main" in capsys.readouterr().out
     update_cmd._cmd_update_check()
-    assert releases.tags["stable"] in capsys.readouterr().out
+    assert "v1.10.0" in capsys.readouterr().out
 
 
-def test_fork_origin_uses_its_own_published_release_not_the_official_pointer(releases):
-    url = "https://github.com/Fixture/hermes-agent.git"
-    git(releases.root, "config", "remote.origin.url", url)
-    git(releases.root, "config", f"url.{releases.origin}.insteadOf", url)
-    tag = releases.tags["stable"]
-    git(releases.origin, "tag", "-f", tag, releases.commits[3])
-    releases.responses["/repos/Fixture/hermes-agent/releases/latest"] = {
-        "tag_name": tag, "draft": False, "prerelease": False,
-    }
-    releases.responses[f"/repos/Fixture/hermes-agent/commits/{tag}"] = {"sha": releases.commits[3]}
-    assert resolve_source_release("stable", ["git"], releases.root) == (tag, releases.commits[3])
-    assert not any(path.startswith("/releases/") for path in releases.requests)
+def test_main_check_follows_origin_main(releases, capsys):
+    set_install_channel("main", releases.root)
+    update_cmd._cmd_update_check()
+    assert "3 commits behind origin/main" in capsys.readouterr().out
 
 
 def test_zip_fallback_keeps_selected_repository_and_commit(releases, monkeypatch):
@@ -216,93 +180,31 @@ def test_zip_fallback_keeps_selected_repository_and_commit(releases, monkeypatch
                      releases.commits[2])]
 
 
-@pytest.mark.parametrize("git_cmd", [["git"], None], ids=["git", "no-git"])
-def test_selected_draft_never_falls_back_to_other_tags(releases, git_cmd):
-    releases.responses[f"/repos/NousResearch/hermes-agent/releases/tags/{releases.tags['stable']}"]["draft"] = True
-    assert resolve_source_release("stable", git_cmd, releases.root) == (None, None)
-    assert not any("/tags?" in path for path in releases.requests)
-
-
-def test_main_check_still_uses_branch_without_release_requests(releases, capsys):
-    set_install_channel("main", releases.root)
-    update_cmd._cmd_update_check()
-    assert "behind origin/main" in capsys.readouterr().out
-    assert releases.requests == []
-
-
-@pytest.mark.parametrize("channel", ["stable", "canary"])
-def test_origin_tag_cannot_substitute_a_fork_commit(releases, channel):
-    git(releases.origin, "tag", "-f", releases.tags[channel], releases.commits[3])
-    assert resolve_source_release(channel, ["git"], releases.root) == (None, None)
-    # Without git, the same selection remains pinned to the official commit.
-    assert resolve_source_release(channel) == (
-        releases.tags[channel], releases.commits[1 if channel == "stable" else 2],
-    )
-
-
-@pytest.mark.parametrize("channel", ["stable", "canary"])
-def test_missing_pointers_fall_back_only_to_published_releases(releases, channel):
-    releases.responses.pop("/releases/stable/release-candidates.json")
-    releases.responses.pop(f"/releases/{channel}/index.html")
-    published = releases.responses[f"/repos/NousResearch/hermes-agent/releases/tags/{releases.tags[channel]}"]
-    releases.responses["/repos/NousResearch/hermes-agent/releases/latest"] = published
-    releases.responses["/repos/NousResearch/hermes-agent/releases?per_page=100&page=1"] = [
-        {"tag_name": "v99.0.1+canary.20260912T125822Z", "draft": True, "prerelease": True},
-        published,
-    ]
-    assert resolve_source_release(channel, ["git"], releases.root) == (
-        releases.tags[channel], releases.commits[1 if channel == "stable" else 2],
-    )
-    assert not any("/tags?" in path for path in releases.requests)
-    assert f"/repos/NousResearch/hermes-agent/releases/tags/{releases.tags[channel]}" not in releases.requests
-
-
-def _track_official_origin(releases):
-    official = "https://github.com/NousResearch/hermes-agent.git"
-    git(releases.root, "remote", "set-url", "origin", official)
-    git(releases.root, "config", f"url.{releases.origin.as_uri()}.insteadOf", official)
-
-
-def test_stable_is_the_latest_published_github_release_without_r2(releases):
-    """Publishing a GitHub release is the only promotion stable needs: no R2 record or pointer."""
-    from hermes_cli import source_releases
-
-    def no_r2(name, repository):
-        raise AssertionError("stable must not read an R2 channel record")
-
-    source_releases._resolve_channel = no_r2
-    # A pointer naming a different build must not outrank the published release.
-    releases.responses["/releases/stable/release-candidates.json"] = {
-        "tag": "v99.0.0", "commit": releases.commits[3]}
+@pytest.mark.parametrize("url", [*MIRROR_URLS, *FORGE_URLS])
+def test_official_origins_default_to_stable_and_other_origins_to_main(releases, url):
+    _track(releases, url)
+    assert default_channel(releases.root) == "stable"
+    # The forge is not on GitHub: its release tags are read the same way, from origin.
     target = source_releases.resolve_source_target("stable", ["git"], releases.root)
-    assert (target.commit, target.version) == (releases.commits[1], "1.2.3")
-    assert not any(path.startswith("/releases/") for path in releases.requests)
+    assert target.commit == releases.commits[1]
+    for other in ("https://github.com/NousResearch/hermes-agent.git", "https://github.com/someone/hermes-agent.git"):
+        git(releases.root, "remote", "set-url", "origin", other)
+        assert default_channel(releases.root) == "main"
 
 
+@pytest.mark.parametrize("url", [MIRROR_URLS[0], FORGE_URLS[0]], ids=["mirror", "forge"])
 @pytest.mark.parametrize("start,expected", [(0, 1), (3, 3)], ids=["behind-release", "newer-than-release"])
 def test_default_stable_only_moves_forward_until_the_channel_is_chosen(releases, monkeypatch, capsys,
-                                                                       start, expected):
-    from hermes_cli.update_channel import default_channel
-
-    _track_official_origin(releases)
+                                                                       url, start, expected):
+    _track(releases, url)
     git(releases.root, "checkout", "--detach", releases.commits[start])
-    assert default_channel(releases.root) == "stable"
-    opts = update_cmd._UpdateOptions(
-        pre_update_version=None, gw_input_fn=None,
-        assume_yes=True, keep_stash=False, switch_branch=False, discard_local_changes=False,
-    )
-    monkeypatch.setattr(update_cmd, "_resolve_update_options", lambda *_: opts)
-    monkeypatch.setattr(update_cmd, "_begin_update_receipt_and_plan", lambda *_: None)
-    monkeypatch.setattr(main, "_run_pre_update_backup", lambda *_: None)
-    monkeypatch.setattr(main, "_pause_windows_gateways_for_update", lambda: None)
-    monkeypatch.setattr(update_cmd, "_prepare_git_command", lambda **_: (False, ["git"], False))
-    monkeypatch.setattr(update_cmd, "_complete_source_update", lambda request: None)
     # The Desktop passes the channel its check reported; naming the default is not a choice.
-    update_cmd._cmd_update_impl(SimpleNamespace(branch=None, channel="stable", force_venv=True), False)
+    _apply(monkeypatch, SimpleNamespace(branch=None, channel="stable", force_venv=True))
     assert git(releases.root, "rev-parse", "HEAD") == releases.commits[expected]
     update_cmd._cmd_update_check()
     assert ("No newer release" if start > 1 else "Up to date with") in capsys.readouterr().out
     # Persisting the channel is consent to land exactly on the release.
     set_install_channel("stable", releases.root)
-    update_cmd._cmd_update_impl(SimpleNamespace(branch=None, channel=None, force_venv=True), False)
+    _apply(monkeypatch, SimpleNamespace(branch=None, channel=None, force_venv=True))
     assert git(releases.root, "rev-parse", "HEAD") == releases.commits[1]
+    assert git(releases.root, "remote") == "origin"

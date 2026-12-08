@@ -1,9 +1,9 @@
+import type { SystemBatteryResponse } from '@hermes/shared/gateway-types'
 import { useStore } from '@nanostores/react'
 import { useEffect } from 'react'
 
-import type { SystemBatteryResponse } from '../gatewayTypes.js'
+import type { GatewayClient } from '../gatewayClient.js'
 import { asRpcResult } from '../lib/rpc.js'
-import type { LocalAgentClient } from '../localAgentClient.js'
 
 import type { BatteryCategory, BatteryInfo } from './interfaces.js'
 import { $uiState, patchUiState } from './uiStore.js'
@@ -42,7 +42,7 @@ export const toBatteryInfo = (r: null | SystemBatteryResponse): BatteryInfo | nu
  * 30s cadence is plenty to keep the read-out fresh without churn. When the
  * indicator is toggled off the cached reading is cleared.
  */
-export function useBatteryPoll(gw: LocalAgentClient) {
+export function useBatteryPoll(gw: GatewayClient) {
   const enabled = useStore($uiState).battery
 
   useEffect(() => {

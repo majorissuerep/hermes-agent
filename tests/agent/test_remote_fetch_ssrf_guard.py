@@ -1,7 +1,7 @@
 """Every remote-party-supplied URL fetch refuses internal targets before a socket opens.
 
 Provider response URLs, model-supplied image refs, manifest-derived pet URLs, and remote
-sitemap ``<loc>`` entries all route through ``tools.url_safety``: the URL is checked up
+sitemap ``<loc>`` entries all route through ``utils.url_safety``: the URL is checked up
 front and every redirect hop is re-validated at TCP connect. A loopback listener records
 hits — the invariant is that it sees none for the hostile target.
 """
@@ -52,22 +52,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 @pytest.fixture
 def listener(tmp_path, monkeypatch):
-    from hermes_security import vault
-
-    home = tmp_path / ".hermes"
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(vault, "_SCRYPT_N", 1024)
-    vault.init_vault(home, "synthetic SSRF fixture password")
-    vault.unlock(home, "synthetic SSRF fixture password")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    (tmp_path / ".hermes").mkdir()
     _Handler.hits = []
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    try:
-        yield f"http://127.0.0.1:{httpd.server_address[1]}", _Handler.hits
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        vault.clear_vault_cache()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}", _Handler.hits
+    httpd.shutdown()
 
 
 def _sitemap_catalog(url: str, monkeypatch):
@@ -102,8 +93,8 @@ SITES = {
     "pet/store::_download": lambda u, mp, tmp: importlib.import_module("agent.pet.store")._download(
         u, tmp / "sheet.png", timeout=5),
     "pet/manifest::fetch_manifest": lambda u, mp, tmp: _fetch_manifest(u, mp),
-    "tui_runtime/methods_images::_image_to_data_url": lambda u, mp, tmp: importlib.import_module(
-        "tui_runtime.methods_images")._image_to_data_url(u, 1_000_000),
+    "tui_gateway/methods_images::_image_to_data_url": lambda u, mp, tmp: importlib.import_module(
+        "tui_gateway.methods_images")._image_to_data_url(u, 1_000_000),
     "skills_hub_skillssh::_sitemap_catalog": lambda u, mp, tmp: _sitemap_catalog(u, mp),
 }
 
@@ -121,7 +112,7 @@ def _run(site, url, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("site", list(SITES))
 def test_remote_fetch_sites_refuse_internal_targets_before_connect(site, listener, monkeypatch, tmp_path):
-    from tools import url_safety
+    from utils import url_safety
 
     base, hits = listener
     suffix = "/index.xml" if "sitemap" in site else ("/manifest.json" if "manifest" in site else "/img.png")

@@ -21,7 +21,7 @@ from collections import Counter
 import pytest
 
 from tests.e2e.core.tui_pty._helpers import (
-    TmuxTui, cell_params, poll, require_tui, run_cells, words,
+    TmuxTui, cell_params, poll, private_tui_dir, require_tui, run_cells, words,
 )
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text
 
@@ -34,10 +34,7 @@ TURNS = 7
 WORDS_PER_REPLY = 200  # the replaced span must outweigh the summary template
 TOKEN = r"\bs\dw\d{3}\b"
 SUMMARY = "SUMMARYMARK compressed account of the earlier turns"
-# The startup race needs a fresh private gateway; reconnecting to an already
-# running deck host has no cold-start window in which to type /resume.
-CONFIG = ("sessions:\n  host: false\n"
-          "compression:\n  enabled: true\n  protect_last_n: 2\n  min_tail_user_messages: 1\n"
+CONFIG = ("compression:\n  enabled: true\n  protect_last_n: 2\n  min_tail_user_messages: 1\n"
           "  threshold_tokens: 1000000\n")
 TAIL = [TURNS]  # the protected tail: the last turn survives compression verbatim
 # Fresh TUIs that must each keep a /resume typed during startup. The race loses roughly a third
@@ -53,6 +50,15 @@ CELLS = [
     "slash_resume_no_word_twice", "slash_resume_tail_once", "summary_never_twice",
     "slash_resume_at_startup_survives",
 ]
+# cell -> (regex on the bug's own failure message, "#<issue> <symptom>"): XFAILs only while the cell
+# fails exactly that way, passes once the fix lands, and any other failure stays red.
+KNOWN: dict[str, tuple[str, str]] = {
+    "slash_resume_at_startup_survives": (
+        r"the resumed transcript is gone after startup: protected tail words not exactly once",
+        "#121456 /resume typed while the TUI starts is replaced by the startup session"),
+}
+
+
 def _reply(t: int) -> str:
     return " ".join(words(f"s{t}", WORDS_PER_REPLY))
 
@@ -126,11 +132,12 @@ def _first_tui(root, llm, cells, summaries: list[int]) -> str:
 def _startup_resume(root, llm, home_env: dict[str, str], sid: str, cells) -> None:
     """/resume typed while the status bar still reads 'summoning hermes…' must stick."""
     cells.phase = "slash_resume_at_startup"
+    tui_dir = private_tui_dir(root / "startup")
     landed = 0
     last = ""
     for i in range(STARTUP_TRIES * 3):
         tui = TmuxTui(root / "startup" / str(i), llm.base_url, cols=140, rows=200, write_home=False,
-                      env_extra=home_env)
+                      env_extra=home_env, tui_dir=tui_dir)
         try:
             tui.wait_raw()
             try:  # the status bar paints a moment after raw mode
@@ -205,4 +212,4 @@ def run(tmp_path_factory):
 
 @pytest.mark.parametrize("cell", cell_params(CELLS))
 def test_long_session_compress_and_resume_render_once(run, cell: str) -> None:
-    run.check(cell)
+    run.check(cell, KNOWN)

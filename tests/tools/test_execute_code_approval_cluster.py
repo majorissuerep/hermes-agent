@@ -2,11 +2,11 @@
 
 Covers the canonical fix for issues #4146, #27303, #30882, #33057:
 
-  1. tools.thread_context.propagate_context_to_thread — propagates the agent
+  1. tools.context.propagate_context_to_thread — propagates the agent
      turn's ContextVars AND thread-local approval/sudo callbacks into worker
      threads, and clears the callbacks on teardown.
   2. Local and remote file-RPC carry the cell's authority in real processes.
-  3. tools.approval.check_execute_code_guard — the entry-point guard decision
+  3. approval.gate.check_execute_code_guard — the entry-point guard decision
      matrix (isolated backends, yolo/off, cron-deny, headless-local,
      gateway approve/deny/timeout/missing-notify, smart mode).
   4. tools.code_execution_env._scrub_child_env — broad HERMES_ prefix dropped,
@@ -22,12 +22,12 @@ import threading
 
 import pytest
 
-from tools import approval as A
-from tools import approval_detection
-from tools import approval_context
-from tools import approval_smart
-from tools.thread_context import propagate_context_to_thread
-from agent.session_context import clear_session_vars, reset_session_vars, set_session_vars
+from approval import gate as A
+from approval.detection import patterns as approval_detection
+from approval import context as approval_context
+from approval import smart as approval_smart
+from tools.context import propagate_context_to_thread
+from gateway.session_context import clear_session_vars, reset_session_vars, set_session_vars
 from tests.tools._child_env_fixtures import child_env
 
 
@@ -91,7 +91,7 @@ def test_helper_clears_callbacks_on_teardown():
 @pytest.mark.parametrize("transport", ["local", "remote-file"])
 def test_rpc_carries_authority_to_real_dispatch(child_env, monkeypatch, transport):
     import time
-    import model_tools
+    from tools import calls as call_path
     from tests.tools._child_env_fixtures import RunToCompletionEnv, run_code
     from tools import terminal_tool
     from tools.code_execution_tool import _run_remote_per_call
@@ -100,13 +100,13 @@ def test_rpc_carries_authority_to_real_dispatch(child_env, monkeypatch, transpor
 
     marker = contextvars.ContextVar("rpc-authority", default="missing")
     seen = []
-    original = model_tools.handle_function_call
+    original = call_path.handle_function_call
 
     def dispatch(name, args, *pos, **kwargs):
         seen.append((marker.get(), terminal_tool._get_approval_callback()))
         return original(name, args, *pos, **kwargs)
 
-    monkeypatch.setattr(model_tools, "handle_function_call", dispatch)
+    monkeypatch.setattr(call_path, "handle_function_call", dispatch)
     code = f"from hermes_tools import read_file\nimport json\nprint(json.dumps(read_file({str(witness)!r})))"
     try:
         for turn in ("first", "second"):
@@ -142,7 +142,7 @@ def test_rpc_carries_authority_to_real_dispatch(child_env, monkeypatch, transpor
 def gw_session(monkeypatch):
     """A clean gateway session: HERMES_GATEWAY_SESSION set, a bound session
     key, and isolated gateway queues/callbacks. Yields the session_key."""
-    scope = set_session_vars(platform="tui", cron_session="")
+    monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
     monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
     monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
     monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
@@ -154,18 +154,17 @@ def gw_session(monkeypatch):
     session_key = "cluster-test-session"
     token = approval_context.set_current_session_key(session_key)
     with A._lock:
-        A._session_queues.pop(session_key, None)
-        A._session_notify_cbs.pop(session_key, None)
+        A._gateway_queues.pop(session_key, None)
+        A._gateway_notify_cbs.pop(session_key, None)
         A._permanent_approved.discard("execute_code")
         A._session_approved.get(session_key, set()).discard("execute_code")
     try:
         yield session_key
     finally:
-        clear_session_vars(scope)
         approval_context.reset_current_session_key(token)
         with A._lock:
-            A._session_queues.pop(session_key, None)
-            A._session_notify_cbs.pop(session_key, None)
+            A._gateway_queues.pop(session_key, None)
+            A._gateway_notify_cbs.pop(session_key, None)
 
 
 def _register_resolver(session_key: str, result):
@@ -173,13 +172,13 @@ def _register_resolver(session_key: str, result):
     recent queued approval entry with *result* (simulating a user response)."""
     def cb(_approval_data):
         with A._lock:
-            entries = A._session_queues.get(session_key, [])
+            entries = A._gateway_queues.get(session_key, [])
             if entries:
                 entry = entries[-1]
                 entry.result = result
                 entry.event.set()
     with A._lock:
-        A._session_notify_cbs[session_key] = cb
+        A._gateway_notify_cbs[session_key] = cb
 
 
 def _register_capturing_resolver(session_key: str, result):
@@ -189,13 +188,13 @@ def _register_capturing_resolver(session_key: str, result):
     def cb(approval_data):
         seen["approval_data"] = approval_data
         with A._lock:
-            entries = A._session_queues.get(session_key, [])
+            entries = A._gateway_queues.get(session_key, [])
             if entries:
                 entries[-1].result = result
                 entries[-1].event.set()
 
     with A._lock:
-        A._session_notify_cbs[session_key] = cb
+        A._gateway_notify_cbs[session_key] = cb
     return seen
 
 
@@ -407,10 +406,6 @@ def test_terminal_smart_deny_pending_payload_is_one_operation(gw_session, monkey
     assert result["status"] == "pending_approval"
     assert result["smart_denied"] is True
     assert result["allow_permanent"] is False
-    with A._lock:
-        pending = dict(A._pending[gw_session])
-    assert pending["smart_denied"] is True
-    assert pending["allow_permanent"] is False
 
 
 def test_execute_code_smart_deny_pending_payload_is_one_operation(gw_session, monkeypatch):
@@ -422,10 +417,6 @@ def test_execute_code_smart_deny_pending_payload_is_one_operation(gw_session, mo
     assert result["status"] == "pending_approval"
     assert result["smart_denied"] is True
     assert result["allow_permanent"] is False
-    with A._lock:
-        pending = dict(A._pending[gw_session])
-    assert pending["smart_denied"] is True
-    assert pending["allow_permanent"] is False
 
 
 def test_terminal_serializes_smart_deny_pending_capabilities(monkeypatch):

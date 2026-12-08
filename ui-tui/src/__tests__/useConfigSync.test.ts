@@ -11,6 +11,7 @@ import {
   normalizeStatusBar,
   syncMcpReload
 } from '../app/useConfigSync.js'
+import { $programResumeEnabled } from '../lib/programResume.js'
 
 describe('applyDisplay', () => {
   beforeEach(() => {
@@ -154,6 +155,20 @@ describe('applyDisplay', () => {
 
     expect($uiState.get().sections).toEqual({ activity: 'hidden' })
   })
+
+  it('tracks display.program_resume and preserves it on config RPC failure', () => {
+    const setBell = vi.fn()
+    $programResumeEnabled.set(null)
+
+    applyDisplay({ config: { display: {} } }, setBell)
+    expect($programResumeEnabled.get()).toBe(true)
+
+    applyDisplay({ config: { display: { program_resume: false } } }, setBell)
+    expect($programResumeEnabled.get()).toBe(false)
+
+    applyDisplay(null, setBell)
+    expect($programResumeEnabled.get()).toBe(false)
+  })
 })
 
 describe('normalizeStatusBar', () => {
@@ -226,7 +241,7 @@ describe('normalizeBusyInputMode', () => {
 
   it('defaults to queue for missing/unknown values (TUI-only override)', () => {
     // CLI / messaging adapters keep `interrupt` as the framework default
-    // (see hermes_cli/config.py + tui_runtime/server.py::_load_busy_input_mode);
+    // (see hermes_cli/config.py + tui_gateway/server.py::_load_busy_input_mode);
     // the TUI ships `queue` because typing a follow-up while the agent
     // streams is the common authoring pattern and an unintended interrupt
     // loses work.
@@ -373,11 +388,32 @@ describe('syncMcpReload (revision-aware ack)', () => {
     expect(state.inFlight).toBe(false)
     expect(onReloaded).not.toHaveBeenCalled()
 
-    // Next poll tick: the server recovered — the SAME revision goes through.
+    // A later poll tick past the backoff: the server recovered — the SAME revision goes through.
     gw.request = vi.fn(() => Promise.resolve({ status: 'reloaded', loaded_rev: 'rev-b' }))
-    await syncMcpReload(gw, 's1', 'rev-b', state, onReloaded)
+    await syncMcpReload(gw, 's1', 'rev-b', state, onReloaded, () => Date.now() + 60_000)
     expect(state.accepted).toBe('rev-b')
     expect(onReloaded).toHaveBeenCalledTimes(1)
+  })
+
+  // #141769: a refused revision (one parked MCP server) was re-sent every 5 s poll forever.
+  it('backs off a refused revision instead of retrying it every poll tick', async () => {
+    const gw = { request: vi.fn(() => Promise.reject(new Error('mcp_servers_unavailable'))), on: vi.fn(), off: vi.fn() } as any
+    const state = freshState()
+    let clock = 0
+    const now = () => clock
+
+    // 30 minutes of 5 s poll ticks.
+    for (; clock < 30 * 60_000; clock += 5000) {
+      await syncMcpReload(gw, 's1', 'rev-b', state, undefined, now)
+    }
+
+    // Doubling to a 5-minute cap: a handful of retries, not 360.
+    expect(gw.request.mock.calls.length).toBeLessThan(12)
+    expect(state.accepted).toBe('rev-a')
+
+    // A NEW revision is not held behind the old one's backoff.
+    await syncMcpReload(gw, 's1', 'rev-c', state, undefined, now)
+    expect(gw.request.mock.calls.at(-1)).toEqual(['reload.mcp', { confirm: true, rev: 'rev-c', session_id: 's1' }])
   })
 
   it('does not advance on confirm_required (reload did not happen)', async () => {
@@ -440,19 +476,23 @@ describe('syncMcpReload (revision-aware ack)', () => {
 // + apply body is now shared as ``hydrateFullConfig()``, exercised
 // directly from both the initial hydration and the poll-tick body.
 describe('hydrateFullConfig', () => {
-  it('hydrates native profile preferences and preserves them on read failure', async () => {
+  it('hydrates the session busy preference instead of profile defaults and preserves it on read failure', async () => {
     patchUiState({ sid: 'owner', busyInputMode: 'queue' })
 
-    const request = vi.fn(async () => ({ config: { display: { busy_input_mode: 'steer' } } }))
+    const request = vi.fn(async (_method: string, params: any) =>
+      params.key === 'busy' ? { value: 'steer' } : { config: { display: { busy_input_mode: 'interrupt' } } }
+    )
 
-    const gw = { request } as any
+    const gw = { isCanonical: true, request } as any
     const scope = { sid: 'owner', isCurrent: () => true }
     await hydrateFullConfig(gw, vi.fn(), undefined, undefined, scope)
     expect(request).toHaveBeenCalledWith('config.get', { key: 'full', session_id: 'owner' })
-    expect(request).toHaveBeenCalledTimes(1)
+    expect(request).toHaveBeenCalledWith('config.get', { key: 'busy', session_id: 'owner' })
     expect($uiState.get().busyInputMode).toBe('steer')
-    request.mockImplementation(async () => {
-      throw new Error('disconnected')
+    request.mockImplementation(async (_method, params) => {
+      if (params.key === 'busy') {throw new Error('disconnected')}
+
+      return { config: { display: { busy_input_mode: 'interrupt' } } }
     })
     await hydrateFullConfig(gw, vi.fn(), undefined, undefined, scope)
     expect($uiState.get().busyInputMode).toBe('steer')
@@ -473,10 +513,7 @@ describe('hydrateFullConfig', () => {
     current = false
     patchUiState({ sid: 'new', busyInputMode: 'interrupt' })
 
-    for (const reply of replies) {
-      reply({ config: { display: { busy_input_mode: 'steer' } }, value: 'steer' })
-    }
-
+    for (const reply of replies) {reply({ config: { display: { busy_input_mode: 'steer' } }, value: 'steer' })}
     await pending
     expect(setBell).not.toHaveBeenCalled()
     expect($uiState.get().busyInputMode).toBe('interrupt')
@@ -529,10 +566,13 @@ describe('hydrateFullConfig', () => {
 
     const result = await hydrateFullConfig(gw, setBell, setVoiceRecordKey)
 
-    // A failed refresh must not replace the last known preferences.
+    // quietRpc() swallows the error and returns null; applyDisplay
+    // sees cfg=null and skips the voice setter (Copilot round-8).
     expect(result).toBeNull()
     expect(setVoiceRecordKey).not.toHaveBeenCalled()
-    expect(setBell).not.toHaveBeenCalled()
+    // bell setter still fires — applyDisplay's null-cfg path applies
+    // the documented bell default (false).
+    expect(setBell).toHaveBeenCalledWith(false)
   })
 
   it('threads through without a voice setter (back-compat call sites)', async () => {
@@ -543,5 +583,21 @@ describe('hydrateFullConfig', () => {
     // display flags (round-2 / round-8 invariant).
     await expect(hydrateFullConfig(gw, setBell)).resolves.toBeTruthy()
     expect(setBell).toHaveBeenCalledWith(true)
+  })
+})
+
+describe('hydrateVoiceMode (T9)', () => {
+  it("seeds the voice bit from the session's gateway /voice mode on the shared owner", async () => {
+    const request = vi.fn(async () => ({ value: 'voice_only' }))
+    const setVoiceEnabled = vi.fn()
+    const { hydrateVoiceMode } = await import('../app/useConfigSync.js')
+
+    await hydrateVoiceMode({ isCanonical: true, request } as never, setVoiceEnabled, { isCurrent: () => true, sid: 's1' })
+    expect(request).toHaveBeenCalledWith('config.get', { key: 'voice', session_id: 's1' })
+    expect(setVoiceEnabled).toHaveBeenCalledWith(true)
+
+    request.mockClear()
+    await hydrateVoiceMode({ isCanonical: false, request } as never, setVoiceEnabled, { isCurrent: () => true, sid: 's1' })
+    expect(request).not.toHaveBeenCalled()
   })
 })

@@ -8,9 +8,20 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
-import stat
 import sys
 import threading
+
+
+def _pm_generation_dirs(prefixes) -> set[Path]:
+    """The PM generation dir (``<installs>/<key>/{environments,test-environment}/<gen>``) around
+    each prefix that is a generation's ``venv``."""
+    found = set()
+    for prefix in prefixes:
+        venv = Path(prefix).resolve()
+        if venv.name in ("venv", ".venv") and venv.parent.parent.name in ("environments", "test-environment"):
+            found.add(venv.parent)
+    return found
+
 
 _INTERPRETER_PREFIXES = tuple({
     Path(p).resolve() for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix)
@@ -19,6 +30,12 @@ _INTERPRETER_PREFIXES = tuple({
     # whose site-packages sits under the (real) Hermes home; third-party imports from it are the
     # interpreter's installation, not Hermes state.
     Path(p).resolve() for p in sys.path if p and Path(p).name in ("site-packages", "dist-packages")
+} | {
+    # scripts/run_tests.sh runs a PM generation venv (<installs>/<key>/{environments,test-environment}
+    # /<gen>/venv) that sits under the home whenever HOME is the run's fake home. The generation dir
+    # around the venv is that interpreter's installation too: `hermes update` probes
+    # <venv>/../hermes_cli/main.py to find the checkout owning its venv (update_owning_install).
+    *_pm_generation_dirs((sys.prefix, sys.exec_prefix)),
 } | {
     # The default install checks the repo out INSIDE the home (install.sh:
     # INSTALL_DIR=$HERMES_HOME/hermes-agent). Reading test data, sources for tracebacks, or the
@@ -56,8 +73,6 @@ class HomeIOGuard:
         self.installed_apps = installed_apps
         self.checking = threading.local()
         self.directories: dict[int, Path] = {}
-        self._identities: dict[int, tuple[int, int, int]] = {}
-        self._descriptor_lock = threading.RLock()
 
     def check(self, value, *, dir_fd=None, metadata=False, destructive=False):
         if value is None or isinstance(value, int) or getattr(self.checking, "active", False):
@@ -73,7 +88,7 @@ class HomeIOGuard:
                 except Exception:
                     pass
             if dir_fd is not None and not os.path.isabs(candidate):
-                parent = self._descriptor_path(dir_fd)
+                parent = self.directories.get(dir_fd)
                 if parent is None:
                     raise AssertionError("TEST BUG: untracked dir_fd in guarded filesystem I/O")
                 candidate = os.path.join(os.fspath(parent), candidate)
@@ -89,13 +104,15 @@ class HomeIOGuard:
             # probe) reads no state; only its contents are guarded.
             if metadata and absolute in roots:
                 return
-            # ``shutil.which`` stats/accesses ``<PATH entry>/<name>``. A developer shell puts
-            # PM's tool store (~/.hermes/tools/...) on PATH; probing an executable there is
-            # command lookup, not reading Hermes state. CI has no such entries.
+            # ``shutil.which`` stats/accesses ``<PATH entry>/<name>``, and command resolution
+            # realpath()s the entry itself (is it a Hermes-managed bin dir?), which lstats each of
+            # its ancestors. A developer shell puts PM's tool store (~/.hermes/tools/...) on PATH;
+            # probing there is command lookup, not reading Hermes state. CI has no such entries.
             if metadata:
                 path = os.environ.get("PATH", "")
                 cwd = os.getcwd() if self._relative_path_entries(path) else None
-                if os.path.dirname(absolute) in self._path_entries(path, cwd):
+                entries = self._path_entries(path, cwd)
+                if os.path.dirname(absolute) in entries or any(_contains(absolute, entry) for entry in entries):
                     return
             # The interpreter's own installation (a PM-managed python under ~/.hermes/tools):
             # stdlib source reads (linecache, traceback) are not Hermes state either, nor is
@@ -160,12 +177,6 @@ class HomeIOGuard:
         )
 
     def install(self, monkeypatch):
-        def preserve_capabilities(original, guarded):
-            for name in ("supports_follow_symlinks", "supports_dir_fd", "supports_fd", "supports_effective_ids"):
-                supported = getattr(os, name)
-                if original in supported:
-                    monkeypatch.setattr(os, name, supported | {guarded})
-
         def wrap(module, name, parameters, *, metadata=False, destructive=False):
             original = getattr(module, name)
 
@@ -177,7 +188,6 @@ class HomeIOGuard:
                                destructive=destructive(args, kwargs) if callable(destructive) else destructive)
                 return original(*args, **kwargs)
 
-            preserve_capabilities(original, guarded)
             monkeypatch.setattr(module, name, guarded)
 
         def open_writes(args, kwargs):
@@ -197,75 +207,24 @@ class HomeIOGuard:
         wrap(shutil, "rmtree", (("path", "dir_fd"),), destructive=True)
         wrap(sqlite3, "connect", (("database", None),))
 
-        self._install_descriptors(monkeypatch, preserve_capabilities)
-
-    def _forget_descriptor(self, fd):
-        self.directories.pop(fd, None)
-        self._identities.pop(fd, None)
-
-    def _track_descriptor(self, fd, path):
-        info = os.fstat(fd)
-        self.directories[fd] = path
-        self._identities[fd] = (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode))
-
-    def _descriptor_path(self, fd):
-        """Unknown or natively recycled numbers never inherit another descriptor's path."""
-        with self._descriptor_lock:
-            path = self.directories.get(fd)
-            if path is not None:
-                try:
-                    info = os.fstat(fd)
-                except OSError:
-                    self._forget_descriptor(fd)
-                else:
-                    identity = (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode))
-                    if self._identities.get(fd) == identity:
-                        return path
-                    self._forget_descriptor(fd)
-            return None
-
-    def _install_descriptors(self, monkeypatch, preserve_capabilities):
         original_open, original_close = os.open, os.close
-        original_dup, original_dup2 = os.dup, os.dup2
 
         @wraps(original_open)
         def guarded_open(path, flags, *args, **kwargs):
-            with self._descriptor_lock:
-                self.check(path, dir_fd=kwargs.get("dir_fd"), destructive=bool(
-                    flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC)))
-                fd = original_open(path, flags, *args, **kwargs)
-                candidate = Path(os.fsdecode(path))
-                if kwargs.get("dir_fd") is not None and not candidate.is_absolute():
-                    candidate = self.directories[kwargs["dir_fd"]] / candidate
-                self._track_descriptor(fd, candidate.absolute())
-                return fd
+            self.check(path, dir_fd=kwargs.get("dir_fd"), destructive=bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC)))
+            fd = original_open(path, flags, *args, **kwargs)
+            candidate = Path(os.fsdecode(path))
+            if kwargs.get("dir_fd") is not None and not candidate.is_absolute():
+                candidate = self.directories[kwargs["dir_fd"]] / candidate
+            self.directories[fd] = candidate.absolute()
+            return fd
 
         @wraps(original_close)
         def guarded_close(fd):
-            with self._descriptor_lock:
-                # Forget before close makes the number available to another open.
-                self._forget_descriptor(fd)
-                return original_close(fd)
+            # Forget the old owner before close releases the number for reuse
+            # by another thread's open; afterwards we could erase its mapping.
+            self.directories.pop(fd, None)
+            return original_close(fd)
 
-        def duplicate(original, fd, *args, **kwargs):
-            with self._descriptor_lock:
-                path = self._descriptor_path(fd)
-                result = original(fd, *args, **kwargs)
-                self._forget_descriptor(result)
-                if path is not None:
-                    self._track_descriptor(result, path)
-                return result
-
-        @wraps(original_dup)
-        def guarded_dup(fd):
-            return duplicate(original_dup, fd)
-
-        @wraps(original_dup2)
-        def guarded_dup2(fd, fd2, inheritable=True):
-            return duplicate(original_dup2, fd, fd2, inheritable=inheritable)
-
-        preserve_capabilities(original_open, guarded_open)
         monkeypatch.setattr(os, "open", guarded_open)
         monkeypatch.setattr(os, "close", guarded_close)
-        monkeypatch.setattr(os, "dup", guarded_dup)
-        monkeypatch.setattr(os, "dup2", guarded_dup2)

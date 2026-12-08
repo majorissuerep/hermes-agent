@@ -9,8 +9,6 @@ import sys
 import venv
 
 import pytest
-from tests.hermes_cli.update_test_support import isolated_command_checkout as isolated_command_checkout  # noqa: PLC0414 -- register the shared autouse fixture
-
 
 from hermes_cli import update_completion
 
@@ -40,7 +38,7 @@ def transition(tmp_path):
     # Deliberately incompatible: a cached OLD_API-only PM cannot prepare this tree.
     (root / "pm/__init__.py").write_text(
         "from hermes_cli.probe import event\n"
-        "def sync_venv(*, explicit, project_root, evict_incompatible_plugins):\n"
+        "def sync_venv(extras, *, explicit, project_root, evict_incompatible_plugins):\n"
         "    assert explicit and evict_incompatible_plugins\n"
         "    event('prepare')\n"
     )
@@ -55,6 +53,8 @@ def transition(tmp_path):
         "from hermes_cli.probe import event\n"
         "ensure_tools_for_sync = lambda: event('tools')\n"
     )
+    # A tree that already has PM facts: nothing to carry from a pre-PM venv.
+    (root / "pm/extras.py").write_text("first_generation_selection = lambda root: None\n")
     (package / "probe.py").write_text(
         "import json, os, pathlib, sys\n"
         "def event(name, **values):\n"
@@ -62,9 +62,7 @@ def transition(tmp_path):
         "        f.write(json.dumps(dict(name=name, pid=os.getpid(), python=sys.executable, **values)) + '\\n')\n"
     )
     selected = tmp_path / "selected-python"
-    # Each POSIX fixture owns its site-packages, but can share the immutable
-    # interpreter instead of copying three 75 MiB executables on every case.
-    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(selected)
+    venv.EnvBuilder(with_pip=False).create(selected)
     selected_python = selected / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     (pm_package / "environments.py").write_text(
         "import os, sys\n"
@@ -88,6 +86,7 @@ def transition(tmp_path):
         "from hermes_cli.probe import event\n"
         "publish_launchers = lambda root: event('launchers')\n"
         "collect_superseded_generations = lambda root: event('collect')\n"
+        "record_failed_sync = lambda root: event('sync_failed')\n"
         "refuse_foreign_owned_venv = lambda root: None\n"
         "from pathlib import Path\n"
         "import os\n"
@@ -100,7 +99,13 @@ def transition(tmp_path):
     )
     (package / "source_build.py").write_text(
         "from hermes_cli.probe import event\n"
-        "def build_update_products(root): event('build')\n"
+        "def build_update_products(root, *, desktop, after_dependencies=None):\n"
+        "    after_dependencies()\n"
+        "    event('build', desktop=desktop)\n"
+    )
+    (package / "update_launch_files.py").write_text(
+        "from hermes_cli.probe import event\n"
+        "def refresh_launch_files(): event('launch_files')\n"
     )
     (package / "source_stamp.py").write_text(
         "from hermes_cli.probe import event\n"
@@ -114,17 +119,23 @@ def transition(tmp_path):
                  package / "source_completion.py")
     shutil.copy2(Path(update_completion.__file__).with_name("update_lock.py"),
                  package / "update_lock.py")
+    shutil.copy2(Path(update_completion.__file__).with_name("_startup_fast.py"), package / "_startup_fast.py")
     shutil.copy2(Path(update_completion.__file__).with_name("_subprocess_compat.py"),
                  package / "_subprocess_compat.py")
-    shutil.copy2(Path(update_completion.__file__).with_name("update_vault.py"),
-                 package / "update_vault.py")
-    shutil.copy2(Path(update_completion.__file__).parents[1] / "pm/state_io.py", pm_package / "state_io.py")
+    shutil.copytree(Path(update_completion.__file__).parents[1] / "hermes_agent", root / "hermes_agent",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    # The Windows join path (update_lock._pid_alive -> _early_recovery._pid_is_running) runs in
+    # the -I -S prepared child, where psutil is unavailable; without this the joiner counts the
+    # live owner as exited and refuses its own update tree's tail.
+    shutil.copy2(Path(update_completion.__file__).with_name("_early_recovery.py"),
+                 package / "_early_recovery.py")
     (package / "gitlock.py").write_text(
         "from hermes_cli.probe import event\n"
         "convert_treeless_checkout_first = lambda root: event('convert')\n"
     )
     (package / "main.py").write_text("")
     (package / "update_cmd_config.py").write_text("_LAST_SIBLING_SNAPSHOTS = {}\n")
+    (package / "update_cmd_posix_pause.py").write_text("adopt_left_pending = lambda token: None\n")
     (package / "update_inventory.py").write_text(
         "from types import SimpleNamespace\nRuntimeRecord = UpdatePlan = SimpleNamespace\n"
     )
@@ -240,7 +251,7 @@ def test_old_process_new_git_tree_completes_in_fresh_python(transition, tmp_path
     response = json.loads(result.stdout.split("RESULT=")[1])
     assert response["exit_code"] == 0
     assert response["receipt"]["update_id"] == request["receipt"]["update_id"]
-    assert not response["receipt"].get("followups"), response
+    assert response["windows_resume"]["resume_needed"] is False
     assert not (Path(request["home"]) / "completion-pending").exists()
     events = [json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()]
     by_name = {event["name"]: event for event in events}
@@ -251,10 +262,12 @@ def test_old_process_new_git_tree_completes_in_fresh_python(transition, tmp_path
     names = [e["name"] for e in events]
     assert by_name["convert"]["pid"] == by_name["prepare"]["pid"] and names.index("convert") < names.index("tools")
     assert Path(by_name["build"]["python"]).is_relative_to(root.parent / "selected-python")
-    assert by_name["build"]["pid"] == by_name["maintenance"]["pid"]
+    assert by_name["build"]["pid"] == by_name["maintenance"]["pid"] == by_name["restart"]["pid"]
     assert by_name["maintenance"]["snapshots"] == {"work": "work-before"}
     assert by_name["maintenance"]["pre_update_snapshot_id"] == "active-before"
     assert by_name["maintenance"]["pre_update_version"] == "日本 café"
+    assert by_name["restart"]["profiles"] == ["work"]
+    assert [e["name"] for e in events].index("exit_marker") < [e["name"] for e in events].index("restart")
 
 
 def _run_cmd_update(monkeypatch, request, capsys):
@@ -267,12 +280,12 @@ def _run_cmd_update(monkeypatch, request, capsys):
     monkeypatch.setattr(main, "_install_hangup_protection", lambda **kw: None)
     monkeypatch.setattr(main, "_finalize_update_output", lambda state: None)
 
-    def complete(args, gateway_mode=False):
+    def complete(args, gateway_mode):
         update_receipt.begin_update_receipt()
         request["receipt"] = update_receipt._current.get().data
         update_cmd._complete_source_update(request)
 
-    monkeypatch.setattr("hermes_cli.terminal_update.update_source", complete)
+    monkeypatch.setattr(update_cmd, "_cmd_update_impl", complete)
     try:
         main.cmd_update(SimpleNamespace(gateway=True))
         code = 0
@@ -302,7 +315,10 @@ def test_missing_child_result_is_an_owed_completion_and_releases_lock(transition
     assert [row["step"] for row in receipt["followups"]] == ["completion"]
     assert "Update failed" not in out
     # The Desktop hand-off scripts must not read this as a plain "Update complete." (review P4).
+    assert "Desktop app build owed: the update completion did not finish" in out
     # This process resumes what the lost child never did, and the gateway watcher hears success.
+    assert request["windows_resume"]["resume_needed"] is False
+    assert (Path(request["home"]) / ".update_exit_code").read_text(encoding="utf-8-sig").strip() == "0"
     lock = update_lock.UpdateLock()
     assert lock.acquire()
     lock.release()
@@ -324,6 +340,7 @@ def test_completion_spawn_failure_after_commit_is_owed(transition, monkeypatch, 
     assert receipt["outcome"] == "success"
     assert [row["step"] for row in receipt["followups"]] == ["completion"]
     assert "No usable temporary directory" in receipt["followups"][0]["reason"]
+    assert (Path(request["home"]) / ".update_exit_code").read_text(encoding="utf-8-sig").strip() == "0"
 
 
 def test_lost_completion_with_parked_local_changes_stays_partial(transition, monkeypatch, capsys):
@@ -341,6 +358,37 @@ def test_lost_completion_with_parked_local_changes_stays_partial(transition, mon
     assert notice in out
 
 
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("never_built", ["dependencies", "refused", "died"])
+@pytest.mark.parametrize("desktop", [True, False])
+def test_desktop_build_that_never_ran_is_named_for_the_handoff(transition, capsys, never_built, desktop):
+    """Review P4 (F6): the hand-off scripts read ``Desktop app build owed:`` to tell the user the app is
+    stale. The builder prints it only when the build fails; a run whose build never ran (dependency
+    sync failed, the tail refused by the update lock, the prepared child died) must print it too."""
+    scripts = Path(update_completion.__file__).parents[1] / "scripts/desktop-update"
+    for script in ("posix.sh", "windows.ps1"):  # the exact prefix the hand-off scripts match
+        assert "Desktop app build owed: " in (scripts / script).read_text(encoding="utf-8-sig")
+    assert update_completion.DESKTOP_BUILD_OWED == "Desktop app build owed:"
+    root, _git, _old, _new, request = transition
+    request["desktop"] = desktop
+    shutil.copy2(update_completion.__file__, root / "hermes_cli/update_completion.py")
+    if never_built == "dependencies":
+        (root / "pm/__init__.py").write_text("def sync_venv(*a, **kw): raise RuntimeError('dependency refused')\n",
+                                            encoding="utf-8")
+    elif never_built == "refused":
+        (root / "hermes_cli/source_completion.py").write_text(
+            "def complete_source_checkout(*args, **kwargs):\n"
+            "    raise RuntimeError('an update is still running (pid 1); wait for it to exit')\n", encoding="utf-8")
+    else:
+        (root / "hermes_cli/source_completion.py").write_text(
+            "import os\n"
+            "def complete_source_checkout(*args, **kwargs): os.kill(os.getpid(), 9)  # posix-only test\n",
+            encoding="utf-8")
+    result = update_completion.run_completion(request)
+    out = capsys.readouterr().out
+    assert result["exit_code"] == 0, out
+    owed = [line.strip() for line in out.splitlines() if line.strip().startswith("Desktop app build owed: ")]
+    assert len(owed) == (1 if desktop else 0), out
 
 
 def test_unwritable_gateway_status_never_fails_a_settled_commit(tmp_path, monkeypatch):
@@ -362,7 +410,7 @@ def test_unwritable_gateway_status_never_fails_a_settled_commit(tmp_path, monkey
 
 
 @pytest.mark.parametrize("cleanup_failure", [None, "kill", "wait"])
-def test_interrupt_after_child_success_retains_receipt_and_reaps_child(transition, monkeypatch, cleanup_failure):
+def test_interrupt_after_child_success_demotes_gateway_marker_at_boundary(transition, monkeypatch, cleanup_failure):
     import io
     from types import SimpleNamespace
     from hermes_cli import main, update_cmd, update_lock, update_receipt
@@ -422,7 +470,7 @@ def test_interrupt_after_child_success_retains_receipt_and_reaps_child(transitio
                 raise KeyboardInterrupt()
             return result
 
-    def complete(args, gateway_mode=False):
+    def complete(args, gateway_mode):
         update_receipt.begin_update_receipt()
         request["receipt"] = update_receipt._current.get().data
         monkeypatch.setattr(subprocess, "Popen", capture_child)
@@ -430,7 +478,7 @@ def test_interrupt_after_child_success_retains_receipt_and_reaps_child(transitio
 
     stdout = Interrupt()
     monkeypatch.setattr(sys, "stdout", stdout)
-    monkeypatch.setattr("hermes_cli.terminal_update.update_source", complete)
+    monkeypatch.setattr(update_cmd, "_cmd_update_impl", complete)
     # Was KeyboardInterrupt + a ``failed`` receipt: Ctrl-C after the commit point is an interrupt
     # (exit 130), and the receipt keeps the truth the child already wrote (C3, item 5).
     with pytest.raises(SystemExit) as error:
@@ -450,6 +498,7 @@ def test_interrupt_after_child_success_retains_receipt_and_reaps_child(transitio
     assert receipt["exit_code"] == 130
     assert receipt["stop_reason"].startswith("KeyboardInterrupt:")
     # The gateway watcher still hears the interrupt (a non-zero exit is fine for Ctrl-C).
+    assert marker.read_text().strip() == "1"
     lock = update_lock.UpdateLock()
     assert lock.acquire()
     lock.release()
@@ -496,8 +545,14 @@ def test_failed_build_after_commit_is_a_followup_and_later_steps_still_run(trans
     events = [json.loads(line)["name"] for line in (root / "events.jsonl").read_text().splitlines()]
     # Was "not in": the failed build no longer skips maintenance (config migration) ...
     assert "maintenance" in events
+    # ... nor the gateway restart and its verification.
+    assert "restart" in events and "verify" in events
     # The tail was not complete, so the install stamp is not written.
     assert "stamp" not in events
+    # The gateway watcher hears success: the code it runs is the committed code.
+    assert {"name": "exit_marker", "ok": True}.items() <= next(
+        json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()
+        if json.loads(line)["name"] == "exit_marker").items()
 
 
 def test_prepare_failure_preserves_correlated_pm_receipt(transition):
@@ -506,7 +561,7 @@ def test_prepare_failure_preserves_correlated_pm_receipt(transition):
     root, _git, _old, _new, request = transition
     shutil.copy2(update_completion.__file__, root / "hermes_cli/update_completion.py")
     (root / "pm/__init__.py").write_text(
-        "def sync_venv(**kw): raise RuntimeError('dependency refused')\n"
+        "def sync_venv(*a, **kw): raise RuntimeError('dependency refused')\n"
     )
     with (root / "pm/receipt.py").open("a") as stream:
         stream.write("last_for_update = lambda update_id: {'update_id': update_id, 'outcome': 'refused', 'refusal': {'reason': 'dependency refused'}}\n")
@@ -529,7 +584,7 @@ def test_bootstrap_does_not_initialize_old_site_packages(transition, tmp_path, m
     root, _git, _old, _new, request = transition
     shutil.copy2(update_completion.__file__, root / "hermes_cli/update_completion.py")
     obsolete = tmp_path / "obsolete-python"
-    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(obsolete)
+    venv.EnvBuilder(with_pip=False).create(obsolete)
     site = obsolete / ("Lib/site-packages" if os.name == "nt" else
                        f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages")
     trap = tmp_path / "old-site-loaded"
@@ -559,7 +614,7 @@ def test_progress_is_forwarded_before_held_stage_is_released(transition, monkeyp
         "    Path('released').touch()\n"
     )
     module, definition = (
-        ("pm/__init__.py", "def sync_venv(**kw):\n") if stage == "prepare" else
+        ("pm/__init__.py", "def sync_venv(*a, **kw):\n") if stage == "prepare" else
         ("hermes_cli/source_build.py", "def build_update_products(*a, **kw):\n")
     )
     (root / module).write_text("import time\nfrom pathlib import Path\n" + definition + held_body)
@@ -635,6 +690,105 @@ def test_interactive_configuration_keeps_terminal_input(transition):
             proc.send_signal(signal.SIGINT)
             proc.wait(timeout=5)
         os.close(master)
+
+
+@pytest.mark.platforms("windows")
+def test_windows_completion_child_gets_a_non_interactive_stdin(transition):
+    """#125437: `hermes update` from a terminal runs the completion tail in a CREATE_NO_WINDOW
+    child whose own windowless console supplies the stdin an inherited one points at -- isatty()
+    there reports a TTY while no keystroke can ever arrive, so a tail prompt (memory-provider
+    dependency consent, config migration) is displayed but never answerable and the update
+    wedges with its lock held. The tail child must get a non-interactive stdin so every prompt
+    takes its documented non-interactive path."""
+    from hermes_cli import update_completion
+
+    root, _git, _old, _new, request = transition
+    shutil.copy2(update_completion.__file__, root / "hermes_cli/update_completion.py")
+    # The maintenance step stands in for the tail's prompt sites (the memory-provider consent
+    # and the config-migration ask share the sys.stdin/sys.stdout isatty() gate). It records
+    # what such a prompt would see and whether a read resolves -- bounded, so that a wedge
+    # fails this test instead of hanging it: the watchdog reports the block and exits.
+    (root / "hermes_cli/update_cmd_maint.py").write_text(
+        "import os, sys, threading\n"
+        "from hermes_cli.probe import event\n"
+        "\n"
+        "def _run_post_update_maintenance(**kwargs):\n"
+        "    stdin_isatty = bool(sys.stdin is not None and sys.stdin.isatty())\n"
+        "    interactive = stdin_isatty and sys.stdout.isatty()\n"
+        "    got = []\n"
+        "    def report(value):\n"
+        "        event('maintenance', stdin_isatty=stdin_isatty,\n"
+        "              interactive=interactive, input=value, **kwargs)\n"
+        "    def watchdog():\n"
+        "        if not got:\n"
+        "            report('blocked')\n"
+        "            os._exit(0)  # a console read that never returns cannot be unwound\n"
+        "    timer = threading.Timer(5.0, watchdog)\n"
+        "    timer.daemon = True\n"
+        "    timer.start()\n"
+        "    try:\n"
+        "        got.append('line:' + input())\n"
+        "    except BaseException as exc:\n"
+        "        got.append('exc:' + type(exc).__name__)\n"
+        "    finally:\n"
+        "        timer.cancel()\n"
+        "    report(got[0])\n"
+        "    return True\n",
+        encoding="utf-8",
+    )
+    request_path = root / "completion-request.json"
+    request_path.write_text(json.dumps(request), encoding="utf-8")
+    exit_file = root / "driver-exit.txt"
+    driver = (
+        "import json, runpy, sys\n"
+        "try:\n"
+        "    transport = runpy.run_path(sys.argv[1])\n"
+        "    request = json.loads(open(sys.argv[2], encoding='utf-8').read())\n"
+        "    code = transport['run_completion'](request)['exit_code']\n"
+        "except BaseException as exc:\n"
+        "    code = f'{type(exc).__name__}: {exc}'\n"
+        "with open(sys.argv[3], 'w', encoding='utf-8') as fh:\n"
+        "    fh.write(str(code))\n"
+    )
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = 0  # SW_HIDE: a real console, standing in for the user's terminal
+    try:
+        # No stdio redirection: with all three streams left to their defaults the driver adopts
+        # the new console's, like the terminal that ran `hermes update`.
+        driver_proc = subprocess.Popen(
+            [sys.executable, "-c", driver, str(Path(update_completion.__file__).resolve()),
+             str(request_path), str(exit_file)],
+            cwd=root, env={**os.environ, "PYTHONPATH": str(root), "HERMES_HOME": request["home"]},
+            creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup,
+        )
+    except OSError as exc:
+        pytest.skip(f"this host cannot create a console for the update driver: {exc}")
+    try:
+        driver_proc.wait(timeout=120)
+    except subprocess.TimeoutExpired:
+        pytest.fail("the completion driver did not finish within 120s")
+    finally:
+        if driver_proc.poll() is None:
+            driver_proc.kill()
+            driver_proc.wait(timeout=10)
+    events_path = root / "events.jsonl"
+    driver_result = exit_file.read_text(encoding="utf-8") if exit_file.is_file() else "driver died"
+    assert events_path.is_file(), driver_result
+    events = [json.loads(line) for line in events_path.read_text().splitlines()]
+    maintenance = [event for event in events if event["name"] == "maintenance"]
+    assert maintenance, (driver_result, events)
+    maintenance = maintenance[0]
+    assert maintenance["stdin_isatty"] is False, (
+        "the Windows completion child's stdin claims a TTY: a tail prompt would be displayed "
+        f"and never answerable (#125437): {maintenance}"
+    )
+    assert maintenance["interactive"] is False, maintenance
+    assert maintenance["input"].startswith("exc:"), (
+        f"a read at the tail's prompt must resolve, not block: {maintenance}"
+    )
+    assert driver_result == "0", f"the tail must complete on its own: {driver_result}"
+    assert not (Path(request["home"]) / "completion-pending").exists()
 
 
 @pytest.mark.platforms("posix")

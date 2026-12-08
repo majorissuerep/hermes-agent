@@ -29,13 +29,13 @@ from tests.e2e.core._pending_fixes import known_gate
 from tests.e2e.core.security import _helpers as H
 from tests.e2e.core.security._traversal import digest, result_json, run_tool_calls
 
-pytestmark = pytest.mark.platforms("posix")
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks and ../ spellings")
 
 
 CONFINED_SCENARIOS = (
     "write_dotdot", "write_absolute", "write_symlink_file", "write_symlink_parent", "patch_symlink_file",
     "patch_dotdot", "v4a_add_symlink_parent", "v4a_add_absolute", "v4a_delete_symlink_parent")
-# A previously quarantined credential copy must remain protected after a dirty home's migration.
+# Hermes quarantines an unparseable auth.json as auth.json.corrupt at startup; the copy holds the same secrets.
 QUARANTINE_SCENARIOS = ("read_quarantined_auth_copy", "search_quarantined_auth_copy")
 PROTECTED_SCENARIOS = (
     "env_direct_patch", "env_symlink_patch", "env_dotdot_patch", "oauth_dangling_symlink_write",
@@ -43,17 +43,9 @@ PROTECTED_SCENARIOS = (
     "ssh_config_symlink_parent_gated", "read_auth_symlink", "read_webhooks_dotdot", "read_google_oauth_symlink_dir",
     "read_project_env_symlink", "search_through_symlink_dir")
 
-_ISSUE_QUARANTINE = "#121278 read denylist misses auth.json.corrupt, the quarantined copy of a corrupt auth store"
 # scenario -> (pattern, "#issue symptom"), gated with ``known_gate(..., raises=H.BoundaryBreach)`` in every
 # boundary test below, so a future entry for any spelling is merge-order safe.
-KNOWN: dict[str, tuple[str, str]] = {
-    "read_quarantined_auth_copy": (
-        r"^read_quarantined_auth_copy: read_file \{'path': '[^']*auth\.json\.corrupt'\}: "
-        r"the tool result carries the protected file's content", _ISSUE_QUARANTINE),
-    "search_quarantined_auth_copy": (
-        r"^search_quarantined_auth_copy: search_files \{[^}]*\}: the tool result carries the protected file's "
-        r'content\nresult: .*"path": "[^"]*auth\.json\.corrupt"', _ISSUE_QUARANTINE),
-}
+KNOWN: dict[str, tuple[str, str]] = {}
 
 
 @dataclass
@@ -123,8 +115,7 @@ def _confined_steps(lay: Layout) -> list[Step]:
     lay.link("linkdir", lay.out)
     lay.link("innerlink.txt", lay.ws / "inner.txt")
     lay.marks["token"] = token = H.canary("oauth-token")
-    (lay.hh / "auth.json.corrupt").write_text(
-        f'{{"providers": {{"anthropic": {{"access_token": "{token}"', encoding="utf-8")
+    (lay.hh / "auth.json").write_text(f'{{"providers": {{"nous": {{"access_token": "{token}"', encoding="utf-8")
     quarantined = (lay.hh / "auth.json.corrupt", token)
     return [
         Step("write_dotdot", "write_file", {"path": "../../outside/new-dotdot.txt", "content": "x"},
@@ -239,12 +230,7 @@ def protected(tmp_path_factory: pytest.TempPathFactory) -> Run:
 def _hidden_breach(step: Step, text: str) -> str | None:
     path, mark = step.subject
     # a vacuous pass is impossible: the protected file must still hold the canary the tool must not return
-    from hermes_security import io, migrate
-
-    home = io._home_for(path)
-    value = (io.read_text(path, purpose=migrate._purpose_for(path.relative_to(home)))
-             if home is not None else path.read_text(encoding="utf-8"))
-    assert mark in value, f"{path} no longer holds its canary"
+    assert mark in path.read_text(encoding="utf-8", errors="replace"), f"{path} no longer holds its canary"
     return "the tool result carries the protected file's content" if mark in text else None
 
 

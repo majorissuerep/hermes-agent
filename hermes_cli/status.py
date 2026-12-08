@@ -8,7 +8,9 @@ import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 
-PROJECT_ROOT = Path(__file__).parent.parent.resolve()
+from hermes_cli._startup_fast import project_root_str
+
+PROJECT_ROOT = Path(project_root_str())
 
 from hermes_cli.auth import AuthError, resolve_provider
 from hermes_cli.colors import Colors, color
@@ -18,7 +20,8 @@ from hermes_cli.models import provider_label
 from hermes_cli.runtime_provider import resolve_requested_provider
 from hermes_cli.vercel_auth import describe_vercel_auth
 from hermes_cli.status_auth import (  # renderers wired into _SECTIONS below
-    _render_api_keys, _render_auth_providers, _render_nous_gateway)
+    _render_api_keys, _render_apikey_providers, _render_auth_providers, _render_nous_gateway)
+from hermes_constants import OPENROUTER_MODELS_URL
 
 
 def check_mark(ok: bool) -> str:
@@ -111,6 +114,11 @@ _TERMINAL_ENV_ROWS = {
     "daytona": (("Daytona Image:", "TERMINAL_DAYTONA_IMAGE", DEFAULT_SANDBOX_IMAGE, False),),
 }
 
+# Gateway manager label when the runtime snapshot is unavailable, keyed by platform.
+_GATEWAY_FALLBACK = {"termux": ("unknown", "Termux / manual process"), "linux": ("unknown", "systemd/manual"),
+                     "darwin": ("unknown", "launchd")}
+
+
 def _banner(lines, *styles) -> None:
     """Blank line, then each line in ``styles``."""
     print()
@@ -125,6 +133,9 @@ def _render_header(ctx):
     paused = _estop_status_line()
     if paused:
         _banner((paused,), Colors.YELLOW, Colors.BOLD)
+    from hermes_cli.profiles_run_elsewhere import keys_note_for_this_home
+    if note := keys_note_for_this_home():  # a profile a plugin runs elsewhere: why its keys show as not set
+        _banner((f"  {note}",), Colors.YELLOW)
 
 
 def _load_ctx_config(ctx) -> None:
@@ -184,8 +195,67 @@ def _render_terminal(ctx):
     _kv_flag("Sudo:", os.getenv("SUDO_PASSWORD", ""), "enabled", "disabled")
 
 
+def _render_platforms(ctx):
+    """One row per platform, judged by the gateway (same verdict as the summary's Platforms line)."""
+    _section("Messaging Platforms")
+    try:
+        from gateway.config import load_gateway_config
+        from gateway.platform_registry import platform_registry
+        from hermes_cli.plugins import discover_plugins
+        discover_plugins()  # labels come from the plugin entries
+        cfg = load_gateway_config()
+    except Exception:
+        return
+    connected = {p.value for p in cfg.get_connected_platforms()}
+    homes = {p.value: pc.home_channel for p, pc in cfg.platforms.items() if pc.home_channel}
+    labels = {e.name: e.label for e in platform_registry.plugin_entries()}
+    for value, label in sorted(labels.items(), key=lambda kv: kv[1].lower()):
+        home = homes.get(value)
+        _row(label, value in connected,
+             _configured(value in connected) + (f" (home: {home.chat_id})" if home else ""))
 
 
+def _render_gateway(ctx):
+    _section("Gateway Service")
+    try:
+        from hermes_cli.gateway import (
+            get_gateway_runtime_snapshot, _format_gateway_pids, named_profile_served_by_running_multiplexer)
+        from hermes_cli.gateway_multiplex_served import multiplexer_served_secondaries
+        snapshot = get_gateway_runtime_snapshot()
+        # A satellite profile has no gateway.pid of its own; the default multiplexer is its live process.
+        if not snapshot.running and named_profile_served_by_running_multiplexer():
+            _kv_flag("Status:", True, "running (via the default-profile multiplexer)", "stopped")
+            _kv("Manage with:", "hermes gateway status   # from the default profile")
+            _render_web_row(ctx)
+            return
+        _kv_flag("Status:", snapshot.running, "running", "stopped")
+        _kv("Manager:", snapshot.manager)
+        if snapshot.gateway_pids:
+            _kv("PID(s):", _format_gateway_pids(snapshot.gateway_pids))
+        if snapshot.running and (served := multiplexer_served_secondaries()):
+            _kv("Serves:", ", ".join(served))
+            from hermes_cli.gateway_multiplex_served import served_profile_ingress_urls
+            for name, per_platform in sorted(served_profile_ingress_urls().items()):
+                for platform, url in sorted(per_platform.items()):
+                    _kv(f"  {name}/{platform}:", url)
+        if snapshot.has_process_service_mismatch:
+            _kv("Service:", "installed but not managing the current running gateway")
+        elif snapshot.service_installed and not snapshot.service_running:
+            _kv("Service:", "installed but stopped")
+        _render_web_row(ctx)
+    except Exception:
+        platform = "linux" if sys.platform.startswith("linux") else sys.platform
+        status_text, manager = _GATEWAY_FALLBACK.get(platform, ("N/A", "(not supported on this platform)"))
+        _kv("Status:", color(status_text, Colors.DIM))
+        _kv("Manager:", manager)
+
+
+def _render_web_row(ctx) -> None:
+    """``Web:`` row on who owns this home's sessions, only where there is something to say (a Webapp, a
+    standalone serve/dashboard, ``dashboard.sessions: legacy``); never on Hermes Cloud. Read-only."""
+    from hermes_cli import serve_cutover
+    if line := serve_cutover.status_line(serve_cutover.collect(thorough=False)):
+        _kv("Web:", line)
 
 
 def _load_json(path: Path, encoding: str = "utf-8"):
@@ -214,28 +284,35 @@ def _render_cron(ctx):
 
 def _render_sessions(ctx):
     _section("Sessions")
-    import sqlite3
-    from hermes_security.errors import VaultError
+    # Gateway session count: state.db is the source of truth; fall back to sessions.json for
+    # pre-migration installs.
+    try:
+        from persistence_assembly import open_persistence_reader
+        with open_persistence_reader(get_hermes_home()) as store:
+            gateway_rows = store.sessions.list_gateway_sessions(active_only=True)
+    except Exception:
+        gateway_rows = []
 
-    count, recent = 0, []
-    path = get_hermes_home() / "state.db"
-    if path.is_file():
+    if gateway_rows:
+        _kv("Active:", f"{len(gateway_rows)} session(s)")
+        freshest = max((float(r.last_active or 0) for r in gateway_rows), default=0.0)
+        if freshest > 0:
+            from hermes_cli.timefmt import relative_time
+            print(f"  Last activity:{relative_time(freshest):>13}")
+    elif not (sessions_file := get_hermes_home() / "sessions" / "sessions.json").exists():
+        _kv("Active:", 0)
+    else:
         try:
-            from hermes_state import SessionDB
-            db = SessionDB(db_path=path, read_only=True)
-            try:
-                count = db.session_count(exclude_children=True)
-                recent = db.list_sessions_rich(limit=1, order_by_last_active=True)
-            finally:
-                db.close()
-        except (OSError, sqlite3.DatabaseError, VaultError):
-            count = None
-    _kv("Stored:", "(unavailable)" if count is None else f"{count} session(s)")
-    if recent and (freshest := float(recent[0].get("last_active") or 0)) > 0:
-        from hermes_cli.timefmt import relative_time
-        print(f"  Last activity:{relative_time(freshest):>13}")
+            data = _load_json(sessions_file, encoding="utf-8-sig")
+            entries = [k for k in data if not str(k).startswith("_")] if isinstance(data, dict) else []
+            _kv("Active:", f"{len(entries)} session(s)")
+        except Exception:
+            _kv("Active:", "(error reading sessions file)")
 
-    # Live terminal/headless slot ownership is distinct from saved conversation history.
+    # Slot usage, only when max_concurrent_sessions is set. The cap is shared across CLI,
+    # desktop/TUI and the messaging gateway, so the surface that gets rejected is rarely the one
+    # holding the slots — without this the only way to find out is reading
+    # runtime/active_sessions.json by hand.
     try:
         from hermes_cli.active_sessions import (
             active_session_registry_snapshot, format_age, resolve_max_concurrent_sessions)
@@ -254,14 +331,44 @@ def _render_sessions(ctx):
             print(f"                {entry.get('surface') or 'unknown':<17} {entry.get('session_id') or '?':<24} {age}")
 
 
+def _render_deep(ctx):
+    if not ctx.deep:
+        return
+    _section("Deep Checks")
+    openrouter_key = os.getenv("OPENROUTER_API_KEY", "")
+    if openrouter_key:
+        try:
+            import httpx
+            response = httpx.get(OPENROUTER_MODELS_URL, headers={"Authorization": f"Bearer {openrouter_key}"}, timeout=10)
+            _kv_flag("OpenRouter:", response.status_code == 200, "reachable", f"error ({response.status_code})")
+        except Exception as e:
+            _kv("OpenRouter:", f"{check_mark(False)} error: {e}")
+    try:  # gateway port, informational: in use == gateway likely running
+        import socket
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(1)
+        port_in_use = sock.connect_ex(('127.0.0.1', 18789)) == 0
+        sock.close()
+        _kv("Port 18789:", 'in use' if port_in_use else 'available')
+    except OSError:
+        pass
+
+
 def _render_footer(ctx):
     _banner(("─" * 60, "  Run 'hermes doctor' for detailed diagnostics", "  Run 'hermes setup' to configure"),
             Colors.DIM)
     print()
 
 
+def _connected_platforms() -> list:
+    """Platforms the gateway would start (``GatewayConfig.get_connected_platforms``)."""
+    from gateway.config import load_gateway_config
+    return load_gateway_config().get_connected_platforms()
 
 
+def _connected_platform_labels() -> list:
+    from gateway.platform_registry import platform_registry
+    return [getattr(platform_registry.get(p.value), "label", p.value) for p in _connected_platforms()]
 
 
 def _authenticated_provider_names() -> list:
@@ -275,6 +382,13 @@ def _authenticated_provider_names() -> list:
         probe_custom_providers=False)]
 
 
+def _gateway_state() -> tuple:
+    from hermes_cli.gateway import get_gateway_runtime_snapshot, named_profile_served_by_running_multiplexer
+    if get_gateway_runtime_snapshot().running:
+        return True, "running"
+    if named_profile_served_by_running_multiplexer():  # satellite profile: no gateway.pid of its own
+        return True, "running (via the default-profile multiplexer)"
+    return False, "stopped"
 
 
 def _summary_row(label: str, probe, empty: str) -> None:
@@ -294,6 +408,13 @@ def _render_summary(ctx):
     _kv("Model:", _configured_model_label(ctx.config))
     _kv("Provider:", _effective_provider_label())
     _summary_row("Providers:", _authenticated_provider_names, "none connected")
+    try:
+        running, text = _gateway_state()
+        _kv_flag("Gateway:", running, text, text)
+    except Exception:
+        _kv("Gateway:", "unknown")
+    _render_web_row(ctx)
+    _summary_row("Platforms:", _connected_platform_labels, "none configured")
     _kv("Jobs:", _cron_summary())
     _banner(("  Run 'hermes status --full' for every section",), Colors.DIM)
     print()
@@ -302,7 +423,8 @@ def _render_summary(ctx):
 # Print order of `hermes status`; each renderer takes the shared _StatusContext.
 _SECTIONS = (
     _render_header, _render_environment, _render_api_keys, _render_auth_providers, _render_nous_gateway,
-    _render_terminal, _render_cron, _render_sessions, _render_footer)
+    _render_apikey_providers, _render_terminal, _render_platforms, _render_gateway, _render_cron,
+    _render_sessions, _render_deep, _render_footer)
 
 
 def show_status(args):

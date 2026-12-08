@@ -9,6 +9,7 @@ import time as _time
 from pathlib import Path
 from typing import NoReturn
 from hermes_cli import _early_recovery as _early_recovery_mod
+from hermes_cli._startup_fast import project_root_str
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("hermes_cli.main")
@@ -53,7 +54,7 @@ def _pytest_owns_live_checkout(root: Path) -> bool:
     """True under pytest when ``root`` is this checkout: unsandboxed update/recovery tests must
     neither litter the live repo root with breadcrumbs (false-arming the developer's next launch)
     nor run a real reinstall against the executing venv (cf. ``managed_scope._under_pytest``)."""
-    return "PYTEST_CURRENT_TEST" in os.environ and root == Path(__file__).resolve().parent.parent
+    return "PYTEST_CURRENT_TEST" in os.environ and root == Path(project_root_str())
 
 
 def _clear_marker_file(path: Path, *, label: str) -> None:
@@ -82,8 +83,8 @@ _UPDATE_REEXEC_ENV = "HERMES_UPDATE_REEXEC"
 
 def _reexec_dependency_sync_off_windows_shim() -> NoReturn:
     """Stop a mixed old-code/new-files updater at the retired sync boundary."""
-    from hermes_cli._old_updater import stop_for_relaunch
-    stop_for_relaunch()
+    from hermes_cli._old_updater import stop_historical_updater
+    stop_historical_updater("hermes_cli.main_install_repair._reexec_dependency_sync_off_windows_shim")
 
 
 def _is_windows() -> bool:
@@ -107,7 +108,7 @@ def _hermes_exe_shims(scripts_dir: Path) -> list[Path]:
     only; POSIX shims are plain scripts replaced atomically."""
     if not _is_windows():
         return []
-    names = set(_load_console_script_names()) or {"hermes", "hermes-agent", "hermes-acp"}
+    names = set(_load_console_script_names()) or {"hermes", "hermes-agent"}
     # Not a [project.scripts] entry point, but older update/install paths still
     # rewrite and quarantine it.
     names.add("hermes-gateway")
@@ -186,9 +187,34 @@ def _quarantine_stamp_ms(stale: Path) -> int | None:
 
 
 def _recover_update_debts_on_startup() -> None:
-    """Historical import hook: old updates finish in a fresh terminal interpreter."""
-    from hermes_cli._old_updater import stop_for_relaunch
-    stop_for_relaunch()
+    """The startup half of a previous update, run on every launch before dispatch."""
+    _finish_launch_after_unlock()
+    # Dependency recovery already ran before imports. Report any fleet restart
+    # still owed by a previous update without restarting services here.
+    if "update" not in sys.argv[1:]:
+        try:
+            from hermes_cli.update_cmd_fleet import _warn_pending_fleet_restart_on_startup
+
+            _warn_pending_fleet_restart_on_startup()
+        except Exception:  # a startup warning never blocks the launch it warns about
+            logger.debug("pending fleet restart check failed", exc_info=True)
+    from hermes_cli.update_pause_record import recover as _recover_paused_gateways
+    # Unconditional: recover() itself skips the PARSED `update`/`gateway run` commands; a raw argv
+    # value equal to "update" (`--resume update`) is no reason to strand paused gateways.
+    _recover_paused_gateways()  # a killed `hermes update` left gateways paused (Windows)
+
+
+def _finish_launch_after_unlock() -> None:
+    """The dependency check and owed update tail an encrypted home defers until the startup gate has
+    unlocked it (``venv_sync.finish_after_unlock``); it degrades like the bootstrap's own check."""
+    try:
+        from hermes_cli.venv_sync import finish_after_unlock
+        from pm.paths import install_root
+
+        finish_after_unlock(install_root(), sys.argv[1:])
+    except Exception as exc:  # health: allow BLE001 -- startup boundary: like the bootstrap's own check, a failed sync or tail degrades to the selected generation
+        print(f"hermes: source-update completion failed: {exc}; "
+              "running with the previous dependencies — run `hermes update` to finish it", file=sys.stderr)
 
 
 def _cleanup_quarantined_exes(scripts_dir: Path | None = None) -> None:
@@ -238,13 +264,34 @@ def _cleanup_quarantined_exes(scripts_dir: Path | None = None) -> None:
 
 
 def _configured_features_missing_deps() -> list[tuple[str, str, str]]:
-    """Check outgoing MCP support in the fresh, selected update-build child.
+    """Check configured platforms/MCP in the fresh, selected update-build child.
 
     PM preserves recorded extras atomically, but configuration can reference an
     unselected SDK. Never call this in the updater's stale import graph (#10651).
-    Rows are ``(label, hint, candidate extra)`` for configured local capabilities.
+    Rows are ``(label, hint, candidate extra)``: a platform's SDK is the extra named after it, or
+    one row per unavailable extra its ``extra_names_fn`` names for the platform's loaded config
+    (Matrix adds ``matrix-e2ee`` when that config, the one its adapter connects with, turns E2EE on).
     """
     missing: list[tuple[str, str, str]] = []
+    try:
+        from gateway.config import load_gateway_config
+        from gateway.platform_registry import platform_registry
+        from pm.extras import available, install_hint
+
+        config = load_gateway_config()
+        for platform in config.get_connected_platforms():
+            entry = platform_registry.get(platform.value)
+            if entry is None:
+                continue
+            if entry.extra_names_fn is not None:
+                # Each row names the extra it is for: [matrix-e2ee] missing is not fixed by [matrix].
+                missing.extend((entry.label, install_hint(name), name)
+                               for name in entry.extra_names_fn(config.platforms[platform]) if not available(name))
+            elif not entry.check_fn():
+                missing.append((entry.label, entry.install_hint or "Run `hermes setup` to install support.",
+                                entry.name))
+    except Exception as exc:
+        logger.debug("configured-platform dependency check skipped: %s", exc)
     try:
         import importlib.util
         from hermes_cli.config import load_config_readonly
@@ -259,28 +306,33 @@ def _configured_features_missing_deps() -> list[tuple[str, str, str]]:
 def _install_configured_features_missing_deps(project_root: Path) -> None:
     """Add the extras configured features need to the dependency environment (#124228).
 
-    A configured outgoing MCP client must be available to the selected terminal runtime.
+    Recorded extras never follow config, so an enabled platform whose SDK is not
+    selected would come up without its adapter after the gateway restart.
     """
     import pm
-    from pm.extras import extra_supported
+    from pm.extras import declined_extras, extra_supported
     from pm.features import declared_extras
 
     missing = _configured_features_missing_deps()
     if not missing:
         return
-    declared = set(declared_extras(project_root))
+    # `hermes pm install --without NAME` outranks a platform still left in config.
+    declared = set(declared_extras(project_root)) - declined_extras(project_root)
     extras = sorted({extra for *_, name in missing
                      if (extra := name.replace("_", "-")) in declared and extra_supported(extra)})
     if extras:
         try:
-            pm.sync_venv(extras, explicit=True, project_root=project_root, evict_incompatible_plugins=True)
+            # Config asked for these, not the user: a `--without` landing before the PM lock still wins.
+            pm.sync_venv(extras, explicit=True, project_root=project_root, evict_incompatible_plugins=True,
+                         automatic=extras)
         except Exception as exc:
             print(f"  ⚠ Could not install {', '.join(extras)} for configured features: {exc}")
         else:
-            missing = [row for row in missing if row[2].replace("_", "-") not in extras]
+            installed = set(extras) - declined_extras(project_root)
+            missing = [row for row in missing if row[2].replace("_", "-") not in installed]
     if missing:
-        print("  ⚠ Configured features whose dependencies are still missing — local terminal sessions cannot load them:")
-        for feature, hint, _extra in missing:
+        print("  ⚠ Configured features whose dependencies are still missing — the gateway will fail to load them on restart:")
+        for feature, hint in dict.fromkeys((feature, hint) for feature, hint, _extra in missing):
             print(f"    - {feature}: {hint}")
 
 

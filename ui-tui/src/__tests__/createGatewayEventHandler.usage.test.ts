@@ -17,7 +17,6 @@ const ctx = () =>
     gateway: { gw: { request: vi.fn(async () => null) }, rpc: vi.fn(async () => null) },
     session: {
       STARTUP_RESUME_ID: '',
-      hasSessionSelection: () => false,
       colsRef: ref(80),
       newSession: vi.fn(),
       resetSession: vi.fn(),
@@ -79,5 +78,31 @@ describe('canonical session.usage tick', () => {
     expect(usage.cache_hit_pct).toBe(50)
     expect(usage).not.toHaveProperty('context_max')
     expect(usage).not.toHaveProperty('avg_tps')
+  })
+
+  it('maps a partial tick to only the figures it carries', () => {
+    expect(usageFromTick({ input_tokens: 1200, output_tokens: 80 })).toEqual({ input: 1200, output: 80 })
+    expect(usageFromTick({ api_calls: 3 })).toEqual({ calls: 3 })
+    expect(usageFromTick({ context_length: 10000, last_prompt_tokens: 4200 })).toMatchObject({
+      context_max: 10000,
+      context_percent: 42,
+      context_used: 4200
+    })
+    expect(usageFromTick({ input_tokens: 0, prompt_tokens: 1000 })).toEqual({ input: 1000, prompt: 1000 })
+    expect(usageFromTick({ model: 'only-a-model' })).toBeUndefined()
+  })
+
+  it("keeps the live usage when a session.info frame carries none (the stored snapshot's is stale)", () => {
+    const warmUntil = Date.now() / 1000 + 300
+    patchUiState({
+      info: { model: 'fake-model', usage: { ...ZERO, model: 'fake-model' } } as any,
+      sid: 'sess-1',
+      usage: { ...ZERO, cache_warm_until: warmUntil, calls: 2, total: 140 }
+    })
+    const onEvent = createGatewayEventHandler(ctx())
+
+    onEvent({ payload: { model: 'fake-model' }, session_id: 'sess-1', type: 'session.info' } as any)
+
+    expect(getUiState().usage).toMatchObject({ cache_warm_until: warmUntil, calls: 2, total: 140 })
   })
 })

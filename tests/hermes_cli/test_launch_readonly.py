@@ -6,37 +6,30 @@ import subprocess
 import sys
 
 import pytest
-
-from tests.e2e.vault_home import prepare_fixture_runtime, run_unlocked
+from tests.fixtures.child_env import hermes_child_env
 
 
 @pytest.mark.parametrize("populated", [False, True])
-def test_resume_and_exit_read_without_writing(tmp_path, monkeypatch, populated):
+def test_resume_and_exit_read_without_writing(tmp_path, populated):
     repo = Path(__file__).resolve().parents[2]
     home = tmp_path / "profile"
     home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    prepare_fixture_runtime(home, repo)
-    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "LANG", "TZ") if k in os.environ}
+    env = hermes_child_env(("PATH", "SYSTEMROOT", "LANG", "TZ"))
     env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), HERMES_HOME=str(home), PYTHONPATH=str(repo))
     code = '''
-import hermes_bootstrap
-from hermes_security.handoff import adopt_inherited_key
-adopt_inherited_key()
-from hermes_security.vault import is_unlocked
-assert is_unlocked()
 from pathlib import Path
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from hermes_cli.main import _resolve_last_session, _resolve_session_by_name_or_id
 from hermes_cli.main_tui_launch import _print_tui_exit_summary
 import os
 path = Path(os.environ['HERMES_HOME']) / 'state.db'
 populated = POPULATED
 if populated:
-    with SessionDB(db_path=path) as db:
-        db.create_session('reader-fixture', source='tui')
-        db.append_message('reader-fixture', role='user', content='hello')
-        db.set_session_title('reader-fixture', 'Reader fixture')
+    with open_persistence(profile_scope(home=path.parent)) as store:
+        seed_session(store, 'reader-fixture', 'tui')
+        seed_messages(store, 'reader-fixture', {'role': 'user', 'content': 'hello'})
+        store.sessions.set_title('reader-fixture', 'Reader fixture')
 before = path.read_bytes() if path.exists() else None
 from hermes_cli.terminal_breadcrumbs import write_breadcrumb, resolve_breadcrumb_session
 os.environ['TMUX_PANE'] = 'reader-fixture'
@@ -53,7 +46,7 @@ CLIInfoMixin._show_insights(object(), '/insights --days 30 --source tui')
 after = path.read_bytes() if path.exists() else None
 assert after == before, 'launch reader created or mutated state.db'
 '''.replace('POPULATED', repr(populated))
-    result = run_unlocked([sys.executable, "-c", code], cwd=repo, env=env,
+    result = subprocess.run([sys.executable, "-c", code], cwd=repo, env=env,
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'Error generating insights:' not in result.stdout

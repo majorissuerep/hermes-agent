@@ -7,12 +7,12 @@ provider vanished from the menu until the window reset, then came back. These te
 real payload builder against a real ``auth.json`` pool in a temp home.
 """
 
+import json
 import time
 from datetime import datetime
 
 import pytest
 
-from hermes_cli.auth import _save_auth_store
 from hermes_cli.inventory import build_model_options_payload, load_picker_context
 
 
@@ -43,23 +43,19 @@ def pooled_home(tmp_path, monkeypatch):
     # Only the pooled credential under test may authenticate anything.
     (home / "config.yaml").write_text(
         "model:\n  provider: nous\n  default: test-model\nauth:\n  adopt_external_logins: false\n")
-    # A background catalog refresh must not replace the model between the healthy
-    # and cooled reads: this contract is about pool state, not model discovery.
-    monkeypatch.setattr("hermes_cli.models.cached_provider_model_ids",
-                        lambda *_a, **_kw: ["pool-test-model", "pool-test-sibling"])
 
     def write(provider: str, cooldown: str, model: str = "some-model") -> dict:
         entry = _pool_entry(provider, cooldown, model)
-        _save_auth_store({
+        (home / "auth.json").write_text(json.dumps({
             "version": 1, "providers": {},
-            "credential_pool": {provider: [entry]}})
+            "credential_pool": {provider: [entry]}}))
         return entry
 
     return write
 
 
-# Anthropic reaches the picker through the overlay section, Z.AI through the models.dev one.
-@pytest.mark.parametrize("provider", ["anthropic", "zai"])
+# anthropic reaches the picker through the overlay section, gemini through the models.dev one.
+@pytest.mark.parametrize("provider", ["anthropic", "gemini"])
 @pytest.mark.parametrize("cooldown", ["exhausted", "model_cooldown"])
 @pytest.mark.parametrize("explicit_only", [True, False])
 def test_rate_limited_pool_keeps_its_provider_row(pooled_home, provider, cooldown, explicit_only):
@@ -72,7 +68,7 @@ def test_rate_limited_pool_keeps_its_provider_row(pooled_home, provider, cooldow
     assert row["models"], "the kept row must still offer the provider's models"
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "zai"])
+@pytest.mark.parametrize("provider", ["anthropic", "gemini"])
 def test_kept_row_says_which_limit_and_when_it_resets(pooled_home, provider):
     """The row names the limit's scope and the pool's own reset time, and a healthy pool says nothing."""
     ctx = load_picker_context()

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 import contextlib
 
 from hermes_cli.worktree_ops import release_lsp_clients
+from utils.git import run_git
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -62,15 +63,7 @@ def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProce
     env = noninteractive_repo_git_env(repo_root)
     if env is None:
         return subprocess.CompletedProcess(["git", "-C", str(repo_root), *args], 1, "", FILTER_DISCOVERY_FAILED)
-    return subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        capture_output=True,
-        text=True, encoding='utf-8', errors='replace',
-        timeout=timeout,
-        check=False,
-        stdin=subprocess.DEVNULL,
-        env=env,
-    )
+    return run_git(["-C", str(repo_root), *args], cwd=None, env=env, timeout=timeout)
 
 
 def _has_active_children(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -154,12 +147,10 @@ def _sibling_board_db_files(conn: sqlite3.Connection) -> list[Path]:
 
 
 def _other_board_uses_path(db_file: Path, task_id: str, key: str) -> bool:
-    from hermes_security import sqlite as state_sqlite
-
     uri = db_file.as_uri() + "?mode=ro"
-    other = state_sqlite.maybe_connect(uri, uri=True, timeout=1.0)
+    other = sqlite3.connect(uri, uri=True, timeout=1.0)
     try:
-        other.row_factory = state_sqlite.row_class() if state_sqlite.is_vaulted(db_file) else sqlite3.Row
+        other.row_factory = sqlite3.Row
         return _conn_uses_path(other, task_id, key, exclude_task_id=False)
     finally:
         other.close()

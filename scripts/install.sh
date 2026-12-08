@@ -9,6 +9,7 @@
 #   --manifest            print the stage list as JSON
 #   --stage NAME [--json] run one stage
 #   --non-interactive     skip stages that need input
+#   --include-desktop     build the desktop app too (products stage)
 #   --verbose             stream every child command's output (the default
 #                         off a terminal and in CI)
 set -u
@@ -19,15 +20,23 @@ set -u
 # hygiene can't break the locked sync the way it used to before pm owned it.
 export UV_NO_CONFIG=1
 
-REPO_URL="${HERMES_REPO_URL:-https://github.com/majorissuerep/hermes-agent.git}"  # Fork: own repo
+# The fork's distribution identity, as hermes_cli/distribution.py holds it: the GitHub mirror
+# (the default source) and the development forge are both official origins.
+FORK_MIRROR_URL="https://github.com/majorissuerep/hermes-agent.git"
+FORK_FORGE_URL="git@git.theincompetent.dev:unpossible/hermes-agent.git"
+REPO_URL="${HERMES_REPO_URL:-$FORK_MIRROR_URL}"
 BRANCH="main"
 INSTALL_COMMIT=""
+# The update channel to install: stable (the highest annotated vX.Y.Z release tag, the default
+# for the fork's official origins' main line) or main (every commit). An explicit choice is persisted.
+CHANNEL="${HERMES_INSTALL_CHANNEL:-}"
 INSTALL_DIR="${HERMES_INSTALL_DIR:-}"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 STAGE=""
 WANT_MANIFEST=false
 JSON=false
 NON_INTERACTIVE=false
+INCLUDE_DESKTOP=false
 VERBOSE=false
 SKIP_BROWSER=false
 SKIP_COMPUTER_USE=false
@@ -40,7 +49,7 @@ INSTALL_IN_STAGE=false
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --branch|-Branch|--commit|-Commit|--dir|--hermes-home|-HermesHome|--stage|-Stage)
+        --branch|-Branch|--commit|-Commit|--channel|-Channel|--dir|--hermes-home|-HermesHome|--stage|-Stage)
             option="$1"
             if [ $# -lt 2 ] || [ -z "$2" ] || [[ "$2" == -* ]]; then
                 printf '%s needs a value\n' "$option" >&2
@@ -49,6 +58,7 @@ while [ $# -gt 0 ]; do
             case "$option" in
                 --branch|-Branch) BRANCH="$2" ;;
                 --commit|-Commit) INSTALL_COMMIT="$2" ;;
+                --channel|-Channel) CHANNEL="$2" ;;
                 --dir) INSTALL_DIR="$2" ;;
                 --hermes-home|-HermesHome) HERMES_HOME="$2" ;;
                 --stage|-Stage) STAGE="$2" ;;
@@ -60,16 +70,21 @@ while [ $# -gt 0 ]; do
         --skip-setup) NON_INTERACTIVE=true; shift ;;
         --skip-browser|--no-playwright|-SkipBrowser) SKIP_BROWSER=true; shift ;;
         --skip-computer-use|-SkipComputerUse) SKIP_COMPUTER_USE=true; shift ;;
+        --include-desktop|-IncludeDesktop) INCLUDE_DESKTOP=true; shift ;;
         --verbose|-Verbose) VERBOSE=true; shift ;;
         -h|--help)
-            echo "Usage: install.sh [--branch NAME] [--commit SHA] [--dir PATH]"
-            echo "                  [--hermes-home PATH]"
+            echo "Usage: install.sh [--channel stable|main] [--branch NAME] [--commit SHA]"
+            echo "                  [--dir PATH] [--hermes-home PATH]"
             echo "                  [--manifest] [--stage NAME] [--json]"
+            echo "                  [--non-interactive] [--include-desktop] [--verbose]"
             echo "                  [--skip-browser] [--skip-computer-use]"
             echo
-            echo "  --skip-browser  Do not install the browser tools (agent-browser + Chromium)."
-            echo "                  Alias: --no-playwright. Remembered by later"
-            echo "                  installs and 'hermes update'; undo with 'hermes pm install agent-browser'."
+            echo "  --channel       stable (default): the latest release tag, then release"
+            echo "                  to release. main: every commit. Also HERMES_INSTALL_CHANNEL;"
+            echo "                  an explicit choice is saved like 'hermes update --set-channel'."
+            echo "  --skip-browser  Do not install the browser (Chromium). Alias: --no-playwright."
+            echo "                  Remembered by later installs and 'hermes update';"
+            echo "                  undo with 'hermes pm install chromium'."
             echo "  --skip-computer-use"
             echo "                  Do not install the computer-use driver (cua-driver). Remembered"
             echo "                  the same way; undo with 'hermes pm install cua-driver'."
@@ -77,6 +92,11 @@ while [ $# -gt 0 ]; do
         *) echo "unknown option: $1" >&2; exit 1 ;;
     esac
 done
+
+case "$CHANNEL" in
+    ""|stable|main) ;;
+    *) printf -- '--channel must be stable or main, not %s\n' "$CHANNEL" >&2; exit 2 ;;
+esac
 
 INSTALL_DIR="${INSTALL_DIR:-$HERMES_HOME/hermes-agent}"
 export HERMES_HOME
@@ -191,25 +211,7 @@ quiet_output() {
     if [ -n "${CI:-}" ] || [ -n "${GITHUB_ACTIONS:-}" ] || [ -n "${HERMES_INSTALL_VERBOSE:-}" ]; then
         return 1
     fi
-    # Before the Python owner unlocks, only console diagnostics are writable.
-    vaulted_install_home && return 1
     [ -t 1 ]
-}
-
-vaulted_install_home() {
-    local probe
-    probe="$HERMES_HOME"
-    while [ ! -d "$probe" ]; do
-        probe="$(dirname "$probe")"
-    done
-    probe="$(cd "$probe" 2>/dev/null && pwd -P)" || probe=""
-    while [ -n "$probe" ]; do
-        [ ! -f "$probe/.hermes-vault" ] || return 0
-        [ "$probe" != / ] || break
-        probe="${probe%/*}"
-        [ -n "$probe" ] || probe=/
-    done
-    return 1
 }
 
 status_line() {
@@ -228,18 +230,6 @@ run_logged() {
     if [ "$1" = --may-fail ]; then may_fail=true; shift; fi
     local label="$1"; shift
     RUN_LOGGED_ERROR=""
-    if [ -n "${__HERMES_INSTALL_LOG_FD:-}" ]; then
-        case "$__HERMES_INSTALL_LOG_FD" in *[!0-9]*) return 2 ;; esac
-        log "$label"
-        printf '==> %s (%s)\n' "$label" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >&"$__HERMES_INSTALL_LOG_FD"
-        "$@" </dev/null 2>&1 | tee "/dev/fd/$__HERMES_INSTALL_LOG_FD"
-        local statuses=("${PIPESTATUS[@]}")
-        if [ "${statuses[0]}" -ne 0 ]; then
-            RUN_LOGGED_ERROR="$label failed (exit ${statuses[0]})"
-            return "${statuses[0]}"
-        fi
-        return "${statuses[1]}"
-    fi
     if ! quiet_output || ! { mkdir -p "${INSTALL_LOG%/*}" && : >> "$INSTALL_LOG"; } 2>/dev/null; then
         log "$label"
         local err rc
@@ -282,40 +272,40 @@ run_logged() {
 # --- BEGIN GENERATED: bootstrap pins (scripts/gen-bootstrap-pins.py) ---
 # Derived from pm/lock.json. DO NOT EDIT BY HAND:
 # run scripts/gen-bootstrap-pins.py after a pin bump.
-UV_PIN_VERSION="0.12.3"
+UV_PIN_VERSION="0.13.5"
 
 # Sets UV_PIN_URL + UV_PIN_SHA256 for a <os>-<arch> target key.
 uv_bootstrap_pin() {
     case "$1" in
         linux-x64)
-            UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/0.12.3/uv-x86_64-unknown-linux-gnu.tar.gz"
-            UV_PIN_MIRROR="https://hermes-assets.nousresearch.com/upstream/sha256/600cf9a742aca00d292673b16b5acffaa7b8c269a364ad0c2e79498dcb1fe101"
-            UV_PIN_SHA256="600cf9a742aca00d292673b16b5acffaa7b8c269a364ad0c2e79498dcb1fe101"
+            UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/0.13.5/uv-x86_64-unknown-linux-gnu.tar.gz"
+            UV_PIN_MIRROR="https://hermes-assets.nousresearch.com/upstream/sha256/f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f"
+            UV_PIN_SHA256="f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f"
             ;;
         linux-arm64)
-            UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/0.12.3/uv-aarch64-unknown-linux-gnu.tar.gz"
-            UV_PIN_MIRROR="https://hermes-assets.nousresearch.com/upstream/sha256/bb66cb52e7b1823aed1183630d8d8e5c958840d584a4c55ec10a4cfc168dcca2"
-            UV_PIN_SHA256="bb66cb52e7b1823aed1183630d8d8e5c958840d584a4c55ec10a4cfc168dcca2"
+            UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/0.13.5/uv-aarch64-unknown-linux-gnu.tar.gz"
+            UV_PIN_MIRROR="https://hermes-assets.nousresearch.com/upstream/sha256/4bb69cf95ed13f23713bb7bc09f241896ea0c75b7c557e615a20604b82f9c403"
+            UV_PIN_SHA256="4bb69cf95ed13f23713bb7bc09f241896ea0c75b7c557e615a20604b82f9c403"
             ;;
         linux-x64-musl)
-            UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/0.12.3/uv-x86_64-unknown-linux-musl.tar.gz"
-            UV_PIN_MIRROR="https://hermes-assets.nousresearch.com/upstream/sha256/0643b9fb8c9fb27458e709ce6ff939695013c41975ff7b02d3f3b138d8d4bdb3"
-            UV_PIN_SHA256="0643b9fb8c9fb27458e709ce6ff939695013c41975ff7b02d3f3b138d8d4bdb3"
+            UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/0.13.5/uv-x86_64-unknown-linux-musl.tar.gz"
+            UV_PIN_MIRROR="https://hermes-assets.nousresearch.com/upstream/sha256/57ef9d9ccb01fb1bd998df995b0dd221b52f7d7841fbea93f2d4463bf61fb7a9"
+            UV_PIN_SHA256="57ef9d9ccb01fb1bd998df995b0dd221b52f7d7841fbea93f2d4463bf61fb7a9"
             ;;
         linux-arm64-musl)
-            UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/0.12.3/uv-aarch64-unknown-linux-musl.tar.gz"
-            UV_PIN_MIRROR="https://hermes-assets.nousresearch.com/upstream/sha256/fa513fca1eb2913334c944fe9adbdd410274a1cbe8dd05d03699a9eb85311d4e"
-            UV_PIN_SHA256="fa513fca1eb2913334c944fe9adbdd410274a1cbe8dd05d03699a9eb85311d4e"
+            UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/0.13.5/uv-aarch64-unknown-linux-musl.tar.gz"
+            UV_PIN_MIRROR="https://hermes-assets.nousresearch.com/upstream/sha256/7906c79adb21c81abd559841ba76bb1d9af9d791acac7a041b2972e03ae16538"
+            UV_PIN_SHA256="7906c79adb21c81abd559841ba76bb1d9af9d791acac7a041b2972e03ae16538"
             ;;
         darwin-x64)
-            UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/0.12.3/uv-x86_64-apple-darwin.tar.gz"
-            UV_PIN_MIRROR="https://hermes-assets.nousresearch.com/upstream/sha256/4c9f52262a14da336e4a42ed24992d12d0c956acde87619e4611d321dffa602b"
-            UV_PIN_SHA256="4c9f52262a14da336e4a42ed24992d12d0c956acde87619e4611d321dffa602b"
+            UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/0.13.5/uv-x86_64-apple-darwin.tar.gz"
+            UV_PIN_MIRROR="https://hermes-assets.nousresearch.com/upstream/sha256/b0f52b0e3945b4107d89024ea38e625683011fbfc05a0d98f9fa2d6dcee28c66"
+            UV_PIN_SHA256="b0f52b0e3945b4107d89024ea38e625683011fbfc05a0d98f9fa2d6dcee28c66"
             ;;
         darwin-arm64)
-            UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/0.12.3/uv-aarch64-apple-darwin.tar.gz"
-            UV_PIN_MIRROR="https://hermes-assets.nousresearch.com/upstream/sha256/546f7f8a6c70ff13a3a9d2bc958db3427298cebf3e0cb756f9177133b7068843"
-            UV_PIN_SHA256="546f7f8a6c70ff13a3a9d2bc958db3427298cebf3e0cb756f9177133b7068843"
+            UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/0.13.5/uv-aarch64-apple-darwin.tar.gz"
+            UV_PIN_MIRROR="https://hermes-assets.nousresearch.com/upstream/sha256/743f85035a1996ecb350659e01cd9faea9709829be09b1b4b03c73eaf3c9cd73"
+            UV_PIN_SHA256="743f85035a1996ecb350659e01cd9faea9709829be09b1b4b03c73eaf3c9cd73"
             ;;
         *)
             UV_PIN_URL=""
@@ -326,9 +316,40 @@ uv_bootstrap_pin() {
 }
 # --- END GENERATED: bootstrap pins ---
 
+# Print musl|glibc from an ELF64 LE binary's PT_INTERP segment; fail when it
+# has none. Same parse as pm/store.py::_elf_loader_is_musl. A fixed head
+# window misses it (Fedora 44: /usr/bin/bash keeps it at 0x10a000), and
+# grepping the whole file false-positives on binaries that merely mention a
+# loader (astral's glibc uv embeds "/lib/ld-musl-x86_64.so.1").
+_uv_elf_interp_libc() {
+    local _f="$1" _cls _off _esz _num _i _type _poff _psz _interp
+    # ELF64 little-endian only: EI_CLASS=2, EI_DATA=1.
+    _cls="$(od -An -t u1 -j 4 -N 2 "$_f" 2>/dev/null | tr -d ' \n')"
+    [ "$_cls" = "21" ] || return 1
+    _off="$(od -An -t u8 -j 32 -N 8 "$_f" 2>/dev/null | tr -d ' \n')"
+    _esz="$(od -An -t u2 -j 54 -N 2 "$_f" 2>/dev/null | tr -d ' \n')"
+    _num="$(od -An -t u2 -j 56 -N 2 "$_f" 2>/dev/null | tr -d ' \n')"
+    [ -n "$_off" ] && [ -n "$_esz" ] && [ -n "$_num" ] || return 1
+    for (( _i = 0; _i < _num; _i++ )); do
+        _type="$(od -An -t u4 -j $(( _off + _i * _esz )) -N 4 "$_f" 2>/dev/null | tr -d ' \n')"
+        [ "$_type" = "3" ] || continue   # PT_INTERP
+        _poff="$(od -An -t u8 -j $(( _off + _i * _esz + 8 )) -N 8 "$_f" 2>/dev/null | tr -d ' \n')"
+        _psz="$(od -An -t u8 -j $(( _off + _i * _esz + 32 )) -N 8 "$_f" 2>/dev/null | tr -d ' \n')"
+        [ -n "$_poff" ] && [ -n "$_psz" ] || return 1
+        _interp="$(od -An -t c -j "$_poff" -N "$_psz" "$_f" 2>/dev/null | tr -d ' \n')"
+        case "$_interp" in
+            *ld-musl-*) echo musl; return 0 ;;
+            *ld-linux*) echo glibc; return 0 ;;
+            *) return 1 ;;
+        esac
+    done
+    return 1
+}
+
 uv_bootstrap_target() {
-    # Map this host to a pm/lock.json target key (<os>-<arch>).
-    local _arch
+    # Map this host to a pm/lock.json target key (<os>-<arch>). Trailing
+    # arguments override the ELF probes; tests use that to feed fixtures.
+    local _arch _probes
     case "$(uname -m)" in
         arm64|aarch64) _arch="arm64" ;;
         x86_64|amd64)  _arch="x64" ;;
@@ -340,14 +361,13 @@ uv_bootstrap_target() {
             # userland's ELF interpreter decides; ldd and a musl loader on
             # disk are fallbacks only (a glibc host may carry musl as a
             # secondary toolchain, and minimal musl roots may lack ldd).
-            local _libc="" _probe _head
-            for _probe in /bin/sh /bin/ls; do
-                _head="$(head -c 8192 "$_probe" 2>/dev/null | LC_ALL=C tr -d '\000')" || continue
-                [[ "$_head" == $'\x7f'ELF* ]] || continue
-                case "$_head" in
-                    *ld-musl-*) _libc="musl"; break ;;
-                    *ld-linux*) _libc="glibc"; break ;;
-                esac
+            local _libc="" _probe _verdict
+            if [ "$#" -gt 0 ]; then _probes=("$@"); else _probes=(/bin/sh /bin/ls); fi
+            for _probe in "${_probes[@]}"; do
+                [ -r "$_probe" ] || continue
+                if _verdict="$(_uv_elf_interp_libc "$_probe")"; then
+                    _libc="$_verdict"; break
+                fi
             done
             if [[ -z "$_libc" ]]; then
                 _libc="$(ldd --version 2>&1 || true)"
@@ -421,7 +441,10 @@ ensure_uv() {
             rm -rf "$_tmp"
             fail "uv download digest mismatch from $_fetched_from (expected $UV_PIN_SHA256, got $_digest)" download_digest_mismatch
         fi
-        if ! tar -xzf "$_tmp/uv.tar.gz" -C "$_tmp"; then
+        # Release tarballs record the builder's uid (1001); as root, tar would
+        # restore it and hand the uv that root runs to that local account. -o,
+        # not --no-same-owner: busybox tar without long options takes only -o.
+        if ! tar -o -xzf "$_tmp/uv.tar.gz" -C "$_tmp"; then
             rm -rf "$_tmp"
             fail "failed to extract pinned uv archive" uv_unusable
         fi
@@ -455,7 +478,7 @@ check_platform() {
     case "$(uname -s 2>/dev/null)" in
         Linux*) : ;;
         Darwin*) : ;;
-        *) fail "unsupported platform: $(uname -s). On Windows, use WSL2 and this same installer inside it." unsupported_platform ;;
+        *) fail "unsupported platform: $(uname -s). On Windows use install.ps1." unsupported_platform ;;
     esac
 }
 
@@ -504,13 +527,20 @@ stage_result() {
 # The single authoritative stage list: emit_manifest prints it AND the
 # no-flag ladder runs it. `products` is the shared completion tail -- the same
 # call `hermes update` makes -- so the manifest and the run cannot disagree.
+# `desktop` stays directly dispatchable via --stage for external callers, but
+# is never listed: --include-desktop selects the desktop product inside
+# `products` instead of adding a second build stage.
 stage_names() {
-    printf '%s\n' prerequisites repository venv python-deps config products setup complete
+    printf '%s\n' prerequisites repository venv python-deps config products setup gateway complete
 }
 
 # "title|category|needs_user_input".
 products_record() {
-    echo "Install command and TUI|runtime|false"
+    if [ "$INCLUDE_DESKTOP" = true ]; then
+        echo "Install command and app + desktop|runtime|false"
+    else
+        echo "Install command and app|runtime|false"
+    fi
 }
 
 # "$1" stage name -> its manifest record fields (title|category|needs_user_input).
@@ -523,6 +553,8 @@ stage_record() {
         config)        echo "Prepare config and skills|configuration|false" ;;
         products)      products_record ;;
         setup)         echo "Configure API keys and settings|configuration|true" ;;
+        gateway)       echo "Configure gateway service|configuration|true" ;;
+        desktop)       echo "Build desktop app|runtime|false" ;;
         complete)      echo "Finish install|runtime|false" ;;
     esac
 }
@@ -539,8 +571,71 @@ emit_manifest() {
     printf '%s\n' ']}'
 }
 
+git_runs() { command -v git >/dev/null 2>&1 && git --version >/dev/null 2>&1; }
+
+# An exported GIT_DIR/GIT_WORK_TREE (a dotfiles alias, a git hook) retargets every
+# `git -C "$INSTALL_DIR"` at the user's other repo, and the rerun's stash/reset would act on
+# it (#146032). Stages run in a subshell (run_stage), so this stays local to the stage.
+drop_git_location_env() {
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+        GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
+}
+
+# macOS ships /usr/bin/git as a stub until Apple's Command Line Tools are
+# installed: it is on PATH, but every call fails ("see man xcode-select").
+# Prefer Homebrew (headless); else open Apple's install dialog and wait for the
+# user to finish it, so the install continues in this run.
+install_macos_git() {
+    # Developer tools present with their git (e.g. an Xcode license never
+    # accepted, or a broken ~/.gitconfig): installing another git won't help,
+    # so let the caller report git's own error. A folder alone is not enough:
+    # a macOS upgrade can leave it behind empty.
+    local _dev
+    _dev="$(xcode-select -p 2>/dev/null)" || _dev=""
+    [ -n "$_dev" ] && [ -x "$_dev/usr/bin/git" ] && return 0
+    if command -v brew >/dev/null 2>&1; then
+        # Auto-update runs git (the broken stub here) and can take minutes.
+        run_logged --may-fail "Installing git with Homebrew" env HOMEBREW_NO_AUTO_UPDATE=1 brew install git || true
+        hash -r
+        git_runs && return 0
+    fi
+    # Opens Apple's install dialog. With a leftover folder it may refuse
+    # instead ("already installed"); no dialog opens, so don't wait for one.
+    local _xs
+    if ! _xs="$(xcode-select --install 2>&1)"; then
+        if [ -n "$_dev" ] && [ -d "$_dev" ]; then
+            fail "The developer tools at $_dev are incomplete and xcode-select --install declined to reinstall them. Reinstall the Command Line Tools (run: sudo rm -rf /Library/Developer/CommandLineTools, then xcode-select --install), then re-run this installer." git_missing
+        fi
+        # Say why (e.g. no GUI session over SSH) before any wait.
+        log_warn "xcode-select --install: $(printf '%s\n' "$_xs" | error_line)"
+    fi
+    local _remedy="Install Apple's Command Line Tools (run: xcode-select --install), then re-run this installer."
+    # Hermes-Setup drives stages with --json: no stage timeout, a Cancel
+    # button, and these log lines show as progress, so it waits too.
+    if [ "$JSON" != true ] && { [ "$NON_INTERACTIVE" = true ] || ! has_terminal; }; then
+        fail "git needs Apple's Command Line Tools. $_remedy" git_missing
+    fi
+    log "git needs Apple's Command Line Tools: click Install in the macOS dialog and accept the license"
+    local _waited=0
+    while [ "$_waited" -lt 900 ]; do
+        git_runs && return 0
+        sleep 5
+        _waited=$((_waited + 5))
+        [ $((_waited % 60)) -ne 0 ] || log "Still waiting for the Command Line Tools install ($((_waited / 60))m)"
+    done
+    fail "Command Line Tools did not finish within 15 minutes. $_remedy" git_missing
+}
+
 stage_prerequisites() {
+    # No git on PATH at all is not the stub: report "git is required" below.
+    if [ "$(uname -s 2>/dev/null)" = Darwin ] && command -v git >/dev/null 2>&1 && ! git_runs; then
+        install_macos_git
+    fi
     command -v git >/dev/null 2>&1 || fail "git is required. Install it with your system package manager." git_missing
+    local _git_err
+    if ! _git_err="$(git --version 2>&1)"; then
+        fail "git is installed but cannot run: $(printf '%s\n' "$_git_err" | error_line)" git_missing
+    fi
     command -v curl >/dev/null 2>&1 || fail "curl is required. Install it with your system package manager." curl_missing
     # PM's Node on musl is the unofficial-builds musl archive, which links the
     # system libstdc++; without it every node/npm stage fails verification.
@@ -594,16 +689,85 @@ chosen_channel() {
         }' "$config" | grep -E '^[a-z0-9]+(-[a-z0-9]+)*$' || :
 }
 
+# The fork's official origins (mirror and forge, https or ssh, with or without .git) track
+# stable; any other origin keeps following its branch, as hermes_cli.update_channel.default_channel
+# decides.
+is_official_repo() {
+    local location
+    location="$(repo_location "$1")"
+    [ -n "$location" ] && { [ "$location" = "$(repo_location "$FORK_MIRROR_URL")" ] \
+        || [ "$location" = "$(repo_location "$FORK_FORGE_URL")" ]; }
+}
+# host/owner/repository of a remote URL (lowercased, no .git or trailing slash), or nothing.
+repo_location() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -nE \
+        -e 's#^(https://|ssh://git@)([^/:@]+)/(.+)$#\2/\3#p' \
+        -e 's#^git@([^/:]+):(.+)$#\1/\2#p' | sed -E 's#/+$##; s#\.git$##'
+}
+
+# The stable release (vX.Y.Z) `hermes update` resolves for the stable channel: the highest
+# ANNOTATED vX.Y.Z tag $1 (the origin URL) advertises, read with git alone. Lightweight tags
+# have no peeled ^{} line and never qualify. Prints nothing when none answers.
+latest_stable_release() {
+    local tag
+    tag="$(git ls-remote --tags "$1" 'refs/tags/v*' 2>/dev/null | sed -n 's#^[0-9a-f]*[[:space:]]refs/tags/\(.*\)^{}$#\1#p' \
+        | grep -E '^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -n 1)"
+    if valid_stable_tag "$tag"; then printf '%s' "$tag"; fi
+}
+# Same shape as hermes_cli.update_channel.STABLE_TAG_RE.
+valid_stable_tag() {
+    printf '%s' "$1" | grep -Eq '^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+}
+
+# The stable release this run installs, nothing to follow the branch, or "-" when stable applies
+# but no release could be looked up: an explicit --channel, else stable for the official
+# repository's main line. $1 is the origin URL.
+stable_target() {
+    [ -z "$INSTALL_COMMIT" ] || return 0
+    case "$CHANNEL" in
+        main) return 0 ;;
+        stable) ;;
+        *) [ "$BRANCH" = main ] && is_official_repo "$1" || return 0 ;;
+    esac
+    local release
+    release="$(latest_stable_release "$1")"
+    printf '%s' "${release:--}"
+}
+
+# Fetch tag $release into checkout $1 (releases can be cut off main, on release/* branches).
+fetch_release() {
+    run_logged --may-fail "Fetching $release" git -C "$1" fetch origin "+refs/tags/$release:refs/tags/$release"
+}
+
+# Stable applies but cannot be reached. A fresh install stops (installing main instead would be
+# a channel nobody chose); a rerun keeps its checkout for `hermes update`, unless stable was
+# asked for by name. $1 says what failed.
+stable_unreachable() {
+    if [ -d "$INSTALL_DIR/.git" ] && [ "$CHANNEL" != stable ]; then
+        log_warn "$1; keeping the checkout where it is"
+        return 0
+    fi
+    fail "$1$(native_detail). Rerun the installer to retry, or pass --channel main to install main's tip" git_fetch_failed
+}
+
 stage_repository() {
-    local pinned=false channel=""
+    local pinned=false channel="" release="" origin
+    drop_git_location_env
     # An interrupted clone from an older installer can leave a .git with no
     # initial commit, where stash/checkout abort ("You do not have the
-    # initial commit yet", #40998). Move it aside -- never delete it, it may
-    # hold something the user wants -- and clone fresh below.
-    if [ -d "$INSTALL_DIR/.git" ] && ! git -C "$INSTALL_DIR" rev-parse --verify HEAD >/dev/null 2>&1; then
+    # initial commit yet", #40998); a killed update or a sync tool can leave
+    # one git rejects outright (empty HEAD, a gitdir: file pointing nowhere),
+    # where `hermes update` cannot fetch. Move it aside -- never delete it, it
+    # may hold something the user wants -- and clone fresh below.
+    # A .git git cannot read makes it search the parent directories, and a
+    # git-managed $HOME would pass the probe and get the stash/reset below
+    # (#146032): the ceiling keeps the probe to INSTALL_DIR's own .git.
+    local ceiling
+    ceiling="$(CDPATH="" cd "$INSTALL_DIR" 2>/dev/null && pwd -P)" && ceiling="$(dirname "$ceiling")" || ceiling=""
+    if { [ -e "$INSTALL_DIR/.git" ] || [ -L "$INSTALL_DIR/.git" ]; } && ! GIT_CEILING_DIRECTORIES="$ceiling" git -C "$INSTALL_DIR" rev-parse --verify HEAD >/dev/null 2>&1; then
         local broken
         broken="${INSTALL_DIR}.broken-$(date -u +%Y%m%d-%H%M%S)"
-        log_warn "$INSTALL_DIR has no commits (interrupted clone); moving it aside to $broken"
+        log_warn "$INSTALL_DIR is not a usable git checkout (interrupted clone or damaged .git); moving it aside to $broken"
         mv "$INSTALL_DIR" "$broken" || fail "cannot move $INSTALL_DIR aside" filesystem_error
     fi
     if [ -d "$INSTALL_DIR/.git" ]; then
@@ -611,28 +775,30 @@ stage_repository() {
         # moves it. Switching it to the installer's branch would leave it on main while its
         # channel still says otherwise, and the next check would offer the release as an update.
         # Only an explicit --commit pin outranks the choice.
-        [ -n "$INSTALL_COMMIT" ] || channel="$(chosen_channel)"
-        [ "$channel" != main ] || channel=""
-        if [ -n "$channel" ]; then
-            log "Repairing $INSTALL_DIR on the $channel update channel it chose"
-        else
-            log "Updating $INSTALL_DIR ($BRANCH)"
-        fi
+        # An explicit --channel is a new choice and replaces the recorded one.
+        [ -n "$INSTALL_COMMIT" ] || [ -n "$CHANNEL" ] || channel="$(chosen_channel)"
         # An explicit HERMES_REPO_URL names the source for reruns too, not
         # just the first clone.
         if [ -n "${HERMES_REPO_URL:-}" ]; then
             git -C "$INSTALL_DIR" remote set-url origin "$REPO_URL" || fail "cannot point origin at $REPO_URL" git_fetch_failed
+        fi
+        # No recorded choice: an official checkout tracks stable, as `hermes update` does.
+        if [ -z "$channel" ]; then
+            # The configured URL, as hermes_cli.update_channel reads it (`remote get-url`
+            # applies insteadOf rewrites).
+            origin="$(git -C "$INSTALL_DIR" config --get remote.origin.url 2>/dev/null)" || origin=""
+            release="$(stable_target "$origin")"
+        fi
+        [ "$channel" != main ] || channel=""
+        if [ "$release" = - ]; then
+            stable_unreachable "could not look up the latest stable release"
+            channel=stable release=""
+        elif [ -n "$channel" ]; then
+            log "Repairing $INSTALL_DIR on the $channel update channel it chose"
+        elif [ -n "$release" ]; then
+            log "Updating $INSTALL_DIR to the latest stable release ($release)"
         else
-            # Taking over the known upstream install must also take over its
-            # future update source. Operator-selected forks/mirrors stay intact.
-            local existing_origin
-            existing_origin="$(git -C "$INSTALL_DIR" config --get remote.origin.url 2>/dev/null || :)"
-            existing_origin="$(printf '%s' "$existing_origin" | tr '[:upper:]' '[:lower:]')"
-            existing_origin="${existing_origin%/}"; existing_origin="${existing_origin%.git}"
-            case "$existing_origin" in
-                https://github.com/nousresearch/hermes-agent|http://github.com/nousresearch/hermes-agent|git@github.com:nousresearch/hermes-agent|ssh://git@github.com/nousresearch/hermes-agent)
-                    git -C "$INSTALL_DIR" remote set-url origin "$REPO_URL" || fail "cannot point origin at $REPO_URL" git_fetch_failed ;;
-            esac
+            log "Updating $INSTALL_DIR ($BRANCH)"
         fi
         # Explicit refspec: a tag-pinned --single-branch checkout from an older
         # installer maps only the tag, so a by-name fetch writes FETCH_HEAD and
@@ -672,8 +838,27 @@ stage_repository() {
             log "Keeping its checkout: \`hermes update\` moves it (\`hermes update --set-channel main\` follows main)"
             return 0
         fi
-        run_logged "Fetching origin/$BRANCH" git -C "$INSTALL_DIR" fetch origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" \
-            || fail "git fetch failed$(native_detail)" git_fetch_failed
+        if [ -n "$release" ] && ! fetch_release "$INSTALL_DIR"; then
+            stable_unreachable "could not fetch $release"
+            return 0
+        fi
+        if [ -n "$release" ]; then
+            # A rerun only moves a checkout forward onto the release. Any other move (a main
+            # checkout diverged from a release cut on release/*, one already past it, a shallow
+            # one that cannot tell) is `hermes update`'s: it refuses a release that predates the
+            # session stores this checkout wrote (update_downgrade_guard).
+            if git -C "$INSTALL_DIR" merge-base --is-ancestor "$release" HEAD 2>/dev/null; then
+                log "Keeping its checkout: it already has $release (\`hermes update\` moves it to the next release)"
+                return 0
+            fi
+            if ! git -C "$INSTALL_DIR" merge-base --is-ancestor HEAD "$release" 2>/dev/null; then
+                log "Keeping its checkout: $release does not descend from it (\`hermes update\` decides that move)"
+                return 0
+            fi
+        else
+            run_logged "Fetching origin/$BRANCH" git -C "$INSTALL_DIR" fetch origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" \
+                || fail "git fetch failed$(native_detail)" git_fetch_failed
+        fi
         local stamp
         stamp="$(date -u +%Y%m%d-%H%M%S)"
         # Park local work BEFORE switching branches: checkout refuses a dirty
@@ -692,6 +877,13 @@ stage_repository() {
                 git -C "$INSTALL_DIR" stash push --include-untracked -m "hermes-install-autostash-$stamp" \
                 || fail "could not stash local changes in $INSTALL_DIR; commit or move them aside, then rerun" local_changes_blocked
             log_warn "local changes stashed as hermes-install-autostash-$stamp"
+        fi
+        if [ -n "$release" ]; then
+            # Detached at the release commit, the way `hermes update` places a stable checkout;
+            # branches (and any commits on them) stay where they are.
+            run_logged "Checking out $release" git -C "$INSTALL_DIR" checkout --detach "$release" \
+                || fail "git checkout failed$(native_detail)" git_checkout_failed
+            return 0
         fi
         # checkout's branch guess only sees remote refs the refspec maps, so a
         # narrow checkout (detached at its tag, no local branch) gets the branch
@@ -742,10 +934,11 @@ stage_repository() {
             fi
         fi
         mkdir -p "$(dirname "$INSTALL_DIR")"
-        local staged attempt label cloned=false progress=() materialize=(reset --hard HEAD)
-        # A promisor checkout can detach maintenance that still names the temporary
-        # path when we publish it. Keep its writers owned without changing future GC.
-        local git_no_detach=(-c gc.autoDetach=false -c maintenance.auto=false)
+        local staged attempt label cloned=false progress=() materialize=(reset --hard HEAD) no_checkout=""
+        release="$(stable_target "$REPO_URL")"
+        [ "$release" != - ] || stable_unreachable "could not look up the latest stable release"
+        [ -z "$INSTALL_COMMIT$release" ] || no_checkout=--no-checkout
+        [ -z "$release" ] || log "Installing the latest stable release ($release); --channel main follows every commit"
         # Phase lines ("Receiving objects: 42%") feed the status line; git
         # prints none to a pipe unless asked.
         if quiet_output; then progress=(--progress); fi
@@ -760,8 +953,8 @@ stage_repository() {
             [ "$attempt" = 1 ] || label="$label (attempt $attempt of 3)"
             # A pinned install materializes only the pin (below): checking out the
             # branch tip first fetches and rewrites every file the two differ in.
-            if run_logged "$label" git "${git_no_detach[@]}" clone ${progress[@]+"${progress[@]}"} \
-                --filter=blob:none ${INSTALL_COMMIT:+--no-checkout} --branch "$BRANCH" "$REPO_URL" "$staged/tree"; then
+            if run_logged "$label" git clone ${progress[@]+"${progress[@]}"} \
+                --filter=blob:none ${no_checkout:+"$no_checkout"} --branch "$BRANCH" "$REPO_URL" "$staged/tree"; then
                 cloned=true
                 break
             fi
@@ -772,7 +965,7 @@ stage_repository() {
             # The checkout step is where throttled downloads die: clone the
             # graph alone, then retry materializing the tree separately.
             log_warn "direct clone failed; trying deferred checkout"
-            if run_logged "Cloning history" git "${git_no_detach[@]}" clone ${progress[@]+"${progress[@]}"} \
+            if run_logged "Cloning history" git clone ${progress[@]+"${progress[@]}"} \
                 --filter=blob:none --no-checkout --branch "$BRANCH" "$REPO_URL" "$staged/tree"; then
                 cloned=deferred
             fi
@@ -784,17 +977,21 @@ stage_repository() {
         if [ -n "$INSTALL_COMMIT" ]; then
             # Pin before publishing: a pinned or deferred clone has no files yet,
             # and an unpublished tree never leaves an empty checkout behind.
-            git -C "$staged/tree" "${git_no_detach[@]}" merge-base --is-ancestor "$INSTALL_COMMIT" "origin/$BRANCH" 2>/dev/null \
+            git -C "$staged/tree" merge-base --is-ancestor "$INSTALL_COMMIT" "origin/$BRANCH" 2>/dev/null \
                 || { rm -rf "$staged"; fail "commit $INSTALL_COMMIT is not on branch $BRANCH" commit_not_on_branch; }
         fi
-        if [ -n "$INSTALL_COMMIT" ] || [ "$cloned" = deferred ]; then
+        if [ -n "$release" ]; then
+            fetch_release "$staged/tree" || { rm -rf "$staged"; stable_unreachable "could not fetch $release"; }
+            materialize=(checkout --force --detach "$release")
+        fi
+        if [ -n "$INSTALL_COMMIT$release" ] || [ "$cloned" = deferred ]; then
             # The checkout step is where throttled downloads die: retry it alone.
             # A pin detaches HEAD and leaves the branch at its tip, as the published pin did.
             [ -z "$INSTALL_COMMIT" ] || materialize=(checkout --force --detach "$INSTALL_COMMIT")
             cloned=false
             for attempt in 1 2; do
-                if run_logged "Checking out ${INSTALL_COMMIT:-files} (attempt $attempt of 2)" \
-                    git -C "$staged/tree" "${git_no_detach[@]}" "${materialize[@]}"; then
+                if run_logged "Checking out ${INSTALL_COMMIT:-${release:-files}} (attempt $attempt of 2)" \
+                    git -C "$staged/tree" "${materialize[@]}"; then
                     cloned=true
                     [ -z "$INSTALL_COMMIT" ] || pinned=true
                     break
@@ -876,23 +1073,39 @@ bootstrap_pm() {
     local pm_args=(install)
     # PM records the opt-outs, so later installs and `hermes update` keep the
     # tools off until `hermes pm install <name>` opts back in.
+    # Legacy spelling on purpose: the stable PM this script installs by default
+    # rejects `chromium`, and newer PMs read `agent-browser` as `chromium`.
     [ "$SKIP_BROWSER" = true ] && pm_args+=(--without agent-browser)
     [ "$SKIP_COMPUTER_USE" = true ] && pm_args+=(--without cua-driver)
     bootstrap_python
     # Refresh the sudo ticket cached in prerequisites (never prompts): the
     # clone and downloads can outlast sudo's timestamp_timeout.
     if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then sudo -n -v 2>/dev/null || :; fi
-    local command=("$boot_py" -m pm.cli "${pm_args[@]}")
-    if [ -n "${__HERMES_INSTALL_OWNER_FD:-}" ]; then
-        command=("$boot_py" -I -B "$INSTALL_DIR/hermes_cli/source_install_session.py" --stage dependencies "${pm_args[@]:1}")
-    fi
-    (cd "$INSTALL_DIR" && run_logged "Installing dependencies (hash-verified via uv.lock)" "${command[@]}") \
+    (cd "$INSTALL_DIR" && run_logged "Installing dependencies (hash-verified via uv.lock)" \
+        "$boot_py" -m pm.cli "${pm_args[@]}") \
         || fail "pm install failed" deps_install_failed
     log_success "dependencies installed"
 }
 
 stage_python_deps() {
     bootstrap_pm
+}
+
+desktop_product_present() {
+    # Does this checkout already carry a built desktop app? A plain repair or
+    # upgrade rerun on a desktop install must REBUILD it rather than leave a
+    # bundle built from the previous code: the app is part of that install, and
+    # the artifacts live inside the tree (gitignored), so an update makes them
+    # stale instead of removing them.
+    # electron-builder suffixes the output dir with the arch on every non-x64
+    # target (linux-arm64-unpacked, mac-arm64, win-arm64-unpacked), so the x64
+    # names alone miss a desktop build on ARM64 Linux/Windows (#94703).
+    local release="$INSTALL_DIR/apps/desktop/release" dir
+    for dir in linux-unpacked linux-arm64-unpacked mac mac-arm64 \
+               win-unpacked win-ia32-unpacked win-arm64-unpacked; do
+        [ -d "$release/$dir" ] && return 0
+    done
+    return 1
 }
 
 # Guarded: a login shell whose ~/.bash_profile sources ~/.bashrc (Fedora, RHEL)
@@ -941,7 +1154,7 @@ wire_shell_path() {
 
 stage_products() {
     # The whole tail in one place, by calling the completion an update calls:
-    # publish the commands, build the local TUI,
+    # publish the commands, build the products (tui/web, plus the desktop app),
     # then run the post-build maintenance that syncs bundled skills and migrates
     # config. Node, browsers and the frontend build tools arrive through pm as
     # the build asks for them; the bootstrap interpreter itself only re-enters
@@ -949,38 +1162,34 @@ stage_products() {
     local boot_py
     local args=(--source "$INSTALL_DIR")
     bootstrap_python
-    local command=("$boot_py" -I -B -X utf8 hermes_cli/source_completion.py "${args[@]}")
-    if [ -n "${__HERMES_INSTALL_OWNER_FD:-}" ]; then
-        command=("$boot_py" -I -B "$INSTALL_DIR/hermes_cli/source_install_session.py" --stage products)
+    if [ "$INCLUDE_DESKTOP" = true ] || desktop_product_present; then
+        args+=(--desktop)
     fi
-    (cd "$INSTALL_DIR" && run_logged "Building the hermes command and TUI" "${command[@]}") \
-        || fail "TUI product or command publication failed" products_build_failed
+    (cd "$INSTALL_DIR" && run_logged "Building the hermes command and apps" \
+        "$boot_py" -I -B -X utf8 hermes_cli/source_completion.py "${args[@]}") \
+        || fail "app products or command publication failed" products_build_failed
     wire_shell_path
-    log_success "TUI product and hermes command ready"
+    log_success "app products and hermes command ready"
+}
+
+stage_desktop() {
+    # External-caller contract: `--stage desktop` stays dispatchable on its own
+    # (the manifest never lists it now -- --include-desktop selects the desktop
+    # product inside `products`). Same completion call, desktop selected.
+    INCLUDE_DESKTOP=true
+    stage_products
 }
 
 stage_config() {
     mkdir -p "$HERMES_HOME"/cron "$HERMES_HOME"/sessions "$HERMES_HOME"/logs \
         "$HERMES_HOME"/pairing "$HERMES_HOME"/hooks "$HERMES_HOME"/image_cache \
         "$HERMES_HOME"/audio_cache "$HERMES_HOME"/memories "$HERMES_HOME"/skills
-    if vaulted_install_home; then
-        local boot_py
-        bootstrap_python
-        local command=("$boot_py" -I -B "$INSTALL_DIR/hermes_cli/source_install_seed.py" "$HERMES_HOME")
-        if [ -n "${__HERMES_INSTALL_OWNER_FD:-}" ]; then
-            command=("$boot_py" -I -B "$INSTALL_DIR/hermes_cli/source_install_session.py" --stage config)
-        fi
-        "${command[@]}" \
-            || fail "cannot seed encrypted config; existing state was retained" configuration_failed
-        log_success "config prepared in $HERMES_HOME"
-        return 0
-    fi
     if [ ! -f "$HERMES_HOME/.env" ]; then
-        cp "$INSTALL_DIR/hermes_cli/data/env.example" "$HERMES_HOME/.env" 2>/dev/null || touch "$HERMES_HOME/.env"
+        cp "$INSTALL_DIR/.env.example" "$HERMES_HOME/.env" 2>/dev/null || touch "$HERMES_HOME/.env"
     fi
     chmod 600 "$HERMES_HOME/.env"
-    if [ ! -f "$HERMES_HOME/config.yaml" ] && [ -f "$INSTALL_DIR/hermes_cli/data/config.yaml.example" ]; then
-        cp "$INSTALL_DIR/hermes_cli/data/config.yaml.example" "$HERMES_HOME/config.yaml"
+    if [ ! -f "$HERMES_HOME/config.yaml" ] && [ -f "$INSTALL_DIR/cli-config.yaml.example" ]; then
+        cp "$INSTALL_DIR/cli-config.yaml.example" "$HERMES_HOME/config.yaml"
     fi
     log_success "config prepared in $HERMES_HOME"
 }
@@ -996,24 +1205,32 @@ stage_setup() {
         log "setup skipped (no terminal); run 'hermes setup' after install"
         return 0
     fi
-    if [ -n "${__HERMES_INSTALL_OWNER_FD:-}" ]; then
-        local boot_py
-        bootstrap_python
-        "$boot_py" -I -B "$INSTALL_DIR/hermes_cli/source_install_session.py" --stage setup </dev/tty \
-            || fail "setup failed" setup_failed
-    else
-        "$INSTALL_DIR/.hermes/bin/hermes" setup </dev/tty || fail "setup failed" setup_failed
+    "$INSTALL_DIR/.hermes/bin/hermes" setup </dev/tty || fail "setup failed" setup_failed
+}
+
+stage_gateway() {
+    if [ "$NON_INTERACTIVE" = true ]; then return 0; fi
+    if ! has_terminal; then
+        log "gateway setup skipped (no terminal); run 'hermes gateway install' after install"
+        return 0
     fi
+    # Setup installs the service when it handles the gateway; ask only if it did not.
+    "$INSTALL_DIR/.hermes/bin/hermes" gateway install --if-missing </dev/tty || fail "gateway installation failed" gateway_failed
 }
 
 stage_complete() {
     local commit
+    drop_git_location_env
     commit="$INSTALL_COMMIT"
     [ -n "$commit" ] || commit=$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null) || commit=""
     if [ -n "$commit" ]; then
         printf '{\n  "schemaVersion": 1,\n  "pinnedCommit": "%s",\n  "pinnedBranch": "%s",\n  "completedAt": "%s"\n}\n' \
             "$commit" "$BRANCH" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" > "$INSTALL_DIR/.hermes-bootstrap-complete.tmp"
         mv -f "$INSTALL_DIR/.hermes-bootstrap-complete.tmp" "$INSTALL_DIR/.hermes-bootstrap-complete"
+    fi
+    if [ -n "$CHANNEL" ]; then
+        "$INSTALL_DIR/.hermes/bin/hermes" update --set-channel "$CHANNEL" \
+            || fail "could not save the $CHANNEL update channel" other
     fi
     log_success "Hermes Agent install complete. Run: hermes"
 }
@@ -1049,7 +1266,7 @@ run_stage() (
         trap 'stage_signal "$?" 143' TERM
         trap 'stage_signal "$?" 129' HUP
     fi
-    if [ "$NON_INTERACTIVE" = true ] && [ "$STAGE" = setup ]; then
+    if [ "$NON_INTERACTIVE" = true ] && { [ "$STAGE" = setup ] || [ "$STAGE" = gateway ]; }; then
         STAGE_SKIPPED=true
         STAGE_REASON="needs user input"
         exit 0
@@ -1062,72 +1279,12 @@ run_stage() (
         config) stage_config ;;
         products) stage_products ;;
         setup) stage_setup ;;
+        gateway) stage_gateway ;;
+        desktop) stage_desktop ;;
         complete) stage_complete ;;
         *) STAGE_REASON="unknown stage: $1"; printf '%s\n' "$STAGE_REASON" >&2; exit 2 ;;
     esac
 )
-
-run_install_session() {
-    local boot_py
-    local args=(--dir "$INSTALL_DIR" --hermes-home "$HERMES_HOME" --branch "$BRANCH")
-    [ -z "$INSTALL_COMMIT" ] || args+=(--commit "$INSTALL_COMMIT")
-    [ "$NON_INTERACTIVE" != true ] || args+=(--non-interactive)
-    [ "$SKIP_BROWSER" != true ] || args+=(--skip-browser)
-    [ "$SKIP_COMPUTER_USE" != true ] || args+=(--skip-computer-use)
-    [ "$VERBOSE" != true ] || args+=(--verbose)
-    [ "$JSON" != true ] || args+=(--json)
-    bootstrap_python
-    "$boot_py" -I -B "$INSTALL_DIR/hermes_cli/source_install_session.py" --stages \
-        bash -c 'source "$1" --manifest "${@:4}"
-            INSTALL_RUN_ID="$2"
-            INSTALL_STARTED="$3"
-            run_install_ladder python-deps' hermes-install-session \
-        "$INSTALL_DIR/scripts/install.sh" "$INSTALL_RUN_ID" "$INSTALL_STARTED" "${args[@]}"
-}
-
-run_install_ladder() {
-    local first="${1:-prerequisites}" started=false delegated=false s rc
-    INSTALL_LADDER=true
-    trap 'install_signal INT' INT
-    trap 'install_signal TERM' TERM
-    trap 'install_signal HUP' HUP
-    for s in $(stage_names); do
-        [ "$s" != "$first" ] || started=true
-        [ "$started" = true ] || continue
-        [ -z "$INSTALL_SIGNAL" ] || install_interrupted
-        INSTALL_IN_STAGE=true
-        # Old --commit targets predate this owner. Keep their staged protocol.
-        if [ "$first" = prerequisites ] && [ "$s" = python-deps ] \
-            && [ -f "$INSTALL_DIR/hermes_cli/source_install_session.py" ]; then
-            delegated=true
-            run_install_session
-        else
-            run_stage "$s"
-        fi
-        rc=$?
-        INSTALL_IN_STAGE=false
-        if [ "$rc" -eq 0 ]; then
-            [ "$INSTALL_SIGNAL" != INT ] || INSTALL_SIGNAL=""
-            if [ "$delegated" = true ]; then
-                [ -z "$INSTALL_SIGNAL" ] || install_interrupted
-                return 0
-            fi
-            continue
-        fi
-        case "$rc" in
-            129) INSTALL_SIGNAL="${INSTALL_SIGNAL:-HUP}" ;;
-            130) INSTALL_SIGNAL="${INSTALL_SIGNAL:-INT}" ;;
-            143) INSTALL_SIGNAL="${INSTALL_SIGNAL:-TERM}" ;;
-        esac
-        [ -z "$INSTALL_SIGNAL" ] || install_interrupted
-        write_install_receipt failed "${s//-/_}" other
-        return "$rc"
-    done
-    write_install_receipt success none none
-    [ -z "$INSTALL_SIGNAL" ] || install_interrupted
-    trap - INT TERM HUP
-    print_path_reload_hint
-}
 
 # Main. Guarded so the script can be SOURCED for its functions (the
 # installer-test harness sources it with --manifest, which must define
@@ -1163,7 +1320,33 @@ if [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
     fi
 
     # No --stage: run the whole ladder — the same authoritative list the
+    # manifest prints, so --include-desktop inserts desktop here too.
     print_banner
-    run_install_ladder
-    exit "$?"
+    for s in $(stage_names); do
+        # A TERM/HUP noted while the previous stage ran stops the run before this one.
+        [ -z "$INSTALL_SIGNAL" ] || install_interrupted
+        INSTALL_IN_STAGE=true
+        run_stage "$s"
+        rc=$?
+        INSTALL_IN_STAGE=false
+        if [ "$rc" -eq 0 ]; then
+            # The stage succeeded, so a Ctrl-C it saw was handled there: carry on.
+            [ "$INSTALL_SIGNAL" != INT ] || INSTALL_SIGNAL=""
+            continue
+        fi
+        case "$rc" in
+            129) INSTALL_SIGNAL="${INSTALL_SIGNAL:-HUP}" ;;
+            130) INSTALL_SIGNAL="${INSTALL_SIGNAL:-INT}" ;;
+            143) INSTALL_SIGNAL="${INSTALL_SIGNAL:-TERM}" ;;
+        esac
+        [ -z "$INSTALL_SIGNAL" ] || install_interrupted
+        # The stage normally wrote its receipt; one killed outright (SIGKILL, OOM) did not.
+        write_install_receipt failed "${s//-/_}" other
+        exit "$rc"
+    done
+    write_install_receipt success none none
+    # Every stage finished: the receipt says success, and a pending TERM/HUP still ends the run.
+    [ -z "$INSTALL_SIGNAL" ] || install_interrupted
+    trap - INT TERM HUP
+    print_path_reload_hint
 fi

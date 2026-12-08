@@ -15,6 +15,29 @@ import time
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _completion_notes(home):
+    """Background-process completions the owner wrote into its sessions as notes."""
+    import sqlite3
+    if not (home / "state.db").exists():
+        return []
+    with sqlite3.connect(f"file:{home / 'state.db'}?mode=ro", uri=True) as db:
+        return db.execute("SELECT content, display_kind FROM messages WHERE role = 'user' AND content LIKE ?",
+                          ("[IMPORTANT: Background process %",)).fetchall()
+
+
+def _process_receipts(home):
+    return list((home / "logs" / "process-results").glob("*.json"))
+
+
+def _cli_closed(home):
+    """The gateway processed the one-shot CLI's exit: its ``session.detach`` stamped the idle row."""
+    import sqlite3
+    if not (home / "state.db").exists():
+        return False
+    with sqlite3.connect(f"file:{home / 'state.db'}?mode=ro", uri=True) as db:
+        return db.execute("SELECT 1 FROM sessions WHERE end_reason = 'cli_close'").fetchone() is not None
+
+
 def _new_background_notifications(messages, seen_counts):
     """Count new history occurrences, not positions shifted by request assembly."""
     counts = Counter(
@@ -41,12 +64,11 @@ def test_background_notification_history_replay_is_not_new_delivery():
 
 
 def test_retained_result_lookup_does_not_initialize_session_store(tmp_path, monkeypatch):
-    import hermes_state
-    from agent.session_context import scoped_current_session_id
-    from tools import process_registry_results as receipts
+    from gateway.session_context import scoped_current_session_id
+    from terminal_backends import process_registry_results as receipts
 
     db_path = tmp_path / "state.db"
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", db_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(receipts, "get_hermes_home", lambda: tmp_path)
     directory = tmp_path / "logs" / "process-results"
     directory.mkdir(parents=True)
@@ -58,7 +80,7 @@ def test_retained_result_lookup_does_not_initialize_session_store(tmp_path, monk
     assert not db_path.exists(), "Reading retained results initialized canonical storage"
 
 
-def test_headless_terminal_result_survives_cli_exit(tmp_path):
+def test_headless_terminal_result_survives_cli_exit(tmp_path, request):
     """Real CLI, tool dispatch, shell child and fresh reader; only the LLM is local."""
     home = tmp_path / "profile"
     home.mkdir()
@@ -72,7 +94,7 @@ def test_headless_terminal_result_survives_cli_exit(tmp_path):
     child = tmp_path / "review.py"
     child.write_text(textwrap.dedent('''
         import pathlib, sys, time
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 90
         while not pathlib.Path(sys.argv[1]).exists():
             if time.monotonic() > deadline:
                 sys.exit(91)
@@ -87,7 +109,6 @@ def test_headless_terminal_result_survives_cli_exit(tmp_path):
     seen_tool = set()
     seen_follow_up_counts = Counter()
     follow_ups = []
-    completed_during_provider_reply = threading.Event()
 
     class Provider(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -119,15 +140,6 @@ def test_headless_terminal_result_survives_cli_exit(tmp_path):
                     if key not in seen_tool:
                         seen_tool.add(key)
                         observed.append(json.loads(m["content"]))
-                release.touch()
-                # Hold the tool-result response until the real child has exited: on a
-                # loaded runner completion can race this provider request.
-                deadline = time.monotonic() + 25
-                receipt = home / "logs" / "process-results" / f"{observed[0]['session_id']}.json"
-                while not receipt.is_file() and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                if receipt.is_file():
-                    completed_during_provider_reply.set()
             response = {
                 "id": "chatcmpl-local", "object": "chat.completion", "created": 1,
                 "model": "test-model", "choices": [{
@@ -162,38 +174,59 @@ def test_headless_terminal_result_survives_cli_exit(tmp_path):
            "USERPROFILE": str(tmp_path), "TERMINAL_CWD": str(tmp_path),
            "OPENAI_BASE_URL": url, "OPENAI_API_KEY": "local-test-only",
            "PYTHONPATH": str(REPO_ROOT)}
-    from tests.e2e.vault_home import seal_fixture_home
-    from tests.e2e.vault_home import run_unlocked
-    seal_fixture_home(home)
-    env.pop("HERMES_ALLOW_NO_VAULT", None)
+    # The canonical CLI detaches from a long-lived daemon. Own that daemon in
+    # the fixture so it cannot outlive the temporary profile/SQLite files.
+    from tests.gateway.fixtures.local_recovery_probe import daemon
+    owner = daemon(REPO_ROOT, home, env, barrier=False)
+    owner.__enter__()
+    request.addfinalizer(lambda: owner.__exit__(None, None, None))
     try:
-        producer = run_unlocked([
-            sys.executable, "-m", "hermes_cli.main", "chat", "-q", "Run the background review", "-Q",
-            "--provider", "custom", "--model", "test-model", "--base-url", url,
-            "--toolsets", "terminal", "--max-turns", "3", "--yolo", "--ignore-rules",
+        producer = subprocess.run([
+            sys.executable, "-c",
+            "import cli; cli.main(query='Run the background review', quiet=True, "
+            "oneshot=True, provider='custom', model='test-model', api_key='local-test-only', "
+            f"base_url={url!r}, toolsets='terminal', max_turns=3, ignore_rules=True)",
         ], cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
+        # The canonical CLI is a finite client: it exits on its turn's terminal event while
+        # the daemon that owns the child keeps its watcher. The child finishes only once the
+        # gateway has processed the CLI's exit (its detach stamps the idle row ``cli_close``),
+        # so the completion arrives with no viewer: it is written into the session as a note,
+        # never an unattended follow-up turn (#134889 LC-7). The model stays reachable so a
+        # wrong turn would be seen.
+        exited_before_completion = not _process_receipts(home)
+        deadline = time.monotonic() + 30
+        while not _cli_closed(home) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        detached = _cli_closed(home)
+        release.touch()
+        deadline = time.monotonic() + 60
+        while not _completion_notes(home) and time.monotonic() < deadline:
+            time.sleep(0.1)
     finally:
         release.touch()
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
     assert producer.returncode == 0, producer.stdout + producer.stderr
-    assert completed_during_provider_reply.is_set(), producer.stdout + producer.stderr
+    assert exited_before_completion and detached, producer.stdout + producer.stderr
     assert "Coordinator finished." in producer.stdout
     assert len(observed) == 1, (observed, producer.stdout, producer.stderr)
     process_id = observed[0]["session_id"]
-    assert observed[0].get("notify_on_complete") is False, observed
-    assert observed[0].get("notify_unsupported"), observed
-    # A finite local owner does not start an autonomous daemon follow-up turn.
-    # Completion remains a durable, explicitly retrieved result, not a replay.
-    assert follow_ups == []
+    assert observed[0].get("notify_on_complete") is True, observed
+    # The owned notify_on_complete completion is ONE note on the owning daemon session, carrying
+    # the child's real output and exit code for the next turn. It is an [IMPORTANT: Background
+    # process ...] event, not an [ASYNC DELEGATION ...] event, and no turn ran for it.
+    assert follow_ups == [], follow_ups
+    notes = _completion_notes(home)
+    assert len(notes) == 1, notes
+    assert notes[0][0].startswith(f"[IMPORTANT: Background process {process_id} exited (exit code 7).")
+    assert "SYNTHETIC_REVIEW_COMPLETE" in notes[0][0] and notes[0][1] == "process_complete"
 
     consumer = textwrap.dedent('''
         import json, sys
-        from hermes_security.handoff import adopt_inherited_key
-        adopt_inherited_key()
-        import tools.process_registry as pr
+        import tools.process_manage_tool
+        import terminal_backends.process_registry as pr
         from tools.registry import registry
         result = registry.get_entry("process_manage").handler(
             {"action": "log", "session_id": sys.argv[1]})
@@ -203,16 +236,13 @@ def test_headless_terminal_result_survives_cli_exit(tmp_path):
                           "replayed": not pr.process_registry.completion_queue.empty()}))
     ''')
     def read_result(profile):
-        result = run_unlocked([sys.executable, "-c", consumer, process_id],
+        result = subprocess.run([sys.executable, "-c", consumer, process_id],
                                 cwd=tmp_path, env={**env, "HERMES_HOME": str(profile)},
                                 check=True, stdin=subprocess.DEVNULL, capture_output=True,
                                 text=True, encoding="utf-8", timeout=30)
         return json.loads(result.stdout)
 
-    from hermes_security import io as state_io
-    receipt_path = home / "logs" / "process-results" / f"{process_id}.json"
-    assert b"SYNTHETIC_REVIEW_COMPLETE" not in receipt_path.read_bytes()
-    receipt = state_io.read_json(receipt_path, purpose="state")
+    receipt = json.loads((home / "logs" / "process-results" / f"{process_id}.json").read_text(encoding="utf-8"))
     assert receipt["parent_session_id"]  # CLI owner must be stamped before its reader starts.
     env["HERMES_SESSION_ID"] = receipt["parent_session_id"]
     recovered = read_result(home)
@@ -221,27 +251,21 @@ def test_headless_terminal_result_survives_cli_exit(tmp_path):
     assert "SYNTHETIC_REVIEW_COMPLETE" in recovered["result"]["output"]
     assert "review stderr" in recovered["result"]["output"]
     assert recovered["replayed"] is False
-    other_home = tmp_path / "other-profile"
-    other_home.mkdir()
-    seal_fixture_home(other_home)
-    assert read_result(other_home)["result"]["status"] == "not_found"
+    assert read_result(tmp_path / "other-profile")["result"]["status"] == "not_found"
 
 
 def test_receipts_are_bounded_redacted_and_session_scoped(tmp_path, monkeypatch):
     import time
-    from tools import process_registry_results as receipts
-    from tools.process_registry import MAX_OUTPUT_CHARS, ProcessRegistry, ProcessSession
+    from terminal_backends import process_registry_results as receipts
+    from terminal_backends.process_registry import MAX_OUTPUT_CHARS, ProcessRegistry, ProcessSession
 
     from agent import redact
     monkeypatch.setattr(redact, "_REDACT_ENABLED", False)
     monkeypatch.setattr(receipts, "MAX_RETAINED_RESULTS", 2)
     secret = "sk-" + "aB2cD3eF4gH5iJ6kL7mN8pQ9rS0tU1vW2xY3zA4bC5dE6fG7"
-    from agent.session_context import scoped_current_session_id
-    from tools.process_registry_results import load_completed_results
+    from gateway.session_context import scoped_current_session_id
+    from terminal_backends.process_registry_results import load_completed_results
     monkeypatch.setenv("HERMES_SESSION_ID", "owner-session")
-    from hermes_constants import get_hermes_home
-    from tests.e2e.vault_home import seal_fixture_home
-    seal_fixture_home(get_hermes_home())
     sessions = []
     registry = ProcessRegistry()
     for index in range(3):
@@ -259,8 +283,11 @@ def test_receipts_are_bounded_redacted_and_session_scoped(tmp_path, monkeypatch)
     from hermes_constants import get_hermes_home
     paths = list((get_hermes_home() / "logs" / "process-results").glob("*.json"))
     assert len(paths) == 2
-    assert all(path.read_bytes().startswith(b"HRMVAULT\x00") for path in paths)
-    assert all(secret.encode() not in path.read_bytes() for path in paths)
+    assert all(secret not in path.read_text(encoding="utf-8") for path in paths)
+    for path in paths:
+        raw = path.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf")
+        path.write_bytes(b"\xef\xbb\xbf" + raw)
     fresh = ProcessRegistry()
     assert fresh.get(sessions[0].id) is None
     recovered = fresh.get(sessions[-1].id)
@@ -277,15 +304,16 @@ def test_receipts_are_bounded_redacted_and_session_scoped(tmp_path, monkeypatch)
     with scoped_current_session_id("unrelated-session"):
         assert load_completed_results(recovered.id) == {}
         assert fresh.get(recovered.id) is None
-    from hermes_state import SessionDB
-    db = SessionDB()
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
+    db = open_persistence(profile_scope())
     try:
-        db.create_session("owner-session", "cli")
-        db.create_session("delegated-child", "subagent", parent_session_id="owner-session")
+        seed_session(db, "owner-session", "cli")
+        seed_session(db, "delegated-child", "subagent", parent_session_id="owner-session")
         with scoped_current_session_id("delegated-child"):
             assert fresh.get(recovered.id) is None
-        db.end_session("owner-session", end_reason="compression")
-        db.create_session("owner-tip", "cli", parent_session_id="owner-session")
+        db.sessions.end("owner-session", "compression")
+        seed_session(db, "owner-tip", "cli", parent_session_id="owner-session")
         with scoped_current_session_id("owner-tip"):
             assert fresh.get(recovered.id).output_buffer == recovered.output_buffer
     finally:
@@ -299,8 +327,6 @@ def test_receipts_are_bounded_redacted_and_session_scoped(tmp_path, monkeypatch)
     # Multiplex readers must keep the producer's profile on native threads.
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     profile = tmp_path / "thread-profile"
-    profile.mkdir()
-    seal_fixture_home(profile)
     token = set_hermes_home_override(profile)
     try:
         with scoped_current_session_id("thread-owner"):

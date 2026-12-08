@@ -104,10 +104,84 @@ validate_uid_gid() {
 HERMES_UID="${HERMES_UID:-${PUID:-}}"
 HERMES_GID="${HERMES_GID:-${PGID:-}}"
 
+# Remap the hermes UID without letting usermod walk the data volume. `usermod -u`
+# re-owns every file under the user's passwd home, and that home is /opt/data:
+# a big volume costs a full walk on EVERY boot with a non-default PUID (the
+# image's passwd always starts at its build UID), ~35 min on a TrueNAS ixVolume,
+# and a FUSE mount inside it can hang the walk forever (#77072, #35025). Point the
+# passwd home at an empty private dir for the UID change instead; the build UID's
+# files are re-owned by reown_build_uid_files below.
+remap_hermes_uid() {
+    new_uid="$1"
+    original_home=$(getent passwd hermes | cut -d: -f6)
+    [ -n "$original_home" ] || original_home="${HERMES_HOME:-/opt/data}"
+    # Private, unpredictable scratch. Do not fall back to a fixed
+    # /tmp/hermes-uid-remap path — that name can already be a symlink
+    # into $HERMES_HOME / FUSE mounts (#77072).
+    staging=$(mktemp -d /tmp/hermes-uid-remap.XXXXXX) || {
+        echo "[stage2] ERROR: failed to create private UID-remap staging directory" >&2
+        return 1
+    }
+    chmod 700 "$staging"
+    usermod -d "$staging" hermes
+    usermod_rc=0
+    usermod -u "$new_uid" hermes || usermod_rc=$?
+    # Always restore home even if the UID change failed mid-flight.
+    usermod -d "$original_home" hermes
+    rm -rf "$staging"
+    return "$usermod_rc"
+}
+
+# Re-own the files the image's build UID left in the passwd home to the UID hermes
+# runs as, on every boot, until a walk to that UID has completed — whether this
+# boot remapped hermes or an earlier boot of the same container did (`docker
+# restart` keeps the remapped /etc/passwd, so the remap step above is skipped).
+#
+# The volume records the completed walk explicitly: UID_REMAP_MARKER in the home
+# holds the UID its files were last re-owned to, written only after the walk
+# finished. No other evidence counts. The home's own owner proves nothing (a
+# host-owned root can already be the new UID with restored build-UID files below
+# it, and a walk stopped part-way leaves the same picture). A boot under the build
+# UID drops the record, since what it writes was never re-owned. Only a regular
+# file is read: anything else at that path (a planted FIFO would block the read
+# and the boot forever) is removed and the walk runs.
+UID_REMAP_MARKER=".hermes-uid-remap"
+BUILD_UID=$(cat /etc/hermes/build-uid 2>/dev/null) || BUILD_UID=""
+validate_uid_gid "$BUILD_UID" || BUILD_UID=$(id -u hermes)  # read before any remap below
+
+reown_build_uid_files() {
+    home=$(getent passwd hermes | cut -d: -f6)
+    uid=$(id -u hermes)
+    [ -n "$home" ] && [ -d "$home" ] && [ ! -L "$home" ] || return 0
+    marker="$home/$UID_REMAP_MARKER"
+    recorded=""
+    if [ ! -L "$marker" ] && [ -f "$marker" ]; then
+        recorded=$(head -c 16 "$marker" 2>/dev/null | tr -d '[:space:]') || recorded=""
+    fi
+    if [ "$uid" = "$BUILD_UID" ] || [ "$recorded" != "$uid" ]; then
+        if [ -e "$marker" ] || [ -L "$marker" ]; then
+            rm -f "$marker" 2>/dev/null || true
+        fi
+    fi
+    [ "$uid" != "$BUILD_UID" ] && [ "$recorded" != "$uid" ] || return 0
+    echo "[stage2] Re-owning $home files from UID $BUILD_UID to $uid (no completed re-own to this UID recorded)"
+    if ! find "$home" -xdev -user "$BUILD_UID" -exec chown -h "$uid" {} + 2>/dev/null; then
+        echo "[stage2] Warning: re-owning files under $home failed (rootless container?) — continuing"
+        return 0
+    fi
+    # noclobber: anything planted at the path since the rm is refused, never followed.
+    if (set -C && printf '%s\n' "$uid" > "$marker") 2>/dev/null; then
+        chown -h "$uid" "$marker" 2>/dev/null || true
+    else
+        echo "[stage2] Warning: could not record the re-own in $marker — the next boot walks again"
+    fi
+}
+
 if [ -n "${HERMES_UID:-}" ] && validate_uid_gid "$HERMES_UID" && [ "$HERMES_UID" != "$(id -u hermes)" ]; then
     echo "[stage2] Changing hermes UID to $HERMES_UID"
-    usermod -u "$HERMES_UID" hermes
+    remap_hermes_uid "$HERMES_UID"
 fi
+reown_build_uid_files
 if [ -n "${HERMES_GID:-}" ] && validate_uid_gid "$HERMES_GID" && [ "$HERMES_GID" != "$(id -g hermes)" ]; then
     echo "[stage2] Changing hermes GID to $HERMES_GID"
     # -o allows non-unique GID (e.g. macOS GID 20 "staff" may already
@@ -225,17 +299,6 @@ tree_has_non_hermes_owner() {
     find "$target" \( ! -user hermes -o ! -group hermes \) -print -quit 2>/dev/null | grep -q .
 }
 
-# Keep migration rollback outside the encrypted volume and the immutable code.
-migration_backup_dir="${HERMES_HOME%/}-migration-backups"
-if refuse_symlinked_path "migration backup" "$migration_backup_dir"; then
-    :
-else
-    mkdir -p -m 0700 "$migration_backup_dir"
-    if tree_has_non_hermes_owner "$migration_backup_dir"; then
-        chown_hermes_tree "$migration_backup_dir"
-    fi
-fi
-
 needs_chown=false
 if [ "$(stat -c %u "$HERMES_HOME" 2>/dev/null)" != "$actual_hermes_uid" ]; then
     needs_chown=true
@@ -258,7 +321,7 @@ if [ "$needs_chown" = true ]; then
     # Hermes-owned subdirs: recursive chown is safe here because these are
     # created and managed exclusively by hermes (see the s6-setuidgid mkdir
     # -p block below for the canonical list).
-    for sub in cron sessions logs hooks memories skills skins plans workspace home profiles; do
+    for sub in cron sessions logs hooks memories skills skins plans workspace home profiles pairing platforms/pairing; do
         if [ -e "$HERMES_HOME/$sub" ] && tree_has_non_hermes_owner "$HERMES_HOME/$sub"; then
             chown_hermes_tree "$HERMES_HOME/$sub"
         fi
@@ -271,29 +334,41 @@ fi
 # $HERMES_HOME (/opt/data) and run with PYTHONDONTWRITEBYTECODE. Keeping
 # /opt/hermes root-owned and non-writable prevents an agent session from
 # self-modifying the installed source, venv, TUI bundle, or node_modules and
-# breaking the terminal runtime. On-demand dependency installs go to PM generations
+# bricking the gateway. On-demand dependency installs go to PM generations
 # under $HERMES_HOME/installs, never into this tree.
 
-# Always reset ownership of $HERMES_HOME/profiles to hermes on every
-# boot. Profile dirs and files can land owned by root when commands
-# are invoked via `docker exec <container> hermes …` (which defaults
-# to root unless `-u` is passed), and that breaks the cont-init
-# reconciler (02-reconcile-profiles) which runs as hermes and walks
-# the profiles dir. Skip the recursive walk when the tree is already
-# owned correctly so warm boots do not rescan huge profile caches.
-# Idempotent; skipped on rootless containers where chown would fail.
-if [ -d "$HERMES_HOME/profiles" ] && tree_has_non_hermes_owner "$HERMES_HOME/profiles"; then
-    chown_hermes_tree "$HERMES_HOME/profiles"
-fi
+# Trees the uid-hermes runtime must write that a root-run Hermes command leaves root-owned
+# (`docker exec` with HERMES_DOCKER_EXEC_AS_ROOT=1, `docker run --entrypoint` naming the venv
+# binary). Healed on every boot, not only when $HERMES_HOME itself is mis-owned (needs_chown
+# above), so a restart self-heals:
+#   profiles           the hermes-run reconciler (02-reconcile-profiles) walks it
+#   cron               the scheduler reads and rewrites jobs.json
+#   installs           a root-created locks/install.lock stops every supervised service, which
+#                      tears the container down into a restart loop (#159960)
+#   cache/uv           PM's shared uv cache, written by the same root-run builds; left root-owned,
+#                      every later uid-hermes uv build fails "Could not acquire lock"
+#   platforms/pairing  0600 root-owned approvals leave approved users unauthorized (#10270)
+#   pairing            the legacy pairing location
+# A correctly owned tree costs one read-only walk; rootless containers warn and continue.
+for sub in profiles cron installs cache/uv platforms/pairing pairing; do
+    if [ -d "$HERMES_HOME/$sub" ] && tree_has_non_hermes_owner "$HERMES_HOME/$sub"; then
+        chown_hermes_tree "$HERMES_HOME/$sub"
+    fi
+done
 
-# Always reset ownership of $HERMES_HOME/cron on every boot for the same
-# docker-exec/root-write reason as profiles/. The cron scheduler state
-# (jobs.json) must stay readable by the unprivileged hermes runtime even
-# after root-context maintenance commands or scheduler writes. Skip the
-# recursive walk when the tree is already owned correctly (same warm-boot
-# gate as profiles/).
-if [ -d "$HERMES_HOME/cron" ] && tree_has_non_hermes_owner "$HERMES_HOME/cron"; then
-    chown_hermes_tree "$HERMES_HOME/cron"
+# Always ensure logs/gateways is hermes-owned (#45258). Formerly healed by
+# restartable gateway log/run chown — removed due to symlink TOCTOU
+# (CWE-59/367). The targeted data-volume chown above only runs when the
+# top-level $HERMES_HOME is mis-owned, so a warm volume with hermes-owned
+# HERMES_HOME but root-owned logs/gateways would otherwise leave
+# s6-setuidgid hermes mkdir failing with Permission denied. Non-recursive:
+# profile leaf dirs are each created/owned by their own log/run as hermes.
+if [ -d "$HERMES_HOME/logs/gateways" ]; then
+    if refuse_symlinked_path "chown" "$HERMES_HOME/logs/gateways"; then
+        :
+    else
+        chown hermes:hermes "$HERMES_HOME/logs/gateways" 2>/dev/null || true
+    fi
 fi
 
 # Reset ownership of hermes-owned top-level state files on every boot.
@@ -302,8 +377,8 @@ fi
 # are missed. When those files are created or rewritten by
 # `docker exec <container> hermes …` (root unless `-u` is passed) they
 # land root-owned, and the unprivileged hermes runtime then hits
-# PermissionError on next startup (e.g. state.db /
-# auth.json), producing a terminal startup failure.
+# PermissionError on next startup (e.g. gateway.lock / state.db /
+# auth.json), producing a gateway restart loop.
 #
 # We use an explicit allowlist rather than a blanket `find -user root`
 # sweep so host-owned files in a bind-mounted $HERMES_HOME are never
@@ -316,7 +391,7 @@ for f in \
     state.db state.db-shm state.db-wal \
     hermes_state.db \
     response_store.db response_store.db-shm response_store.db-wal \
-    processes.json \
+    gateway.pid gateway.lock gateway_state.json processes.json \
     active_profile; do
     if [ -e "$HERMES_HOME/$f" ]; then
         if refuse_symlinked_path "chown" "$HERMES_HOME/$f"; then
@@ -351,21 +426,24 @@ as_hermes mkdir -p \
     "$HERMES_HOME/cron" \
     "$HERMES_HOME/sessions" \
     "$HERMES_HOME/logs" \
+    "$HERMES_HOME/logs/gateways" \
     "$HERMES_HOME/hooks" \
     "$HERMES_HOME/memories" \
     "$HERMES_HOME/skills" \
     "$HERMES_HOME/skins" \
     "$HERMES_HOME/plans" \
     "$HERMES_HOME/workspace" \
-    "$HERMES_HOME/home"
+    "$HERMES_HOME/home" \
+    "$HERMES_HOME/pairing" \
+    "$HERMES_HOME/platforms/pairing"
 
 # --- XDG_RUNTIME_DIR ---
-# 0700 for private per-container runtime files. It lives in world-writable /tmp under a predictable name
-# and holds private runtime files, so it is a security boundary: refuse a
+# 0700 as dbus requires. It lives in world-writable /tmp under a predictable name
+# and holds the display-allocation lock, so it is a security boundary: refuse a
 # symlink or a directory someone else owns (chowning that one would hand hermes a
 # directory whose creator keeps an fd into it), and chown rather than assume —
 # `usermod -u` above does not chown outside the home dir, so a HERMES_UID remap
-# would leave it owned by the old uid and every runtime-file open would EACCES.
+# would leave it owned by the old uid and every Xfce/dbus/lock open would EACCES.
 if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
     xdg_owner=""
     if [ -e "$XDG_RUNTIME_DIR" ]; then xdg_owner=$(stat -c %u "$XDG_RUNTIME_DIR" 2>/dev/null || echo unknown); fi
@@ -391,7 +469,7 @@ fi
 #
 # Why we no longer stamp $HERMES_HOME: it is a shared DATA volume, commonly
 # bind-mounted from the host (~/.hermes:/opt/data) and sometimes shared with a
-# host-side CLI install. Stamping 'docker' here clobbered that host
+# host-side Desktop/CLI install. Stamping 'docker' here clobbered that host
 # install's marker, so its in-app updater read 'docker' and refused to run
 # 'hermes update'. To heal homes already poisoned by older images, remove a
 # stale 'docker' stamp from $HERMES_HOME if one is present (the host install's
@@ -416,17 +494,224 @@ seed_one() {
         fi
     fi
 }
-seed_one ".env" "hermes_cli/data/env.example"
-seed_one "config.yaml" "hermes_cli/data/config.yaml.example"
+# .env receives a generated API_SERVER_KEY below: seed it owner-only so it is
+# never 0644 under the ambient umask even if the later chmod 600 fails.
+(umask 077 && seed_one ".env" ".env.example")
+seed_one "config.yaml" "cli-config.yaml.example"
 seed_one "SOUL.md" "docker/SOUL.md"
+
+# --- Ensure a gateway api_server key exists (loopback control plane) ---
+# The gateway's aiohttp api_server refuses to start without a strong
+# API_SERVER_KEY (>=16 chars; startup guard in gateway/platforms/api_server.py).
+# Hosted deployments need that listener on loopback so the dashboard — the
+# container's only public HTTP door — can forward Chronos cron fires into the
+# GATEWAY process, where the live platform adapters (relay, E2EE) live. The
+# cron-fire route itself is NAS-JWT-authed, not key-authed; the key gates the
+# rest of the api_server surface. Generate once, persist in .env (mounted
+# volume), never overwrite an operator-provided value. Loopback-only: the
+# default bind host is 127.0.0.1 and the Fly service only exposes the
+# dashboard's port, so this listener is never publicly reachable.
+#
+# CREATE .env when it is missing rather than requiring it to exist (OOF-285):
+# the first-boot seed above depends on /opt/hermes/.env.example being present
+# in the image, and when it isn't (the .dockerignore excluded it for a long
+# stretch of releases) seed_one is a silent no-op, no .env ever exists, this
+# keygen never ran, the api_server never started, and every scheduled cron
+# fire on the instance was silently lost. The key must not depend on the
+# example-file seed having worked.
+#
+# OPERATOR-PROVIDED KEYS WIN: if the container environment already carries
+# API_SERVER_KEY (documented `docker run -e API_SERVER_KEY=...` flow), do
+# not generate one. Hermes loads $HERMES_HOME/.env with override=True, so
+# a generated key written here would silently SHADOW the operator's env
+# key and 401 every client still using the supplied credential.
+if [ -n "${API_SERVER_KEY:-}" ]; then
+    if [ -f "$HERMES_HOME/.env" ] && grep -q '^API_SERVER_KEY=..*' "$HERMES_HOME/.env" 2>/dev/null; then
+        echo "[stage2] Warning: API_SERVER_KEY is set in both the container environment and $HERMES_HOME/.env — the .env value wins at runtime (loaded with override=True)"
+    else
+        # The env key is the effective key on this boot (no .env key wins
+        # over it). The api_server startup guard refuses keys shorter than
+        # 16 chars; since this branch skips generation, a weak operator key
+        # means the server stays DOWN (cron fires lost), not just 401s.
+        # Warn where the operator will look — the boot log. Checked only in
+        # this branch: when a strong .env key wins at runtime, the warning
+        # would be false (the server does start).
+        if [ "${#API_SERVER_KEY}" -lt 16 ]; then
+            echo "[stage2] Warning: container-provided API_SERVER_KEY is shorter than 16 characters — the gateway api_server will refuse to start (cron fires unavailable). Generate a strong secret, e.g. \`openssl rand -hex 32\`."
+        fi
+        # A stale empty `API_SERVER_KEY=` line (left by an old seed) would
+        # clobber the container-provided key at runtime: .env is loaded with
+        # override=True and python-dotenv sets the empty string, which fails
+        # the api_server's startup guard — the exact silent-cron-loss symptom
+        # this hook exists to prevent. Drop it so the operator key wins.
+        if [ -f "$HERMES_HOME/.env" ] && ! refuse_symlinked_path "clean" "$HERMES_HOME/.env"; then
+            sed -i '/^API_SERVER_KEY=$/d' "$HERMES_HOME/.env" 2>/dev/null || true
+        fi
+        echo "[stage2] API_SERVER_KEY provided via container environment — skipping generation"
+    fi
+elif ! grep -q '^API_SERVER_KEY=..*' "$HERMES_HOME/.env" 2>/dev/null; then
+    if refuse_symlinked_path "append" "$HERMES_HOME/.env"; then
+        :
+    else
+        if [ ! -f "$HERMES_HOME/.env" ]; then
+            # Create an empty, owner-only .env so the append below (and any
+            # later runtime save_env_value writes) have a durable target.
+            # Created under a restrictive umask so the file is 0600 from the
+            # first instant — no touch→chmod window, and no dependence on a
+            # silenced chmod succeeding. The chown/chmod block below still
+            # re-tightens perms every boot.
+            (umask 077 && as_hermes touch "$HERMES_HOME/.env") 2>/dev/null || true
+        fi
+        if [ -f "$HERMES_HOME/.env" ]; then
+            _gen_key=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+            if [ -n "$_gen_key" ]; then
+                # Drop an empty assignment line if the seed left one behind,
+                # then append the generated key. The append is guarded: on a
+                # read-only volume / full disk it must degrade to the warning
+                # below, not abort the whole stage2 hook under `set -e`.
+                sed -i '/^API_SERVER_KEY=$/d' "$HERMES_HOME/.env" 2>/dev/null || true
+                if printf 'API_SERVER_KEY=%s\n' "$_gen_key" >> "$HERMES_HOME/.env" 2>/dev/null; then
+                    echo "[stage2] Generated API_SERVER_KEY for the loopback gateway api_server"
+                else
+                    echo "[stage2] Warning: could not write API_SERVER_KEY to $HERMES_HOME/.env (read-only volume?) — gateway api_server (cron fires) will be unavailable"
+                fi
+            fi
+            unset _gen_key
+        else
+            echo "[stage2] Warning: could not create $HERMES_HOME/.env — gateway api_server (cron fires) will be unavailable"
+        fi
+    fi
+fi
+
+# --- Sync deploy-injected Nous routing overrides into every profile .env ---
+# Under multiplex, hermes_cli.auth_nous reads HERMES_PORTAL_BASE_URL (or its
+# NOUS_PORTAL_BASE_URL alias) and NOUS_INFERENCE_BASE_URL through the profile
+# secret scope (agent.secret_scope.get_secret, #108319 / #111809), built from
+# <profile>/.env with no os.environ fallback — a value that lives only in the
+# container env is invisible on every routed turn, the Portal URL heals to
+# production and a non-production login is quarantined. The deploy therefore
+# carries the value into $HERMES_HOME/.env and every profiles/*/.env: the
+# container wins over a stale line, an already-correct line is left alone, and
+# lines written here carry a marker so a boot WITHOUT the variable removes them
+# again (a hand-set line is never touched). Known gap: a profile created while the container
+# runs is synced on the next boot. Interim until the managed scope
+# (/etc/hermes/.env) composition reverted by #111600 is restored.
+_ROUTING_MARK='# stage2-managed'
+# rewrite_env_var FILE NAME DROP_PATTERN [LINE]: drop the lines matching DROP_PATTERN (a BRE),
+# append LINE when given. Rewritten through the existing inode (owner and mode kept — sed -i would
+# re-create the file). `grep -v` exits 1 when nothing remains (fine) and 2 when the file could not
+# be read (then a rewrite would wipe every other secret — refuse). A read-only volume degrades to a
+# warning, never a boot abort.
+rewrite_env_var() {
+    _rc=0
+    _rest=$(grep -v -- "$3" "$1" 2>/dev/null) || _rc=$?
+    if [ "$_rc" -gt 1 ]; then
+        echo "[stage2] Warning: could not read $1 — leaving $2 untouched"
+        return 1
+    fi
+    if [ $# -ge 4 ]; then
+        _rest="${_rest:+$_rest
+}$4"
+    fi
+    if printf '%s' "${_rest:+$_rest
+}" 2>/dev/null > "$1"; then
+        return 0
+    fi
+    echo "[stage2] Warning: could not write $2 to $1 (read-only volume?) — routed turns will fall back to the production Portal"
+    return 1
+}
+sync_routing_overrides() {
+    _file="$1"
+    if refuse_symlinked_path "sync" "$_file"; then
+        return 0
+    fi
+    for _name in HERMES_PORTAL_BASE_URL NOUS_PORTAL_BASE_URL NOUS_INFERENCE_BASE_URL; do
+        eval "_value=\${$_name:-}"
+        _managed="^$_name=.* $_ROUTING_MARK\$"
+        if [ -z "$_value" ]; then
+            if grep -q -- "$_managed" "$_file" 2>/dev/null && rewrite_env_var "$_file" "$_name" "$_managed"; then
+                echo "[stage2] Removed $_name from $_file (no longer set in the container environment)"
+            fi
+            continue
+        fi
+        _line="$_name=$_value $_ROUTING_MARK"
+        if grep -qxF -- "$_line" "$_file" 2>/dev/null; then
+            continue
+        fi
+        if [ ! -f "$_file" ] && ! (umask 077 && as_hermes touch "$_file") 2>/dev/null; then
+            echo "[stage2] Warning: could not create $_file — the Nous routing overrides will not reach this profile's secret scope"
+            return 0
+        fi
+        if rewrite_env_var "$_file" "$_name" "^$_name=" "$_line"; then
+            echo "[stage2] Synced $_name from the container environment into $_file"
+        fi
+    done
+}
+sync_routing_overrides "$HERMES_HOME/.env"
+for _profile_dir in "$HERMES_HOME"/profiles/*/; do
+    [ -d "$_profile_dir" ] || continue
+    sync_routing_overrides "${_profile_dir}.env"
+done
+unset _profile_dir _file _name _value _managed _line _rest _rc
+
+# .env holds API keys and secrets — restrict to owner-only access. Applied
+# unconditionally (not only on first-seed) so a host-mounted .env that was
+# created with a permissive umask gets tightened on every container start.
+if [ -f "$HERMES_HOME/.env" ]; then
+    if refuse_symlinked_path "chown/chmod" "$HERMES_HOME/.env"; then
+        :
+    else
+        chown hermes:hermes "$HERMES_HOME/.env" 2>/dev/null || true
+        chmod 600 "$HERMES_HOME/.env" 2>/dev/null || true
+    fi
+fi
+
+# --- Grant the gateway access to the Fly Machines API socket (scale-to-zero) ---
+# On Fly, flyd mounts the local Machines API ("flaps") unix socket at /.fly/api
+# owned root:root 0755. The gateway's scale-to-zero self-suspend
+# (gateway/scale_to_zero.py suspend_self) must POST to it, but the gateway runs
+# as the unprivileged `hermes` user — without this it gets EACCES on every
+# suspend attempt and the machine can never sleep (fail-awake; verified live on
+# staging 2026-08-20: "flaps suspend request failed: [Errno 13]"). This hook
+# runs as root before user services (the gateway) start, so grant group access
+# here. Scope note: group-write exposes the WHOLE local Machines API to the
+# hermes group (any group member could e.g. stop/suspend this machine), not
+# just the suspend endpoint — accepted because the agent already executes
+# arbitrary user code as that same principal and the socket only controls THIS
+# machine. No-op off Fly (socket absent).
+if [ -S /.fly/api ]; then
+    if refuse_symlinked_path "chgrp/chmod" /.fly/api; then
+        :
+    elif chgrp hermes /.fly/api 2>/dev/null && chmod g+w /.fly/api 2>/dev/null; then
+        echo "[stage2] Granted hermes group access to the Fly Machines API socket"
+    else
+        echo "[stage2] Warning: could not grant group access to /.fly/api — scale-to-zero self-suspend will fail EACCES (fail-awake)"
+    fi
+fi
 
 # --- Migrate persisted config schema ---
 # Docker image upgrades replace the code under $INSTALL_DIR but preserve
 # $HERMES_HOME on the mounted volume. Run the same safe, non-interactive
 # config-schema migrations that `hermes update` runs for non-Docker installs,
-# after first-boot seeding and before the terminal command start.
+# after first-boot seeding and before supervised gateway services start.
 # Set HERMES_SKIP_CONFIG_MIGRATION=1 for controlled/manual migrations.
-if [ -f "$HERMES_HOME/config.yaml" ]; then
+# Remote config mode (HERMES_CONFIG_BACKEND=remote) has no local config to migrate: the agent
+# migrates the fetched document in memory and never writes it back, so a leftover config.yaml must
+# not be migrated or treated as live. The backend is decided by the agent's own selection (same
+# dotenv parser and precedence as at boot: container env, $HERMES_HOME/.env, managed .env), never
+# by a second grammar here. If it cannot be decided, nothing is migrated: the agent still decides
+# at boot, and a file-mode migration simply waits for the next boot.
+_config_backend=$(s6-setuidgid hermes "$INSTALL_DIR/.venv/bin/python" -c '
+import sys
+from pathlib import Path
+from hermes_cli.env_loader import selected_config_backend_name
+print(selected_config_backend_name(Path(sys.argv[1])))
+' "$HERMES_HOME" 2>/dev/null) || _config_backend=""
+if [ "$_config_backend" = "remote" ]; then
+    echo "[stage2] HERMES_CONFIG_BACKEND=remote: skipping docker_config_migrate.py"
+elif [ -z "$_config_backend" ]; then
+    echo "[stage2] Warning: could not determine the config backend; skipping docker_config_migrate.py"
+elif [ -f "$HERMES_HOME/config.yaml" ]; then
     s6-setuidgid hermes "$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/scripts/docker_config_migrate.py" \
         || echo "[stage2] Warning: docker_config_migrate.py failed; continuing"
 fi
@@ -435,11 +720,17 @@ fi
 # Opt-in dependencies (lazy extras, plugin deps) live in PM generations on the
 # volume, selected by $HERMES_HOME/installs/*/facts.json. An image upgrade
 # replaces uv.lock under that durable selection, so re-resolve it here, before
-# any terminal process boots onto a generation built for the previous image.
-# On failure (e.g. offline) PM falls back to the image's own environment and
-# keeps the extras recorded for the next boot or install. Then collect the
-# generations nothing selects any more: no service holds a lease yet, and
-# collect_generations keeps anything younger than a day.
+# any supervised service boots onto a generation built for the previous image.
+# A selection the image's own environment already is boots that environment
+# instead of a rebuilt copy on the volume. On failure (e.g. offline) or when the
+# volume has no room for the rebuild, PM falls back to the image's own
+# environment and keeps the extras recorded for the next boot or install. Then collect the
+# generations nothing selects any more. Without the usual one-day grace (min_age_seconds=0): that
+# grace covers processes a running install may have started from an old generation without a
+# lease (an agent's background `python` resolved off a generation's bin/ on PATH), and a fresh
+# container has none; every service starts after this, and a lease still held (a `docker exec`
+# racing boot) keeps its generation as always. A volume that a day of rebuilds filled is reclaimed
+# by the next restart instead of a day later.
 s6-setuidgid hermes "$INSTALL_DIR/.venv/bin/python" -c '
 from pathlib import Path
 from hermes_cli.runtime_state import collect_generations
@@ -448,9 +739,110 @@ from pm.recovery import refresh_dependencies
 from pm.runtime import collect_runtime_generations
 root = Path("'"$INSTALL_DIR"'")
 print("[stage2] dependency environment:", refresh_dependencies(root))
-removed = collect_generations(root) + collect_runtime_generations(install_state_dir(root) / "pm-runtime")
+removed = collect_generations(root, min_age_seconds=0) + collect_runtime_generations(install_state_dir(root) / "pm-runtime")
 print("[stage2] collected", len(removed), "unused dependency generations")
 ' || echo "[stage2] Warning: dependency refresh failed; continuing"
+
+# --- Ensure default catalog plugins are installed before services start ---
+# Runs a bounded foreground pass as the hermes user so default plugins (and
+# their Python dependency generations) are live for the very first session.
+# It holds only for kinds read once at start; platform defaults go on
+# installing in the background and the running gateway serves them as they land.
+# Skipped when HERMES_CONFIG_BACKEND=remote (same gate as config migration
+# above); any non-zero exit logs a warning and continues so boot never stalls.
+if [ "$_config_backend" = "remote" ]; then
+    echo "[stage2] HERMES_CONFIG_BACKEND=remote: skipping default plugins preflight"
+else
+    s6-setuidgid hermes "$INSTALL_DIR/.venv/bin/python" -m hermes_cli.default_plugins ensure \
+        --json --timeout 300 \
+        || echo "[stage2] Warning: default plugins not settled; continuing"
+fi
+
+# auth.json: bootstrap from env on first boot only. Same semantics as the
+# pre-s6 entrypoint — the [ ! -f ] guard is critical to avoid clobbering
+# rotated refresh tokens on container restart.
+if [ ! -f "$HERMES_HOME/auth.json" ] && [ -n "${HERMES_AUTH_JSON_BOOTSTRAP:-}" ]; then
+    if refuse_symlinked_path "seed" "$HERMES_HOME/auth.json"; then
+        :
+    else
+        # Seed under a restrictive umask so the credential is 0600 from the
+        # first instant — a plain root-context redirect lands 0644 under the
+        # ambient umask and exposes the refresh token on host-shared mounts
+        # until the chmod catches up (same hazard the .env seed guards
+        # against above). The re-tighten is best-effort: under `set -eu` an
+        # aborting chmod would leave the seeded credential behind with the
+        # boot dead partway.
+        (umask 077 && printf '%s' "$HERMES_AUTH_JSON_BOOTSTRAP" > "$HERMES_HOME/auth.json")
+        chown hermes:hermes "$HERMES_HOME/auth.json" 2>/dev/null || true
+        chmod 600 "$HERMES_HOME/auth.json" 2>/dev/null \
+            || echo "[stage2] Warning: could not tighten auth.json permissions" >&2
+    fi
+fi
+
+# auth.json: re-seed a TERMINALLY-DEAD Nous bootstrap session (self-heal).
+#
+# The [ ! -f ] guard above deliberately refuses to clobber an existing
+# auth.json, so a container whose Nous bootstrap session took a terminal
+# invalid_grant (tokens cleared, providers.nous.last_auth_error.relogin_required
+# stamped) can NOT recover from a plain restart — it stays unauthenticated until
+# the credential is replaced. An orchestrator that manages the container can
+# supply a freshly-issued session via HERMES_AUTH_JSON_REBOOTSTRAP (distinct
+# from the create-only *_BOOTSTRAP var); this helper swaps ONLY the
+# providers.nous entry when the on-disk entry is provably terminal OR the
+# orchestrator seed has a later obtained_at timestamp. The latter covers the
+# stop/update/start sequence where NAS already revoked the still-healthy-looking
+# local session. Older/incomparable seeds remain no-ops, so leaving the env set
+# cannot roll a healthy rotated token backward. Runs as its own stdlib-only
+# subprocess (no app imports) and always exits 0.
+if [ -f "$HERMES_HOME/auth.json" ] && [ -n "${HERMES_AUTH_JSON_REBOOTSTRAP:-}" ]; then
+    if refuse_symlinked_path "reseed" "$HERMES_HOME/auth.json"; then
+        :
+    else
+        s6-setuidgid hermes "$INSTALL_DIR/.venv/bin/python" \
+            "$INSTALL_DIR/scripts/docker_rebootstrap_nous_session.py" \
+            "$HERMES_HOME/auth.json" \
+            || echo "[stage2] Warning: docker_rebootstrap_nous_session.py failed; continuing"
+    fi
+fi
+
+# gateway_state.json: declare the gateway's INITIAL supervised state on a
+# fresh volume. Same first-boot-only env-seed pattern as auth.json above.
+#
+# On a blank volume there is no gateway_state.json, so the boot reconciler
+# (cont-init.d/02-reconcile-profiles → container_boot.reconcile_profile_gateways)
+# registers the gateway-default s6 slot but leaves it DOWN — it only
+# auto-starts when the recorded run intent is "running". That means a
+# freshly-provisioned container comes up with the gateway down until
+# someone starts it (e.g. from the dashboard). An orchestrator that
+# provisions a fresh volume and wants the gateway running from first boot
+# can set HERMES_GATEWAY_BOOTSTRAP_STATE=running; we seed the state file
+# here, BEFORE 02-reconcile-profiles runs (cont-init.d scripts run in
+# lexicographic order), so the reconciler sees prior_state=running and
+# brings the supervised slot up on the very first boot.
+#
+# This is a generic container contract, not specific to any host: it seeds
+# the SAME gateway_state.json the reconciler already consults, exactly as
+# HERMES_AUTH_JSON_BOOTSTRAP seeds auth.json. The [ ! -f ] guard is the
+# load-bearing part — on every subsequent boot the persisted state wins,
+# so a gateway the operator deliberately stopped stays stopped across
+# restarts and we never clobber real runtime state.
+#
+# Only a literal "running" is honoured (the sole value in the reconciler's
+# _AUTOSTART_STATES); any other value is ignored so a typo can't write a
+# bogus state the reconciler would treat as "no prior state" anyway.
+if [ ! -f "$HERMES_HOME/gateway_state.json" ] && \
+        [ "${HERMES_GATEWAY_BOOTSTRAP_STATE:-}" = "running" ]; then
+    if refuse_symlinked_path "seed" "$HERMES_HOME/gateway_state.json"; then
+        :
+    else
+        printf '{"gateway_state":"running"}\n' > "$HERMES_HOME/gateway_state.json"
+        chown hermes:hermes "$HERMES_HOME/gateway_state.json" 2>/dev/null || true
+        # Best-effort like the auth.json seed: under `set -eu` a failing chmod
+        # on this non-secret file would otherwise abort the whole boot.
+        chmod 644 "$HERMES_HOME/gateway_state.json" 2>/dev/null \
+            || echo "[stage2] Warning: could not set gateway_state.json permissions" >&2
+    fi
+fi
 
 # --- Sync bundled skills ---
 # Invoke the venv's python by absolute path so we don't need a `sh -c`
@@ -463,41 +855,23 @@ if [ -d "$INSTALL_DIR/skills" ]; then
         || echo "[stage2] Warning: skills_sync.py failed; continuing"
 fi
 
-# --- Point agent-browser at the pinned Chromium binary ---
+# --- Check the pinned Chromium binary ---
 # The image's Dockerfile pm-provisions pinned full Chromium into
 # $HERMES_RUNTIME_DIR (/opt/hermes/tools) at BUILD time and bakes the
-# resolved browser binary path into /etc/hermes/agent-browser-executable-path
-# (the layout differs per arch — chrome-linux64/chrome on amd64,
-# chromium-linux-arm64/chromium on arm64 — so it is resolved at build time,
-# not hard-coded). agent-browser (the runtime CLI Hermes spawns for the
-# browser tool) doesn't recognise Playwright's directory layout in its own
-# cache scan and fails with "Auto-launch failed: Chrome not found" — even
-# though the binary is right there (#15697).
-#
-# Fix: read the baked path and export ``AGENT_BROWSER_EXECUTABLE_PATH``
-# via /run/s6/container_environment so the `with-contenv` shebang on
-# main-wrapper.sh propagates it into the supervised ``hermes`` process
-# and thence to agent-browser subprocesses.
-#
-# - Skipped when the user has already set ``AGENT_BROWSER_EXECUTABLE_PATH``
-#   (lets users override with a system Chrome install).
-# - Quietly skipped when the baked path file is absent (e.g. custom builds
-#   that strip the pm tool store).
-if [ -z "${AGENT_BROWSER_EXECUTABLE_PATH:-}" ] && \
-        [ -f /etc/hermes/agent-browser-executable-path ]; then
-    browser_bin="$(cat /etc/hermes/agent-browser-executable-path)"
+# resolved binary path into /etc/hermes/chromium-executable-path (the layout
+# differs per arch, so it is resolved at build time, not hard-coded). Hermes
+# reads that file itself (hermes_cli/browser_runtime.py) when pm's facts are
+# hidden, so nothing is exported here: the hook only says, once per boot,
+# when the baked path no longer names a runnable binary (a custom build that
+# stripped the tool store), instead of leaving the first browser_exec call to
+# discover it. No file at all is quiet: such builds never baked one.
+if [ -f /etc/hermes/chromium-executable-path ]; then
+    browser_bin="$(cat /etc/hermes/chromium-executable-path)"
     if [ -n "$browser_bin" ] && [ -x "$browser_bin" ]; then
-        echo "[stage2] Using pinned agent-browser Chromium binary: $browser_bin"
-        # Write to s6's container_environment so with-contenv picks it
-        # up for the foreground terminal command.
-        # Idempotent: each boot overwrites with the current path.
-        # Some container runtimes / s6-overlay versions do not create the
-        # envdir before cont-init hooks run, so create it defensively.
-        mkdir -p /run/s6/container_environment
-        printf '%s' "$browser_bin" > /run/s6/container_environment/AGENT_BROWSER_EXECUTABLE_PATH
+        echo "[stage2] Using pinned Chromium binary: $browser_bin"
     else
-        echo "[stage2] Warning: baked Chromium binary is missing (${browser_bin:-<empty>}); browser tool may fail"
+        echo "[stage2] Warning: baked Chromium binary is missing (${browser_bin:-<empty>}); browser_exec cannot launch the pinned browser"
     fi
 fi
 
-echo "[stage2] Setup complete; starting terminal command"
+echo "[stage2] Setup complete; starting user services"

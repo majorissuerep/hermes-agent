@@ -79,7 +79,7 @@ class TestNoOverlayFlag:
             assert cua_backend._cua_no_overlay() is True
 
     @pytest.mark.platforms("linux")
-    def test_linux_wayland_respects_wsl_policy(self, monkeypatch):
+    def test_linux_wayland_keeps_overlay(self, monkeypatch):
         """Wayland desktop keeps the overlay: the compositor owns the
         overlay surface lifecycle, so it cannot get stuck above every
         workspace the way an X11 window can."""
@@ -87,8 +87,7 @@ class TestNoOverlayFlag:
         monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
         monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
         with patch("hermes_cli.config.load_config", return_value={}):
-            from hermes_platform.host.runtime import is_wsl
-            assert cua_backend._cua_no_overlay() is is_wsl()
+            assert cua_backend._cua_no_overlay() is False
 
     @pytest.mark.platforms("linux")
     def test_linux_x11_explicit_false_overrides_auto_detect(self, monkeypatch):
@@ -204,29 +203,6 @@ class TestMcpInvocationUsesResolvedCommand:
             assert "--no-overlay" in args
 
 
-class TestMcpArgsOverlayFlag:
-    def test_appended_when_enabled_and_supported(self):
-        with patch.object(cua_backend, "_cua_no_overlay", return_value=True), \
-             patch.object(cua_backend_driver, "_cua_driver_supports_no_overlay", return_value=True):
-            result = cua_backend_driver._mcp_args_with_overlay_flag(["mcp"])
-            assert result == ["mcp", "--no-overlay"]
-
-    def test_not_appended_when_disabled(self):
-        with patch.object(cua_backend, "_cua_no_overlay", return_value=False), \
-             patch.object(cua_backend_driver, "_cua_driver_supports_no_overlay", return_value=True):
-            result = cua_backend_driver._mcp_args_with_overlay_flag(["mcp"])
-            assert result == ["mcp"]
-
-
-    def test_does_not_mutate_original_list(self):
-        original = ["mcp"]
-        with patch.object(cua_backend, "_cua_no_overlay", return_value=True), \
-             patch.object(cua_backend_driver, "_cua_driver_supports_no_overlay", return_value=True):
-            result = cua_backend_driver._mcp_args_with_overlay_flag(original)
-            assert "--no-overlay" in result
-            assert "--no-overlay" not in original
-
-
 class TestEmbeddedDaemonOverlayFlag:
     @pytest.mark.platforms("not macos")
     def test_serve_process_disables_overlay_when_policy_requires_it(self):
@@ -249,7 +225,11 @@ class TestEmbeddedDaemonOverlayFlag:
             cua_backend.subprocess, "Popen", return_value=process,
         ) as popen, patch.object(
             cua_backend.subprocess, "run", return_value=status,
-        ), patch.object(cua_backend_daemon.threading, "Thread"):
+        ), patch.object(cua_backend_daemon.threading, "Thread"), patch(
+            "hermes_cli.process_identity._update_supervised_pgids",  # a MagicMock pid never reaches the supervisor
+        ), patch("hermes_cli.process_identity.register_child"), patch(
+            "hermes_cli.process_identity._bind_owned_child",  # Windows: a MagicMock has no handle to bind
+        ):
             daemon.start()
 
         command = popen.call_args.args[0]

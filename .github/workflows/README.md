@@ -1,50 +1,57 @@
 # Workflow policy
 
-`quality.yml` is the sole GitHub entrypoint for the public mirror. Historical
-workflows remain disabled qualification references and fixtures. Do not enable
-the old fan-out alongside the in-house verifier.
+This fork's GitHub CI is one gate, `quality.yml`, plus a weekly `osv-scanner.yml`. Both run on
+GitHub-hosted runners only. Upstream's other workflows needed paid `blacksmith-*` runners or
+upstream infrastructure (desktop, Windows, Docker, Nix, Termux, release publication, the docs
+site, the plugin catalog) and were removed.
 
-Routine validation has one command, `python3 scripts/ci/verify.py`, in
-`.woodpecker/verify.yml`. It reuses the classifier, pinned PM toolchain, blocking
-guards and canonical test runner. GitHub supplies native Linux/macOS, real
-installer protocol evidence through serial Linux/macOS jobs and one aggregate
-gate. The default native profile runs bounded encrypted management, native child,
-conversation compression/resume and Lean repair integration checks, with one
-test worker and no retries. A manual full-profile dispatch opts into the broader
-native SSH/Docker, platform and lifecycle suites. Hosted runners do not need access to the private forge.
+## Publication
 
-`.woodpecker/mirror.yml` runs only on source-main pushes after verification. It
-requires the exact revision's latest trusted Woodpecker result before pushing
-`mirror/qualification`, waits for GitHub Actions' unchanged required
-`All required checks pass (v2)`, then fast-forwards public main and verifies
-readback. It rechecks private verification immediately before the main push.
-Failed, pending, cancelled or missing checks cannot qualify publication.
-The deploy key belongs only to this repository; source access is read-only.
-The publishing bindings are push-only, and PR steps cannot receive the mirror
-write key. No workflow publishes a deployment or changes repository
-visibility/protection.
+The public mirror's `main` is protected by the required check `All required checks pass (v2)`
+(strict, admins included, no force pushes). To publish a commit:
 
-The clone image receives a repository-only read-only SSH key on PR, manual and
-push events through its documented plugin settings, with a pinned host key.
-It cannot use the mirror write key. This binding avoids an hourly OAuth
-snapshot expiring between Git fetches during a slow checkout; the shared CI
-bot's interactive login remains unchanged.
-The verifier and publisher run as the checkout owner and use `OnRootMismatch`
-after cloning, avoiding another recursive ownership walk over initialized NFS
-workspaces. Clone initialization retains its existing group policy. Qualify
-group-write requirements before adding a stage that runs as another user.
-The clone uses Gitea's private cluster service. Operators apply
-`scripts/ci/woodpecker-clone-egress.yaml` to allow only repository 17's `git`
-pods to reach the Gitea SSH pod port; verification pods keep their existing
-default-deny policy. This adds no public endpoint.
+1. push it to `mirror/qualification`;
+2. wait for `quality.yml` to pass on that exact SHA;
+3. fast-forward `main` to the same SHA.
 
-Live-provider and cold lifecycle acceptance remain separate, explicit runs.
-See [the tooling contract](../../website/docs/developer-guide/secure-tooling.md).
+The gate also runs on pull requests to `main` and on manual dispatch. It never pushes, uses no
+secrets and holds a read-only token. Upstream objects are fetched into the runner's clone only.
 
-A manual dispatch of the same workflow may select complete terminal payload
-builds. Supply its exact source SHA and dispatch that same ref. Both native
-qualification jobs still run, and the aggregate requires their success plus
-every selected payload build. Ordinary qualification does not build assets.
-The uploaded archives contain the compiled Ink product and a source/hash
-receipt; they are build outputs awaiting independent native artifact lifecycle
-acceptance. This workflow creates no release or tag.
+## The gate
+
+| Job | Runner | What it proves |
+| --- | --- | --- |
+| Lint (scripts/check) | ubuntu-latest | `python scripts/check --base <UPSTREAM_BASE>` (static guards, ruff, ty gate, code-health ratchet against the upstream commit the fork is built on), the infographic and retired-shim guards, `uv.lock` freshness, and the supply-chain scans of everything the fork changed since that base. |
+| Acceptance and security | ubuntu-latest, macos-latest | `tests/acceptance` and `tests/hermes_security` with no retries, against a freshly built Ink TUI. The mirror's own `v*` tags are dropped from the clone and replaced by the upstream releases the specs install (`v1.0.0`, `v0.23.6`, `v0.22.6`), each checked against its commit. Scenarios marked `qualification` need podman and stay skipped. |
+| Unit lanes (1/6 … 6/6) | ubuntu-latest | `tests/hermes_cli tests/agent tests/tools tests/pm` (the areas the fork changed) and `tests/ci` (this gate's own contract), no retries. |
+| All required checks pass (v2) | ubuntu-latest | Every job above succeeded. A failed, cancelled or skipped job fails it. |
+
+Every job provisions through `.github/actions/setup-pm` (the PM-locked toolchain and test
+environment); nothing installs with raw pip or uv.
+
+The unit lanes cover the whole of those four areas rather than a hand-picked subset: they hold
+most of the fork's changes, and a subset would silently drop the files nobody remembered to
+add. They need about 8 hours of single-worker time, so the runner's committed slice
+weights split them into six slices of roughly 20 minutes each on a 4-vCPU runner, within the
+60-minute job limit. macOS runs only the acceptance and security suites: those hold the
+host-specific behaviour, and macOS runners are slower and scarcer.
+
+When the fork merges a newer upstream, move `UPSTREAM_BASE` in `quality.yml` (the lint job
+fails while `HEAD` does not descend from it), and add a newer default-package release to the
+acceptance job's `RELEASES` once the specs should install it.
+
+Upstream lint and guard steps not carried over: the contributor-email map (upstream's release
+attribution), the advisory prompt-surface, lockfile and catalog-import reports, icon
+regeneration (desktop, installer and website artwork), and the Dockerfile and `docker/` lints
+(the fork builds no images).
+
+## Reproducing locally
+
+```bash
+python scripts/check --base upstream/main
+scripts/run_tests.sh tests/acceptance tests/hermes_security --file-retries 0 --file-timeout 900
+scripts/run_tests.sh tests/hermes_cli tests/agent tests/tools tests/pm tests/ci --slice 1/6 --file-retries 0
+```
+
+`upstream/main` must be the upstream base commit, and the acceptance specs need the upstream
+release tags in the local clone.

@@ -33,7 +33,7 @@ def _anchors_current_turn(messages: Any, idx: Any, user_message: Any) -> bool:
         return False
     if msg.get("content") == user_message:
         return True
-    from agent.context_compressor import user_originated_turn_view
+    from session_rules.turns import user_originated_turn_view
 
     view = user_originated_turn_view(msg)
     return view is not None and view.get("content") == user_message
@@ -240,8 +240,6 @@ def prepare_iteration(
                     current_turn_user_idx, _reanchored_idx, agent.session_id or "-",
                 )
                 current_turn_user_idx = _reanchored_idx
-    from agent.policy_sidecars import get_sidecars
-    get_sidecars(agent).prepare(agent, messages, user_message, current_turn_user_idx=current_turn_user_idx)
     # Mid-turn compaction (post-tool gate, overflow restart, recovery) rebuilds ``messages`` without
     # handing back a new index. A stale index splits the request's replay prefix inside this turn's
     # tool rows: prefix canonicalization then drops the assistant tool_call whose result fell past the

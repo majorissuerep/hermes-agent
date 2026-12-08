@@ -1,38 +1,26 @@
 """Real-process Kanban board harness: a scratch HOME/HERMES_HOME, the recording fake provider, and
 the real ``hermes kanban`` CLI (dispatcher ticks spawn real ``hermes chat -q`` workers).
 
-Every board mutation goes through a child process and every verdict is read back from ``kanban.db``.
-Only native process identity helpers are imported to guard signals to witnessed worker PIDs.
+Nothing below imports the dispatcher: every board mutation goes through a child process and every
+verdict is read back from ``kanban.db`` (tasks / task_runs / task_events rows) or the files on disk.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import signal
+import sqlite3
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
-
-from hermes_platform.processes import get_process_start_time, terminate_pid
-from tests.e2e.vault_home import connect_state, prepare_fixture_runtime, run_unlocked, spawn_unlocked
+from tests.fixtures.child_env import hermes_child_env
 
 REPO = Path(__file__).resolve().parents[4]
 PY = sys.executable
-
-
-def _kill_witnessed_worker(pid: int, fingerprint) -> None:
-    from hermes_cli.kanban_db_dispatch import _pid_recycled
-
-    # Snapshot numeric birth BEFORE validating the complete persisted boot/namespace witness.
-    # terminate_pid rechecks that numeric birth immediately before signalling; PID reuse on
-    # either side of the opaque-witness check therefore refuses the signal.
-    start = get_process_start_time(pid)
-    if start is None or _pid_recycled(pid, fingerprint):
-        raise OSError(f"refusing to terminate worker {pid}; its witnessed identity changed")
-    terminate_pid(pid, force=True, expected_start_time=start)
 
 # Clocks shrunk through the documented env knobs, never by patching code.
 FAST_ENV = {
@@ -90,11 +78,13 @@ class Board:
             "  api_max_retries: 1\n"
             "updates:\n"
             "  check: false\n"
+            # Workers run inside the profile's owner daemon; its embedded dispatcher would race
+            # the explicit ticks these tests count. A test that wants it brings its own block.
+            + ("" if "kanban:" in self.extra_config else "kanban:\n  dispatch_in_gateway: false\n")
             + self.extra_config,
             encoding="utf-8",
         )
         (self.hermes_home / ".env").write_text("OPENAI_API_KEY=sk-fake-e2e\n", encoding="utf-8")
-        prepare_fixture_runtime(self.hermes_home, REPO)
         # Workers run with cwd=<task workspace>; the wrapper pins THIS checkout on the path.
         self.hermes_bin = self.root / "hermes-bin"
         self.hermes_bin.write_text(
@@ -104,8 +94,7 @@ class Board:
 
     # env / processes -------------------------------------------------------
     def env(self) -> dict[str, str]:
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith("HERMES_") and not k.endswith(("_API_KEY", "_TOKEN"))}
+        env = hermes_child_env(lambda k: not k.startswith("HERMES_") and not k.endswith(("_API_KEY", "_TOKEN")))
         env.pop("PYTEST_CURRENT_TEST", None)
         env.update({
             "HOME": str(self.home), "HERMES_HOME": str(self.hermes_home),
@@ -121,7 +110,7 @@ class Board:
         return env
 
     def cli(self, *args: str, timeout: float = 90.0, check: bool = True) -> subprocess.CompletedProcess:
-        proc = run_unlocked(
+        proc = subprocess.run(
             [PY, "-m", "hermes_cli.main", "kanban", *args], cwd=str(self.root), env=self.env(),
             capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
             check=False,
@@ -129,12 +118,6 @@ class Board:
         if check and proc.returncode != 0:
             raise AssertionError(f"kanban {' '.join(args)} rc={proc.returncode}\n{proc.stdout}\n{proc.stderr}")
         return proc
-
-    def spawn(self, *args: str, **kwargs) -> subprocess.Popen:
-        return spawn_unlocked(
-            [PY, "-m", "hermes_cli.main", "kanban", *args],
-            cwd=self.root, env=self.env(), **kwargs,
-        )
 
     def cli_json(self, *args: str, **kw: Any) -> Any:
         out = self.cli(*args, "--json", **kw).stdout
@@ -151,27 +134,12 @@ class Board:
                 self.spawned_pids.add(int(pid))
         return res
 
-    def kill_worker(self, pid: int) -> None:
-        owners = self._q(
-            "SELECT worker_started_at FROM task_runs WHERE worker_pid = ? "
-            "AND worker_started_at IS NOT NULL ORDER BY id DESC", (pid,),
-        )
-        assert owners, f"No witnessed process identity for worker {pid}"
-        _kill_witnessed_worker(pid, owners[0]["worker_started_at"])
-
     def kill_workers(self) -> None:
-        for pid in self.spawned_pids:
-            owners = self._q(
-                "SELECT worker_started_at FROM task_runs WHERE worker_pid = ? "
-                "AND worker_started_at IS NOT NULL", (pid,),
-            )
-            for owner in owners:
-                try:
-                    _kill_witnessed_worker(pid, owner["worker_started_at"])
-                    break
-                except OSError:
-                    # Exited or PID reused: neither permits an unguarded fallback signal.
-                    continue
+        for pid in list(self.spawned_pids):
+            try:
+                os.kill(pid, signal.SIGKILL)  # windows-footgun: ok — Linux-gated (module skips off Linux)
+            except (ProcessLookupError, PermissionError):
+                pass
 
     # state readback --------------------------------------------------------
     @property
@@ -179,7 +147,8 @@ class Board:
         return self.hermes_home / "kanban.db"
 
     def _q(self, sql: str, args: tuple = ()) -> list[dict]:
-        conn = connect_state(self.db_path)
+        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=30)
+        conn.row_factory = sqlite3.Row
         try:
             return [dict(r) for r in conn.execute(sql, args).fetchall()]
         finally:

@@ -78,13 +78,13 @@ def _discovery_registered_servers(status) -> bool:
 
 
 def _any_mcp_connected() -> bool:
-    from tools.mcp_tool_discovery import get_mcp_status
+    from tools.mcp.manager import get_mcp_status
 
     return _discovery_registered_servers(get_mcp_status() or [])
 
 
 def _servers_awaiting_connect() -> list[str]:
-    from tools.mcp_tool_discovery import mcp_servers_awaiting_connect
+    from tools.mcp.manager import mcp_servers_awaiting_connect
 
     pending = mcp_servers_awaiting_connect()
     return pending if _mcp_server_filter is None else [n for n in pending if n in _mcp_server_filter]
@@ -99,8 +99,6 @@ def start_background_mcp_discovery(*, logger, thread_name: str) -> None:
     Desktop backend) is connected by the next call, which every agent build makes, so a new session
     gets its tools without a reload (#76954). Discovery is additive: live servers are untouched.
     """
-    from hermes_platform.child_processes import reap_orphaned_mcp_helpers
-    reap_orphaned_mcp_helpers()
     home_key = hermes_home_key()
     with _mcp_discovery_lock:
         if home_key in _mcp_discovery_started:
@@ -200,12 +198,12 @@ def _discovery_gil_budget() -> Iterator[None]:
 def _discover_mcp_tools_without_interactive_oauth() -> None:
     """Run MCP discovery without letting OAuth read from the user's stdin."""
     try:
-        from tools.mcp_oauth import suppress_interactive_oauth
+        from tools.mcp.auth import suppress_interactive_oauth
     except Exception:
         suppress_interactive_oauth = nullcontext
 
     with _discovery_gil_budget(), suppress_interactive_oauth():
-        from tools.mcp_tool_discovery import discover_mcp_tools
+        from tools.mcp.manager import discover_mcp_tools
 
         # Only pass the kwarg when a filter is set: many tests (and any
         # out-of-tree caller) stub discover_mcp_tools with a zero-arg
@@ -281,10 +279,10 @@ def _current_home_thread() -> Optional[threading.Thread]:
 def mcp_discovery_in_flight() -> bool:
     """True if THIS module's discovery thread (for the current profile home) is still running.
 
-    Mirrors ``tui_runtime.entry.mcp_discovery_in_flight``; surfaces that start discovery here
+    Mirrors ``tui_gateway.entry.mcp_discovery_in_flight``; surfaces that start discovery here
     (desktop, dashboard sidecar) populate this thread, so the late-refresh scheduler consults both.
 
-    Those processes populate THIS module's ``_mcp_discovery_thread``, not ``tui_runtime.entry``'s, so the
+    Those processes populate THIS module's ``_mcp_discovery_thread``, not ``tui_gateway.entry``'s, so the
     late-refresh scheduler must consult both to decide whether a slow server's tools are still pending (see
     #51587).
     """

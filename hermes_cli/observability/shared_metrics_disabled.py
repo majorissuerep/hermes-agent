@@ -13,7 +13,7 @@ the TUI gateway. A process with no surface (setup wizard, updates) records nothi
 Hermes makes itself inside a surfaced process (migrations, under :func:`hermes_applied_write`): those
 are Hermes applying choices, not a user turning something off.
 
-``save_config``'s callers may hold their own write lock (the dashboard's ``_CONFIG_MUTATION_LOCK``), so
+``save_config``'s callers may hold their own write lock (``config_backend.CONFIG_MUTATION_LOCK``), so
 the hook only runs the cheap gate inline; the diff and the record run on a thread bound to the owning
 profile.
 """
@@ -34,7 +34,7 @@ CUSTOM = "custom"
 _COMMAND_SURFACES = {
     None: "cli_slash", "chat": "cli_slash", "tools": "cli_tools", "config": "cli_config",
     "skills": "cli_config", "plugins": "cli_config",
-    "tui_runtime": "tui",
+    "dashboard": "web", "serve": "web", "gui": "web", "desktop": "web",
 }
 _SETTING_KINDS = {"memory": "memory", "curator": "curator", "compression": "compression"}
 _OFF = frozenset({"false", "off", "no", "0", "none", ""})
@@ -46,18 +46,32 @@ def set_process_surface(command: Any) -> None:
     """Called once by the ``hermes`` dispatch (``command`` is the subcommand, None for chat) or the
     TUI gateway (``"tui_gateway"``). Unknown commands clear it."""
     global _process_surface
-    _process_surface = _COMMAND_SURFACES.get(command)
+    _process_surface = "tui_gateway" if command == "tui_gateway" else _COMMAND_SURFACES.get(command)
 
 
+def current_surface() -> str | None:
+    surface = _process_surface
+    if surface == "web":
+        from .shared_metrics_setup import web_setup_surface
+
+        return web_setup_surface()
+    if surface == "tui_gateway":
+        try:
+            from tui_gateway.server import _resolve_session_platform
+
+            return _resolve_session_platform()
+        except Exception:
+            return "tui"
+    return surface
 
 
 # ---- names -----------------------------------------------------------------------------------
 
 @functools.cache
 def _bundled_plugin_names() -> frozenset[str]:
-    from .shared_metrics_catalog import _REPO_ROOT
+    from hermes_cli.plugins import get_bundled_plugins_dir
 
-    root = _REPO_ROOT / "plugins"
+    root = get_bundled_plugins_dir()
     try:
         return frozenset(
             p.parent.name.lower() for p in [*root.glob("*/plugin.yaml"), *root.glob("*/*/plugin.yaml")]
@@ -164,7 +178,7 @@ def _toolset_transitions(old: dict, new: dict) -> Iterable[tuple[str, str, str]]
 
     if scope(old) == scope(new):
         return
-    from hermes_cli.tools_config import _configurable_keys, _get_platform_tools
+    from tools.toolsets import _configurable_keys, _get_platform_tools
 
     platforms = {"cli"}
     for config in (old, new):
@@ -284,7 +298,3 @@ def record_skill_removed(name: Any) -> None:
             _emit([("skill", metric_name, "disabled")], surface)
     except Exception:
         logger.debug("Skill removal not recorded", exc_info=True)
-
-
-def current_surface() -> str | None:
-    return _process_surface

@@ -72,9 +72,10 @@ def _clear_region(image, box: tuple[int, int, int, int]) -> None:
 
 def _load_rgba(image):
     """Open a path (or take an image) as RGBA."""
-    from agent.pet.private_media import rgba
-
-    return rgba(image)
+    if isinstance(image, (str, Path)):
+        with Image.open(image) as opened:
+            return opened.convert("RGBA")
+    return image.convert("RGBA")
 
 
 def _flood(w: int, h: int, visited: bytearray, seeds, accept) -> list[tuple[int, int]]:
@@ -417,7 +418,7 @@ def _frame_x_ranges(strip, frame_count: int) -> list[tuple[int, int]] | None:
         gi = min(range(len(groups) - 1), key=lambda i: groups[i + 1][0] - groups[i][1])
         groups[gi][1] = groups[gi + 1][1]
         del groups[gi + 1]
-    return [tuple(g) for g in groups]
+    return [(g[0], g[1]) for g in groups]
 
 
 def _significant_subject_boxes(image, *, min_mass: int = 32) -> list[tuple[int, int, int, int]]:

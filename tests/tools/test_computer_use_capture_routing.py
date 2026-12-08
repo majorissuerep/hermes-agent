@@ -11,9 +11,9 @@ This file exercises the integrated ``_capture_response`` flow with
 deterministic stubs for:
 
 * ``_native_tool_result_images`` (the shared policy decision)
-* ``_run_async`` (sync->async bridge)
+* ``run_async`` (sync->async bridge)
 * ``vision_analyze_tool`` (the aux LLM call)
-* ``hermes_constants.get_hermes_dir`` (a cache path that must stay empty)
+* ``hermes_constants.get_hermes_dir`` (cache path)
 
 …so the full code path is covered without a live cua-driver, a real
 auxiliary client, or network access.
@@ -150,7 +150,7 @@ class TestCaptureResponseRoutedToAuxVision:
 
         with patch.object(cu_tool, "_should_route_through_aux_vision",
                           return_value=True), \
-             patch("model_tools._run_async", side_effect=_fake_run_async), \
+             patch("tools.context.run_async", side_effect=_fake_run_async), \
              patch("tools.vision_tools.vision_analyze_tool",
                    new_callable=lambda: fake_vat):
             resp = cu_tool._capture_response(cap)
@@ -172,12 +172,11 @@ class TestCaptureResponseRoutedToAuxVision:
         assert len(body["elements"]) == 2
 
         assert captured_calls.get("called") is True
-        # vision_analyze_tool received the capture's pixels as an in-memory
-        # data: URL; nothing was staged in the (patched) cache directory.
+        # vision_analyze_tool was invoked with a path under the patched cache
+        # and a non-empty prompt.
         args, _kwargs = fake_vat.call_args
-        source_arg, prompt_arg = args[0], args[1]
-        assert source_arg == f"data:image/png;base64,{_PNG_B64}"
-        assert list(tmp_cache_dir.iterdir()) == []
+        path_arg, prompt_arg = args[0], args[1]
+        assert str(tmp_cache_dir) in path_arg
         # AX summary is included so the aux model can ground its description
         # against the same set-of-mark index the agent will see.
         assert "Sign in" in prompt_arg
@@ -195,7 +194,7 @@ class TestCaptureResponseRoutedToAuxVision:
 
         with patch.object(cu_tool, "_should_route_through_aux_vision",
                           return_value=True), \
-             patch("model_tools._run_async", side_effect=_fake_run_async), \
+             patch("tools.context.run_async", side_effect=_fake_run_async), \
              patch("tools.vision_tools.vision_analyze_tool",
                    new_callable=lambda: fake_vat):
             resp = cu_tool._capture_response(cap)

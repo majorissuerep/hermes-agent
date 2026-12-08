@@ -57,9 +57,15 @@ def zip_swap_owner_lock(root: Path, *, wait: float = 0.0):
         deadline = time.monotonic() + wait
         while True:
             try:
-                import fcntl
+                if sys.platform == "win32":
+                    import msvcrt
 
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError as exc:
                 if exc.errno not in _CLAIM_HELD_ERRNOS:

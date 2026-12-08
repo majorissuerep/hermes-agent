@@ -14,9 +14,6 @@ import sys
 import types
 
 # Stub optional heavy imports so run_agent imports cleanly in isolation.
-sys.modules.setdefault("fire", types.SimpleNamespace(Fire=lambda *a, **k: None))
-sys.modules.setdefault("firecrawl", types.SimpleNamespace(Firecrawl=object))
-sys.modules.setdefault("fal_client", types.SimpleNamespace())
 
 def _make_agent(tmp_path, monkeypatch, **kwargs):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -36,16 +33,12 @@ def _make_agent(tmp_path, monkeypatch, **kwargs):
     )
 
 def test_emit_wait_notice_updates_spinner_and_activity(tmp_path, monkeypatch):
-    """A stalled stream updates the display without renewing its progress deadline."""
+    """The notice reaches the live display callback AND the activity tracker."""
     seen: list = []
     agent = _make_agent(tmp_path, monkeypatch, thinking_callback=seen.append)
-    agent._touch_activity("receiving stream response")
-    progress = agent.get_activity_summary()["last_progress_ts"]
 
-    notice = "⏳ waiting on test-model — stream open; 60s without stream output"
-    agent._emit_wait_notice(notice)
+    agent._emit_wait_notice("⏳ waiting on test-model — 30s with no response yet")
 
-    assert seen == [notice]
+    assert seen == ["⏳ waiting on test-model — 30s with no response yet"]
     summary = agent.get_activity_summary()
     assert "waiting on test-model" in summary["last_activity_desc"]
-    assert summary["last_progress_ts"] == progress

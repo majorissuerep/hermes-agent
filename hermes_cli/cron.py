@@ -8,8 +8,11 @@ from datetime import timezone, UTC
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-PROJECT_ROOT = Path(__file__).parent.parent.resolve()
-sys.path.insert(0, str(PROJECT_ROOT))
+from hermes_cli._startup_fast import project_root_str
+
+PROJECT_ROOT = Path(project_root_str())
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 from hermes_cli.colors import Colors, color
 
@@ -31,10 +34,67 @@ def _cron_api(**kwargs):
     return json.loads(cronjob_tool(**kwargs))
 
 
+def _active_cron_provider_name() -> str:
+    """Resolved cron scheduler provider name ('builtin', 'chronos', …); 'builtin' on failure."""
+    try:
+        from cron.scheduler_provider import resolve_cron_scheduler
+        return resolve_cron_scheduler().name or "builtin"
+    except Exception:
+        return "builtin"
 
 
+def _builtin_gateway_liveness() -> Optional[bool]:
+    """Tri-state readiness of a scheduler serving THIS home (None = probe failed).
+
+    A gateway launched from this home proves itself by process liveness. Any other scheduler that
+    ticks this home — the host multiplexer for a served profile, or the in-process ticker inside
+    ``hermes serve`` / the Desktop backend (#121881) — proves itself only by the fresh heartbeat it
+    writes into this home's store. External providers use their own machinery and are exempt.
+    """
+    try:
+        if _active_cron_provider_name() != "builtin":
+            return True
+        # The runtime lock is held for exactly the gateway's lifetime — more reliable than PID
+        # scanning (find_gateway_pids transiently misses the gateway right after a restart, and
+        # inside the gateway it must never say "not running"). A crashing probe is "unknown".
+        from gateway.run_sessions_only import owner_is_sessions_only, sessions_only_active
+        from hermes_cli.gateway import find_gateway_pids, named_profile_served_by_running_multiplexer
+        from hermes_constants import get_hermes_home
+        # The dashboard relay's ``gateway run --sessions-only`` holds the lock but runs no ticker: only
+        # a fresh heartbeat from a live writer (Desktop's in-process ticker) proves a scheduler beside it.
+        # In that gateway's own process (the cronjob tool's turn) the process flag answers for every profile.
+        sessions_only = sessions_only_active() or owner_is_sessions_only(get_hermes_home())
+        if not sessions_only:
+            with contextlib.suppress(Exception):
+                from gateway.status import is_gateway_runtime_lock_active
+                if is_gateway_runtime_lock_active():
+                    return True
+            if find_gateway_pids():
+                return True
+        from cron.jobs import get_ticker_heartbeat_age, ticker_heartbeat_writer_alive
+        if not _ticker_age_is_fresh(get_ticker_heartbeat_age()):
+            return False
+        # A served named profile's heartbeat is the host multiplexer's, whose process the served
+        # record already proves. Any other writer (the in-process ticker, a shared gateway whose
+        # record omits this profile) must itself still be running: a killed ticker's last stamp
+        # reads fresh for ~3 minutes and would queue manual runs nobody picks up.
+        return (not sessions_only and named_profile_served_by_running_multiplexer()) or ticker_heartbeat_writer_alive()
+    except Exception:
+        return None
 
 
+def _warn_if_gateway_not_running() -> None:
+    """Warn at create/list time when the scheduler is not ready; stay silent on an unknown probe result."""
+    if _builtin_gateway_liveness() is not False:
+        return
+    from hermes_cli.profiles import get_active_profile_name
+    # Name the inspected profile: the shared gateway may well be running and ticking ANOTHER
+    # profile's jobs, so a bare "not running" reads as a system claim it cannot make (#99579).
+    print(color(f"  ⚠  Scheduler is not ready for profile '{get_active_profile_name()}': "
+                "no gateway serves it and no fresh ticker heartbeat.", Colors.YELLOW))
+    print(color("     If no gateway is running: hermes gateway install\n"
+                "                    sudo hermes gateway install --system  # Linux servers\n"
+                "     Check status:  hermes cron status", Colors.DIM))
 
 
 def _format_lateness(seconds: float) -> str:
@@ -155,6 +215,7 @@ def cron_list(show_all: bool = False):
             print(f"    {line}")
         print()
 
+    _warn_if_gateway_not_running()
 
 
 def _last_run_display(job: dict[str, Any]) -> str:
@@ -195,6 +256,8 @@ def _job_rows(job: dict[str, Any]) -> list[tuple[str, str]]:
         ("Changed", mon_state.get("last_changed_at") if monitor_source else ""),
         ("Mode", color("no-agent", Colors.DIM) + " (script stdout delivered directly)"
          if job.get("no_agent") else ""),
+        ("Timezone", job.get("timezone")),
+        ("Grace", f"{job['grace_minutes']} min" if job.get("grace_minutes") is not None else ""),
         ("Workdir", job.get("workdir")),
         ("Python", job.get("interpreter")),
         ("Last run", f"{job.get('last_run_at', '?')}  {_last_run_display(job)}"
@@ -220,12 +283,12 @@ def _short_reason(text: Any, limit: int = 120) -> str:
 
 def _delivery_fix_hint(job: dict[str, Any]) -> str:
     return (f"Check the target with `hermes cron status` or change it with "
-            f"`hermes cron edit {job.get('id', '<id>')} --deliver local`.")
+            f"`hermes cron edit {job.get('id', '<id>')} --deliver <target>`.")
 
 
 def _missed_fire_issue(job: dict[str, Any], fire_err: dict[str, Any]) -> str:
     return (f"missed scheduled fire at {fire_err.get('at', '?')}: {_short_reason(fire_err['detail'])}. "
-            "Inspect the local cron logs, then "
+            "The messaging gateway was unreachable. Run `hermes gateway restart`, then "
             f"`hermes cron run {job.get('id', '<id>')}` to run it now.")
 
 
@@ -233,7 +296,7 @@ def _job_warnings(job: dict[str, Any]) -> list[str]:
     """Delivery / fire warning lines for one job in ``cron list``."""
     lines = []
     if queued := job.get("last_delivery_queued"):
-        lines.append(f"Legacy remote delivery receipt (no delivery worker is installed): {queued}")
+        lines.append(f"Delivery still in progress (the result was handed off but not confirmed yet): {queued}")
     if job.get("last_delivery_error"):
         lines.append(f"{color('⚠ The result was not delivered:', Colors.YELLOW)} "
                      f"{_short_reason(job['last_delivery_error'])}. {_delivery_fix_hint(job)}")
@@ -260,16 +323,28 @@ def _job_warnings(job: dict[str, Any]) -> list[str]:
 
 
 def cron_tick():
-    """Run due local jobs once and wait for completion; never start a service."""
-    from cron.scheduler import tick
+    """Run due jobs once and exit (external-scheduler mode: a system crontab calls this).
+
+    No gateway runs here by definition, and none is started: agent jobs are skipped with a logged
+    reason until the gateway is up (headless surfaces refuse rather than spawn)."""
+    from cron.scheduler import CronTickYielded, tick
     from hermes_cli.observability.shared_metrics_process import begin_process
 
     begin_process("cron")
     try:
-        tick(verbose=True, sync=True)
+        tick(verbose=True, headless=True)
+    except CronTickYielded as exc:
+        # Inert for a one-shot CLI (no boot fingerprint); report cleanly rather than traceback.
+        print(color(f"✗ {exc}", Colors.YELLOW))
+        print("  A fresher gateway process owns the runtime lock and will fire due jobs; this "
+              "stale process yielded its tick.")
+        return 1
     except OSError as exc:
+        # Real lock-acquisition failures (EMFILE, EACCES) propagate; they are not contention.
+        # For the one-shot CLI surface, report cleanly instead of dumping a traceback; the gateway ticker
+        # loop handles its own retry. See #87644.
         print(color(f"✗ Cron tick failed: {exc}", Colors.RED))
-        print("  Check `hermes cron status` and the local cron logs for details.")
+        print("  Check `hermes cron status` and the gateway log for details.")
         return 1
     return 0
 
@@ -340,12 +415,16 @@ def cron_incidents(args) -> int:
 
 
 _PERMISSION_HINT = ("  Hint: jobs.json may be owned by another user (e.g. rewritten by a root "
-                    "`docker exec hermes hermes cron ...`). Fix ownership to match the local Hermes "
+                    "`docker exec hermes hermes cron ...`). Fix ownership to match the gateway "
                     "user, and prefer `docker exec -u <uid>:<gid>`.")
-_FD_EXHAUSTION_HINT = ("  Hint: the ticker hit file-descriptor exhaustion (EMFILE). Close unused local sessions, inspect process resource limits, "
-                       "then invoke `hermes cron tick` again.")
+_FD_EXHAUSTION_HINT = ("  Hint: the ticker hit file-descriptor exhaustion (EMFILE). The scheduler "
+                       "now retries with backoff and attempts fd reclamation, but if the leak "
+                       "persists, restart the gateway to recover scheduling.")
 
 
+def _ticker_age_is_fresh(age: Optional[float]) -> bool:
+    from cron.jobs import TICKER_INTERVAL_SECONDS
+    return age is not None and age <= TICKER_INTERVAL_SECONDS * 3 + 20
 
 
 def _store_unwritable_report() -> Optional[dict]:
@@ -382,17 +461,170 @@ def _print_store_unwritable(report: dict, *, brief: bool = False) -> None:
     print(color(f"  Fix: {report['fix']}. Each due job then fires once on the next tick.", Colors.YELLOW))
 
 
+def _print_ticker_health(pids: list, restart_command: str = "hermes gateway restart") -> None:
+    """Report builtin-ticker liveness for a gateway process known to be alive.
+
+    The ticker THREAD can die silently or stay alive while every tick fails, so check both
+    the liveness heartbeat and the last-successful-tick marker before saying "will fire".
+    """
+    # See #32612, #32895.
+    from cron.jobs import (
+        get_ticker_heartbeat_age, get_ticker_last_error, get_ticker_success_age)
+    from cron.scheduler import _is_fd_exhaustion_text as _cron_is_fd_exhaustion_text
+    from cron.scheduler import stale_code_yield_labels
+    hb_age = get_ticker_heartbeat_age()
+    ok_age = get_ticker_success_age()
+    last_error = get_ticker_last_error()
+    pid_line = f"  PID: {', '.join(map(str, pids))}" if pids else None
+
+    def _warn(headline: str) -> None:
+        print(color(headline, Colors.YELLOW))
+        if pid_line:
+            print(pid_line)
+
+    if hb_age is None:
+        # Ticker never started (non-cron profile, gateway just started, or a config issue).
+        _warn("⚠ Gateway is running but the cron ticker has not reported a heartbeat.")
+        print("  Cron jobs will NOT fire until the ticker writes its first heartbeat.\n"
+              "  If the gateway just started, wait ~60s and re-run `hermes cron status`.\n"
+              f"  If heartbeat never appears, restart: {restart_command}")
+    elif not _ticker_age_is_fresh(hb_age):  # ticker thread is gone
+        _warn("⚠ Gateway is running but the cron ticker looks STALLED — "
+              f"no heartbeat for {int(hb_age)}s (expected every ~60s).")
+        print(f"  Cron jobs may NOT be firing. Restart: {restart_command}")
+    elif (skew := stale_code_yield_labels(last_error)) is not None:
+        # `hermes update` moved the checkout under a running gateway: its ticker yields every
+        # tick (heartbeat stays fresh, nothing dispatches) until the process is restarted (#117275).
+        _warn("⚠ Gateway is running STALE code — its cron ticker yields every tick and "
+              "fires NOTHING.")
+        print(color(f"  Booted on {skew[0]}, checkout is now at {skew[1]} "
+                    "(the code was updated under the running gateway).", Colors.RED))
+        print(f"  Restart it onto the new code: {restart_command}")
+    elif (ok_age is not None and not _ticker_age_is_fresh(ok_age)) or (ok_age is None and last_error):
+        # Loop alive but every tick fails (or has never succeeded since boot).
+        _warn("⚠ Gateway and cron ticker are running, but no tick has "
+              f"succeeded {'in ' + str(int(ok_age)) + 's' if ok_age is not None else 'yet'} "
+              "— ticks may be failing.")
+        if last_error:
+            # WHY ticks fail: root-rewritten jobs.json (PermissionError) or fd exhaustion.
+            # Show WHY ticks fail — e.g. a root-rewritten jobs.json (PermissionError) that silently locked
+            # out the ticker's uid for ~14h in the field (#68483), or fd exhaustion (EMFILE) that used to
+            # stall the scheduler invisibly (#87644).
+            print(color(f"  Last tick error: {last_error}", Colors.RED))
+            if "Permission denied" in last_error:
+                print(color(_PERMISSION_HINT, Colors.YELLOW))
+            elif _cron_is_fd_exhaustion_text(last_error):
+                print(color(_FD_EXHAUSTION_HINT, Colors.YELLOW))
+        print("  Check the gateway log for 'Cron tick error'.")
+    else:
+        print(color("✓ Gateway is running — cron jobs will fire automatically", Colors.GREEN))
+        if pid_line:
+            print(pid_line)
+        if hb_age is not None:
+            print(f"  Ticker heartbeat: {int(hb_age)}s ago")
 
 
 def cron_status():
-    """Report the local store and explicit execution model."""
+    """Show cron execution status."""
+    from hermes_cli.gateway import find_gateway_pids, named_profile_served_by_running_multiplexer
+    from hermes_cli.profiles import get_active_profile_name
     print()
-    _report, active_jobs = _probe_then_list_jobs(include_disabled=False)
-    print("  Local scheduling: jobs run only when `hermes cron tick` or `hermes cron run` is invoked.")
-    print("  Results are stored locally; no background scheduler or remote delivery is installed.")
+
+    store_report, active_jobs = _probe_then_list_jobs(include_disabled=False)
     if active_jobs is None:
-        print(color("  Jobs could not be read from the store.", Colors.RED))
-        return
+        print(color("  Jobs could not be read from the unwritable store.", Colors.RED))
+    elif store_report is not None:
+        overdue = sum(1 for j in active_jobs if (_next_run_overdue_seconds(j.get("next_run_at")) or 0) > 0)
+        print(color(f"  {overdue} due run(s) not fired", Colors.RED))
+    if store_report is not None:
+        print()
+    provider = _active_cron_provider_name()
+    if provider != "builtin":
+        # External providers fire via webhook: no ticker thread / heartbeat file by design, so
+        # the liveness heuristics would always say "stalled".
+        print(color(f"✓ Cron provider: {provider} — jobs fire via the managed scheduler, "
+                    "not the in-process ticker.", Colors.GREEN))
+        print(color("  (No ticker heartbeat is expected for an external provider; "
+                    "due jobs are delivered by an authenticated webhook.)", Colors.DIM))
+    else:
+        from gateway.host_topology import host_gateway_serving
+        active = get_active_profile_name()
+        # FIRST question under multiplex-only: is the HOST gateway alive and does it tick THIS
+        # profile? Starting from find_gateway_pids() (argv `-p <name>`) made every served profile
+        # report "not running" and told the user to start a SECOND host process.
+        host = None
+        with contextlib.suppress(Exception):
+            host = host_gateway_serving(active)
+        pids = [] if host is not None else find_gateway_pids()
+        gateway_alive_via_lock = False
+        served_by_multiplexer = False
+        in_process_ticker = False
+        if host is None and not pids:
+            # The pid scan transiently misses a live gateway right after a restart; the runtime
+            # lock proves the process is alive. Declare "not running" only when both agree.
+            with contextlib.suppress(Exception):
+                # Same false-alarm class the cronjob tool fixed (#95947): the pid scan can transiently miss
+                # a live gateway (just after a restart) while the runtime lock — held for exactly the
+                # gateway's lifetime — proves the ticker's process is alive.
+                from gateway.status import get_running_pid, is_gateway_runtime_lock_active
+                gateway_alive_via_lock = is_gateway_runtime_lock_active()
+                lock_pid = get_running_pid() if gateway_alive_via_lock else None
+                pids = [lock_pid] if lock_pid else pids
+            # Multiplexer identity does not establish the active profile's ticker health.
+            if not gateway_alive_via_lock:
+                served_by_multiplexer = named_profile_served_by_running_multiplexer()
+            if not gateway_alive_via_lock and not served_by_multiplexer:
+                # `hermes serve` / the Desktop backend ticks every local profile in-process: no
+                # gateway argv, lock or host record — only the heartbeat it writes here (#121881).
+                with contextlib.suppress(Exception):
+                    from cron.jobs import get_ticker_heartbeat_age, ticker_heartbeat_writer_alive
+                    in_process_ticker = (_ticker_age_is_fresh(get_ticker_heartbeat_age())
+                                         and ticker_heartbeat_writer_alive())
+        if host is not None:
+            print(f"  Scheduler host: {host.describe()}")
+            # `hermes gateway restart` exits 78 for a served NAMED profile
+            # (_guard_named_profile_under_multiplexer): name the profile that LAUNCHED the host
+            # process. On a standalone fleet that is this profile itself, not default (#120871).
+            owner = None
+            with contextlib.suppress(Exception):
+                from hermes_cli.gateway import host_multiplexer_serving
+                owner = host_multiplexer_serving(active)
+            host_profile = owner.profile_label if owner is not None else "default"
+            _print_ticker_health([host.pid], restart_command=f"hermes --profile {host_profile} gateway restart")
+        elif pids or gateway_alive_via_lock or served_by_multiplexer or in_process_ticker:
+            if served_by_multiplexer:
+                print("  Scheduler host: the host gateway (multiplexing this profile)")
+                _print_ticker_health([], restart_command="hermes --profile default gateway restart")
+            elif in_process_ticker:
+                print(f"  Scheduler host: an in-process ticker (hermes serve / Desktop backend) ticking profile '{active}'")
+                _print_ticker_health([], restart_command="restart the Hermes Desktop app (or its serve backend)")
+            else:
+                _print_ticker_health(pids)
+        else:
+            # Only THIS profile's scheduler is knowable from here: a gateway may be alive on the
+            # host ticking other profiles, so never assert a host-wide negative (#99579).
+            print(color(f"✗ No scheduler is serving profile '{active}' — its cron jobs will NOT fire", Colors.RED))
+            # When scheduling last worked before the host went away: without this, a
+            # 7h-overdue job still reads as a normal upcoming "Next run" (#114309).
+            with contextlib.suppress(Exception):
+                from cron.jobs import TICKER_INTERVAL_SECONDS, get_ticker_heartbeat_age
+                hb_age = get_ticker_heartbeat_age()
+                if hb_age is not None and hb_age > TICKER_INTERVAL_SECONDS * 3 + 20:
+                    print(color("  Scheduler last ticked "
+                                f"{_format_lateness(hb_age)} ago — jobs that came due "
+                                "since then have not fired.", Colors.YELLOW))
+            print("\n  Start the ONE host gateway (it multiplexes every profile, this one included):\n"
+                  "    hermes --profile default gateway install   # user service\n"
+                  "    sudo hermes --profile default gateway install --system  # Linux servers: boot-time service\n"
+                  "    hermes --profile default gateway run       # Or run in foreground")
+            if active not in ("default", "custom"):
+                print("\n  It serves this profile automatically. If a per-profile service or gateway\n"
+                      "  from an older release is still installed, fold it in (preflight + dry run):\n"
+                      "      hermes --profile default gateway migrate --multiplex --dry-run\n"
+                      "      hermes --profile default gateway migrate --multiplex\n"
+                      "  Check: hermes cron status from this profile should show its ticker heartbeat.\n")
+
+    print()
     _print_active_jobs_summary(active_jobs)
     print()
 
@@ -421,7 +653,7 @@ def _print_active_jobs_summary(jobs) -> None:
             # cadence doesn't flash OVERDUE here while doctor still calls it healthy.
             print(color(f"  ⚠ Next run {earliest} is OVERDUE — passed "
                         f"{_format_lateness(overdue_by)} ago but the job has not fired "
-                        "(run `hermes cron tick` to process due work)", Colors.YELLOW))
+                        "(is the scheduler running?)", Colors.YELLOW))
         else:
             print(f"  Next run: {earliest}")
     # Post-downtime late fires show at status level, not just per-job in `cron list`.
@@ -475,15 +707,11 @@ def _next_run_overdue_issue(next_run: str) -> Optional[str]:
     if overdue_s <= _OVERDUE_GRACE_SECONDS:
         return None
     amount = f"{overdue_s / 3600:.1f}h" if overdue_s >= 3600 else f"{overdue_s / 60:.0f}m"
-    return f"next_run_at is {amount} overdue — job is not firing (run `hermes cron tick` to process due work)"
+    return f"next_run_at is {amount} overdue — job is not firing (is the scheduler running?)"
 
 
 def _cron_doctor_issues_for_job(job: dict[str, Any]) -> list[str]:
-    from cron.scheduler_delivery import local_delivery_error
-
     issues: list[str] = []
-    if error := local_delivery_error(job):
-        issues.append(error)
     last_status = str(job.get("last_status") or "").strip().lower()
     # "delivery_failed" = the agent run succeeded; the delivery issue below reports it.
     if last_status and last_status not in {"ok", "delivery_failed", "delivery_queued"}:
@@ -516,6 +744,20 @@ def _cron_doctor_issues_for_job(job: dict[str, Any]) -> list[str]:
     workdir = str(job.get("workdir") or "").strip()
     if workdir and not Path(workdir).expanduser().exists():
         issues.append(f"workdir not found: {workdir}")
+    if job.get("timezone"):
+        from cron.jobs_time import zone_for_job
+        if zone_for_job(job) is None:
+            issues.append(f"timezone {job['timezone']!r} is not a valid IANA zone; "
+                          "the job falls back to the profile timezone")
+    if job.get("grace_minutes") is not None:
+        from cron.jobs_time import normalize_grace_minutes
+        try:
+            normalize_grace_minutes(job.get("grace_minutes"))
+        except ValueError as exc:
+            issues.append(f"grace_minutes is unusable ({exc})")
+        else:
+            if (job.get("schedule") or {}).get("kind") != "cron":
+                issues.append("grace_minutes has no effect on a non-cron schedule")
     return issues
 
 
@@ -546,7 +788,9 @@ _JOB_ARG_FIELDS = (("name", "name"), ("deliver", "deliver"), ("failure_deliver",
                    ("model", "model"), ("provider", "model_provider"), ("pinned", "pinned"),
                    ("monitor_script", "monitor_script"), ("monitor_url", "monitor_url"),
                    ("continuity", "continuity"), ("reasoning_effort", "reasoning_effort"),
-                   ("interpreter", "interpreter"))
+                   ("interpreter", "interpreter"), ("timezone", "timezone"),
+                   ("grace_minutes", "grace_minutes"), ("catch_up", "catch_up"),
+                   ("wrap_response", "wrap_response"))
 
 
 def _job_api_kwargs(args) -> dict[str, Any]:
@@ -560,6 +804,7 @@ _JOB_DETAIL_LINES = (
     ("monitor_url", "  Monitor: {} (agent runs only on output change)"),
     ("no_agent", "  Mode: no-agent (script stdout delivered directly)"),
     ("continuity", "  Continuity: on (each run sees the previous run's output)"),
+    ("timezone", "  Timezone: {} (schedule runs on this zone's wall clock)"),
     ("workdir", "  Workdir: {}"),
     ("interpreter", "  Python: {}"))
 
@@ -594,6 +839,7 @@ def cron_create(args):
         print("  Created PAUSED — resume to schedule, or explicitly run now.")
     else:
         print(f"  Next run: {result['next_run_at']}")
+    _warn_if_gateway_not_running()
     return 0
 
 
@@ -650,7 +896,7 @@ def _job_action(action: str, job_id: str, success_verb: str) -> int:
             # gateway/desktop session env (HERMES_SESSION_KEY); declare the channel stateless so
             # ``async_delivery_supported()`` gates it off and the run executes synchronously to completion
             # instead. See #86721.
-            from agent.session_context import _SESSION_ASYNC_DELIVERY
+            from gateway.session_context import _SESSION_ASYNC_DELIVERY
             _stateless_token = _SESSION_ASYNC_DELIVERY.set(False)
     try:
         result = _cron_api(action=action, job_id=job_id)
@@ -667,6 +913,7 @@ def _job_action(action: str, job_id: str, success_verb: str) -> int:
     if action == "run":
         print(f"  {_run_outcome(result.get('job', {}))}")
         if (job.get('executed') and job.get('execution_success') is False
+                and job.get('last_status') != 'cancelled'
                 and not job.get('delegation_id') and job.get('execution_mode') != 'background'):
             return 1
     return 0
@@ -683,6 +930,8 @@ def _run_outcome(job: dict[str, Any]) -> str:
     if job.get("execution_mode") == "background":
         return "Running in background."
     if job.get("executed"):
+        if not job.get("execution_success") and job.get("last_status") == "cancelled":
+            return "Ran now: cancelled."
         return f"Ran now: {'succeeded' if job.get('execution_success') else 'failed'}."
     return job.get("execution_skipped") or "It will run on the next scheduler tick."
 
@@ -756,6 +1005,24 @@ def cron_notepad(args) -> int:
         return 1
 
 
+def cron_cancel(args) -> int:
+    """Stop a job's live run. The schedule is untouched — the next fire still happens."""
+    result = _cron_api(action="cancel", job_id=args.job_id,
+                       reason=getattr(args, "reason", None))
+    if not result.get("success"):
+        print(color(f"Failed to cancel run: {result.get('error', 'unknown error')}", Colors.RED))
+        return 1
+    job = result.get("job") or {}
+    label = f"{job.get('name', args.job_id)} ({args.job_id})"
+    if not result.get("cancelled"):
+        print(color(f"Nothing to cancel for {label}", Colors.YELLOW))
+        return 0
+    print(color(f"Cancel requested for {label}", Colors.GREEN))
+    print(f"  Execution: {result['execution_id']} (pid {result.get('pid')})")
+    print(f"  {result.get('detail', '')}")
+    return 0
+
+
 # Late-bound lambdas keep module-level monkeypatching working; list/status/runs return None -> 0.
 _CRON_SUBCOMMANDS = {
     "list": lambda a: cron_list(getattr(a, "all", False)) or 0,
@@ -770,6 +1037,7 @@ _CRON_SUBCOMMANDS = {
     "pause": lambda a: _job_action("pause", a.job_id, "Paused"),
     "resume": lambda a: cron_resume(a),
     "run": lambda a: _job_action("run", a.job_id, "Triggered"),
+    "cancel": lambda a: cron_cancel(a),
     "remove": lambda a: _job_action("remove", a.job_id, "Removed"),
 }
 _CRON_SUBCOMMANDS["history"] = _CRON_SUBCOMMANDS["runs"]
@@ -782,15 +1050,7 @@ def cron_command(args):
     subcmd = getattr(args, 'cron_command', None)
     handler = _CRON_SUBCOMMANDS.get("list" if subcmd is None else subcmd)
     if handler is not None:
-        try:
-            return handler(args)
-        except RuntimeError as exc:
-            # Fork: clobbered sealed state (an old-venv process rewrote jobs.json
-            # as plaintext) must print its remedy, never a raw traceback.
-            if "secure-vault repair" in str(exc):
-                print(f"cron: {exc}", file=sys.stderr)
-                return 1
-            raise
+        return handler(args)
     print(f"Unknown cron command: {subcmd}\n"
-          "Usage: hermes cron [list|create|edit|pause|resume|run|remove|status|runs|doctor|tick]")
+          "Usage: hermes cron [list|create|edit|pause|resume|run|cancel|remove|status|runs|doctor|tick]")
     sys.exit(1)

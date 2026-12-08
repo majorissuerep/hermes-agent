@@ -12,6 +12,7 @@ import pytest
 
 from pm.lock import Facts, Lockfile
 from pm.store import current_target, tree_digest
+from tests.fakes.main_era_venv import main_era_venv
 from tests.pm._fixtures import _wheel
 
 
@@ -20,9 +21,9 @@ def test_fresh_takeover_prepares_generation_and_runs_selected_python(tmp_path):
     source = Path(__file__).resolve().parents[2]
     root = tmp_path / "source with spaces"
     root.mkdir()
-    for name in ("pm", "hermes_cli", "hermes_security"):
+    for name in ("pm", "hermes_cli", "hermes_agent", "utils"):
         shutil.copytree(source / name, root / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    for name in ("hermes_constants.py", "hermes_yaml.py", "utils.py", "hermes_bootstrap.py"):
+    for name in ("hermes_constants.py", "hermes_dir_acl.py", "hermes_yaml.py", "hermes_bootstrap.py"):
         shutil.copy2(source / name, root / name)
     home, store, wheels = (tmp_path / name for name in ("home", "tools", "wheels"))
     for directory in (home, store, wheels):
@@ -44,9 +45,7 @@ def test_fresh_takeover_prepares_generation_and_runs_selected_python(tmp_path):
     subprocess.run([uv, "lock", "--offline", "--python", sys.executable], cwd=root, env=env, check=True, capture_output=True)
     # A main-era venv that carried a gated extra: the takeover interpreter
     # (-S, so no `packaging`) must still judge the gate and drop it.
-    legacy_site = root / ".venv" / "lib" / "python3.11" / "site-packages"
-    for anchor in ("mautrix", "asyncpg", "aiosqlite", "markdown", "aiohttp_socks"):
-        (legacy_site / anchor).mkdir(parents=True)
+    main_era_venv(root, "mautrix", "asyncpg", "aiosqlite", "markdown", "aiohttp_socks", name=".venv")
     # Only the interpreter and private manager tool are needed by this tiny
     # application. They are real host tools; PM's worker and resolver stay real.
     (root / "pm/lock.json").write_text('{"schema":1,"packages":{}}', encoding="utf-8")
@@ -62,8 +61,9 @@ def test_fresh_takeover_prepares_generation_and_runs_selected_python(tmp_path):
         lock.set_pin(name, "fixture", {})
         Facts(store / "facts.json").record(name, "fixture", name, {"PATH": [str(binary.parent)]}, store,
                                           target=target, digest=tree_digest(entry))
-    # A pin for an unselected optional tool is not itself a runtime root.
-    lock.set_pin("whispercpp-cpu", "fixture", {})
+    # The application lock also pins build-only suppliers. A CLI takeover must
+    # not select them as runtime roots, even when they cannot run on this host.
+    lock.set_pin("dmgbuild", "fixture", {})
     lock.save()
     # Probe the selected-interpreter boundary; app completion orchestration has
     # its own contract tests. This script cannot import the dep from the parent.
@@ -73,8 +73,6 @@ def test_fresh_takeover_prepares_generation_and_runs_selected_python(tmp_path):
         "sys.path.insert(0,request['root'])\n"
         "from pm.environments import activate_dependencies\n"
         "activate_dependencies(Path(request['root']))\nimport takeover_dep\n"
-        "from hermes_cli.venv_sync import publish_launchers\n"
-        "publish_launchers(Path(request['root']))\n"
         "assert request['pm_receipt']['update_id']==request['update_id']\n"
         "Path(sys.argv[2]).write_text(json.dumps({'python':sys.executable,'dep':takeover_dep.__file__}))\n",
         encoding="utf-8")
@@ -88,7 +86,7 @@ def test_fresh_takeover_prepares_generation_and_runs_selected_python(tmp_path):
     assert Path(output['dep']).is_relative_to(home / "installs")
     assert (root / ".hermes/bin/hermes").is_file()
     assert not (root / "venv").exists()
-    assert Facts(store / "facts.json").get("whispercpp-cpu") is None
+    assert Facts(store / "facts.json").get("dmgbuild") is None
     venv_fact = json.loads(next((home / "installs").glob("*/facts.json")).read_text())["packages"]["venv"]
     assert "matrix" not in venv_fact["extras"]
 

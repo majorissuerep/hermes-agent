@@ -3,8 +3,8 @@
 At spawn, ChildRun.seed_workspace() seeds the child's cwd record and aliases the child to the
 parent's environment (one sandbox, #16177: the parent sees the child's files). That environment
 owns one bash snapshot every command sources and re-dumps, so a child's ``export``/``unset``
-became the parent's and its siblings' shell state. Each child seeds its own snapshot on first
-shell use from the nearest initialized ancestor; later changes stay in the child.
+became the parent's and its siblings' shell state. Contract: copy-on-spawn, as for the cwd; the
+child starts from the parent's exports, later changes stay in the child.
 
 Adapted from the regression test posted on the issue by ar-labs-agent.
 """
@@ -42,12 +42,17 @@ def _sh(command: str, task_id: str, *, child: bool) -> str:
     return result["output"].strip()
 
 
-@pytest.fixture
-def tasks(child_env):
+@pytest.fixture(params=["gateway-session", "cli"])
+def tasks(request, child_env):
     """A parent that exported PARENT_SET, then spawned two children (and one grandchild)."""
-    from tools.terminal_tool import clear_task_env_overrides
-    from tools.terminal_tool_lifecycle import cleanup_all_environments
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from tools.terminal_tool import clear_session_cwd, clear_task_env_overrides
+    from terminal_backends.lifecycle import cleanup_all_environments
 
+    tokens = None
+    session_key = f"agent:main:local:dm:repro-{uuid.uuid4().hex[:8]}"
+    if request.param == "gateway-session":
+        tokens = set_session_vars(platform="local", session_key=session_key, session_id=session_key.rsplit(":", 1)[-1])
     parent = f"parent-{uuid.uuid4().hex[:8]}"
     children = [f"subagent-{i}-{uuid.uuid4().hex[:8]}" for i in (0, 1)]
     try:
@@ -59,6 +64,9 @@ def tasks(child_env):
         cleanup_all_environments()
         for task_id in (parent, *children):
             clear_task_env_overrides(task_id)
+        clear_session_cwd(session_key)
+        if tokens is not None:
+            clear_session_vars(tokens)
 
 
 def test_control_child_inherits_what_the_parent_exported_before_the_spawn(tasks):

@@ -8,12 +8,12 @@ hermes --tui
 
 ## What runs
 
-The client entrypoint is `src/entry.tsx`. It exits early if `stdin` is not a TTY, starts `LocalAgentClient`, then renders `App`.
+The client entrypoint is `src/entry.tsx`. It exits early if `stdin` is not a TTY, starts `GatewayClient`, then renders `App`.
 
-`LocalAgentClient` spawns:
+`GatewayClient` spawns:
 
 ```text
-python -m tui_runtime.entry
+python -m tui_gateway.entry
 ```
 
 Interpreter resolution uses `HERMES_PYTHON`, supplied by the CLI launcher or
@@ -24,17 +24,17 @@ checkout venv directories for a different interpreter.
 The transport is newline-delimited JSON-RPC over stdio:
 
 ```text
-ui-tui/src                  tui_runtime/
+ui-tui/src                  tui_gateway/
 -----------                 -------------
 entry.tsx                   entry.py
-  -> LocalAgentClient            -> request loop
+  -> GatewayClient            -> request loop
   -> App                      -> server.py RPC handlers
 
 stdin/stdout: JSON-RPC requests, responses, events
 stderr: captured into an in-memory log ring
 ```
 
-Malformed stdout lines are treated as protocol noise and surfaced as `runtime.protocol_error`. Stderr lines become `runtime.stderr`. Neither writes directly into the terminal.
+Malformed stdout lines are treated as protocol noise and surfaced as `gateway.protocol_error`. Stderr lines become `gateway.stderr`. Neither writes directly into the terminal.
 
 ## Running it
 
@@ -44,29 +44,31 @@ From the repo root, the normal path is:
 hermes --tui
 ```
 
-The CLI expects `ui-tui/dist/entry.js` to exist, or the whole source code available in which to run `npm install` and `npm run dev`.
+The CLI expects `ui-tui/dist/entry.js` to exist, or the whole source code available in which to run `pnpm install` and `pnpm run dev`.
 
 ```bash
 cd ui-tui
-npm install
+pnpm install
 ```
+
+`just tui` runs `pnpm run dev` here from the repository root.
 
 Local package commands:
 
 ```bash
-npm run dev
-npm start
-npm run build
-npm run lint
-npm run fmt
-npm run fix
+pnpm run dev
+pnpm start
+pnpm run build
+pnpm run lint
+pnpm run fmt
+pnpm run fix
 ```
 
 Tests use vitest:
 
 ```bash
-npm test         # single run
-npm run test:watch
+pnpm test         # single run
+pnpm run test:watch
 ```
 
 ## Live agents
@@ -93,7 +95,7 @@ No model tool schema or prompt-caching behavior changes.
 
 `src/app.tsx` is the center of the UI. Heavy logic is split into `src/app/`:
 
-- `src/app/createGatewayEventHandler.ts` — maps runtime events to state updates
+- `src/app/createGatewayEventHandler.ts` — maps gateway events to state updates
 - `src/app/createSlashHandler.ts` — local slash command dispatch
 - `src/app/useComposerState.ts` — draft, multiline buffer, queue editing
 - `src/app/useInputHandlers.ts` — keypress routing
@@ -108,7 +110,8 @@ No model tool schema or prompt-caching behavior changes.
 - `src/app/delegationStore.ts` — nanostore for subagent spawning caps and overlay accordion state
 - `src/app/spawnHistoryStore.ts` — in-memory ring (last 10) of finished subagent fan-out snapshots; populated at turn end for `/replay`
 - `src/app/inputSelectionStore.ts` — nanostore exposing the active text-input selection handle
-- `src/app/gatewayContext.tsx` — React context for the local agent client
+- `src/app/gatewayContext.tsx` — React context for the gateway client
+- `src/app/gatewayRecovery.ts` — pure function that decides whether to respawn and resume after a gateway crash, with a 3-attempt / 60 s budget
 - `src/app/setupHandoff.ts` — launches external `hermes setup`, suspends Ink while it runs, opens a new session on success
 - `src/app/scroll.ts` — scrolls the viewport while keeping the text selection anchor in sync
 - `src/app/interfaces.ts` — internal interfaces (ComposerActions, GatewayRpc, etc.)
@@ -136,7 +139,7 @@ State managed at the top level includes:
 - prompt flows for approval, clarify, sudo, and secret input
 - slash command routing
 - tab completion and path completion
-- theme state from runtime skin data
+- theme state from gateway skin data
 
 The UI renders as a normal Ink tree with `Static` transcript output, a live streaming assistant row, prompt overlays, queue preview, status rule, input line, and completion list.
 
@@ -173,7 +176,7 @@ Current input behavior is split across `app.tsx`, `components/textInput.tsx`, an
 | `Ctrl+U`                        | Delete from the cursor back to the start of the line                                                                                                    |
 | `Ctrl+K`                        | Delete from the cursor to the end of the line                                                                                                           |
 | `Meta+B` / `Meta+F`             | Move by word                                                                                                                                            |
-| `!cmd`                          | Run a shell command through the local runtime                                                                                                                 |
+| `!cmd`                          | Run a shell command through the gateway                                                                                                                 |
 | `{!cmd}`                        | Inline shell interpolation before send; queued drafts keep the raw text until they are sent                                                            |
 
 Notes:
@@ -233,7 +236,7 @@ Tool/status activity is shown in a live activity lane. Transcript rows stay focu
 
 ## Prompt flows
 
-The local Python runtime can pause the main loop and ask the client a question. These are JSON-RPC
+The Python gateway can pause the main loop and ask the client a question. These are JSON-RPC
 **requests from the server** (string id, answered with a response frame of the same id — see
 `createServerRequestHandler.ts`), not events:
 
@@ -249,28 +252,28 @@ These are stateful UI branches in `app.tsx`, not separate screens.
 
 ## Commands
 
-The following commands are handled directly by the TUI client. Unrecognized commands fall through to the local Python runtime via `slash.exec` and `command.dispatch`.
+The following commands are handled directly by the TUI client. Unrecognized commands fall through to the Python gateway via `slash.exec` and `command.dispatch`.
 
 ### Core (`core.ts`)
 `/help`, `/quit` (alias `/exit`), `/update`, `/clear` (alias `/new`),
-`/density`, `/copy`, `/paste`, `/details` (alias `/detail`),
-`/statusbar` (alias `/sb`), `/queue` (alias `/q`), `/logs`, `/history`,
+`/copy`, `/paste`,
+`/statusbar` (alias `/sb`; also `/statusbar battery|indicator`), `/queue` (alias `/q`), `/logs`, `/history`,
 `/save`, `/undo`, `/retry`, `/steer`, `/mouse` (alias `/scroll`),
 `/status`, `/title`, `/fortune`, `/redraw`, `/terminal-setup`
 
 ### Billing (`billing.ts`)
-`/billing` — manage Nous remote spending — buy credits, auto-reload, limits
+`/billing` — manage Nous remote spending — buy credits, auto-reload, limits (`/billing topup`); change plan (`/billing upgrade`)
 
 ### Session (`session.ts`)
 `/model`, `/sessions` (aliases `/switch`, `/session`, `/resume`),
 `/bg`, `/btw`, `/image`, `/personality`,
 `/compress`, `/branch` (alias `/fork`), `/voice`, `/skin`,
-`/indicator`, `/yolo`, `/reasoning`, `/fast`, `/busy`, `/verbose`, `/usage`
+`/yolo`, `/reasoning`, `/fast`, `/busy`, `/verbose` (also `/verbose focus|details|density`), `/usage`
 
 ### Ops (`ops.ts`)
-`/stop`, `/reload-mcp` (alias `/reload_mcp`), `/reload`, `/browser`,
+`/stop`, `/reload` (`.env`; `/reload mcp`, `/reload skills`), `/browser`,
 `/rollback`, `/agents` (alias `/tasks`), `/replay`, `/replay-diff`,
-`/skills`, `/reload-skills` (alias `/reload_skills`), `/plugins`, `/tools`
+`/skills`, `/plugins`, `/tools`
 
 ### Credits (`credits.ts`)
 `/credits` — Nous credit balance and browser top-up
@@ -296,7 +299,7 @@ Primary event types the client handles today:
 
 | Event                      | Payload                                                                     |
 | -------------------------- | --------------------------------------------------------------------------- |
-| `runtime.ready`            | `{ skin? }`                                                                 |
+| `gateway.ready`            | `{ skin? }`                                                                 |
 | `skin.changed`             | `{ skin }`                                                                  |
 | `session.info`             | session metadata for banner + tool/skill panels                             |
 | `message.start`            | start assistant streaming                                                   |
@@ -326,13 +329,13 @@ Primary event types the client handles today:
 | `subagent.progress`        | `{ text }`                                                                  |
 | `subagent.complete`        | `{ status, summary?, text?, duration_seconds? }`                            |
 | `error`                    | `{ message }`                                                               |
-| `runtime.stderr`           | synthesized from child stderr                                               |
-| `runtime.protocol_error`   | synthesized from malformed stdout                                           |
-| `runtime.start_timeout`    | `{ cwd?, python?, stderr_tail? }`                                           |
+| `gateway.stderr`           | synthesized from child stderr                                               |
+| `gateway.protocol_error`   | synthesized from malformed stdout                                           |
+| `gateway.start_timeout`    | `{ cwd?, python?, stderr_tail? }`                                           |
 
 ## Theme model
 
-The client starts with `DEFAULT_THEME` from `theme.ts`, then merges in runtime skin data from `runtime.ready`.
+The client starts with `DEFAULT_THEME` from `theme.ts`, then merges in gateway skin data from `gateway.ready`.
 
 Current branding overrides:
 
@@ -356,8 +359,9 @@ ui-tui/
   src/
     entry.tsx            TTY gate + render()
     app.tsx              top-level Ink tree, composes src/app/*
-    localAgentClient.ts     child process + JSON-RPC bridge
-    gatewayTypes.ts      gateway event and RPC response type definitions
+    gatewayClient.ts     Ink's wiring of @hermes/shared/gateway-client (bootstrap, env, i18n)
+    launchOptions.ts     `hermes --tui` launch env as session.create options
+    localGatewayBootstrap.ts  runs scripts/gateway_bootstrap.py for the URL + ticket
     theme.ts             theme colors and skin merge
     banner.ts            ASCII art renderer (parses Rich color tags)
     types.ts             shared client-side types (ActiveTool, Msg, etc.)
@@ -366,7 +370,8 @@ ui-tui/
       createGatewayEventHandler.ts  event → state mapping
       createSlashHandler.ts         local slash dispatch
       delegationStore.ts            nanostore for subagent spawning caps and overlay accordion state
-      gatewayContext.tsx            React context for local agent client
+      gatewayContext.tsx            React context for gateway client
+      gatewayRecovery.ts            crash-recovery budget: respawn+resume capped to 3 attempts / 60 s
       inputSelectionStore.ts        nanostore exposing the active text-input selection handle
       interfaces.ts                 internal interfaces (ComposerActions, GatewayRpc, etc.)
       overlayStore.ts               nanostores for overlay state
@@ -441,9 +446,7 @@ ui-tui/
       details.ts                 details visibility mode resolution (hidden/collapsed/expanded)
       messages.ts                message formatting and transcript helpers
       paths.ts                   cwd shortening and path display helpers
-      providers.ts               provider display name helpers
       roles.ts                   message role color and label helpers
-      slash.ts                   slash command parsing and TUI session model flag
       usage.ts                   token usage zero value and helpers
       viewport.ts                viewport height estimation helpers
 
@@ -455,7 +458,6 @@ ui-tui/
       useVirtualHistory.ts       virtual list scroll and height tracking
 
     lib/
-      circularBuffer.ts          fixed-size generic ring buffer
       clipboard.ts               clipboard read / write via child_process
       editor.ts                  $EDITOR launch, PATH resolution, and Ink suspend
       emoji.ts                   emoji and variation selector width helpers
@@ -465,7 +467,6 @@ ui-tui/
       fpsStore.ts                Ink frame FPS tracker nanostore
       fuzzy.ts                   lightweight fuzzy subsequence scorer
       gracefulExit.ts            clean shutdown with failsafe timeout
-      history.ts                 persistent input history (read/append to disk)
       inputMetrics.ts            input width and wrap metrics
       liveProgress.ts            todo helpers and tool-shelf message assembly
       mathUnicode.ts             best-effort LaTeX → Unicode for inline math
@@ -493,7 +494,6 @@ ui-tui/
       wheelAccel.ts              scroll wheel acceleration state machine
 
     protocol/
-      interpolation.ts           {!cmd} inline shell interpolation regex and helpers
       paste.ts                   bracketed paste snippet token regex
 
     types/
@@ -505,7 +505,7 @@ ui-tui/
 Related Python side:
 
 ```text
-tui_runtime/
+tui_gateway/
   entry.py               stdio entrypoint
   server.py              RPC handlers and session logic
   render.py              optional rich/ANSI bridge

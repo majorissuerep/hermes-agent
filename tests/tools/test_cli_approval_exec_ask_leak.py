@@ -19,9 +19,9 @@ from unittest.mock import patch
 
 import pytest
 
-import tools.approval as approval_module
-from tools import approval_context
-from tools.approval import check_all_command_guards, check_execute_code_guard
+import approval.gate as approval_module
+from approval import context as approval_context
+from approval.gate import check_all_command_guards, check_execute_code_guard
 from tools.terminal_tool import set_approval_callback
 
 
@@ -46,7 +46,6 @@ def _clean_approval_env(monkeypatch):
     )
     approval_module._session_approved.clear()
     approval_module._permanent_approved.clear()
-    approval_module._pending.clear()
     # The consecutive-denial breaker is process-global; a tally left behind by
     # another test would leak its escalated addendum into these assertions.
     approval_module._denial_tally.clear()
@@ -155,6 +154,31 @@ class TestExecuteCodeGuardCliApprovalSurvivesExecAskLeak:
         assert result.get("status") == "pending_approval"
         assert result.get("approval_pending") is True
 
+    def test_cli_callback_used_for_platform_marker_leak_without_exec_ask(
+        self, monkeypatch
+    ):
+        """The other half of the leak: a session platform marker, no ask-mode.
+
+        ``_is_gateway_approval_context()`` is true whenever
+        ``HERMES_SESSION_PLATFORM`` is set, so the whole-script gate is
+        reached with ``HERMES_EXEC_ASK`` entirely absent. That path must
+        show the CLI panel too, not a silent pending approval.
+        """
+        monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
+        monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+        calls = []
+
+        def _cb(command, description, **kwargs):
+            calls.append((command, description))
+            return "once"
+
+        set_approval_callback(_cb)
+        result = check_execute_code_guard("print('marker')", "local")
+
+        assert calls, "CLI approval callback was never invoked"
+        assert result.get("approved") is True
+        assert result.get("status") != "pending_approval"
+        assert result.get("approval_pending") is not True
 
 
 class TestExecuteCodeGuardCliDenialBreakerParity:
@@ -196,3 +220,32 @@ class TestExecuteCodeGuardCliDenialBreakerParity:
 
         assert result.get("outcome") == "timeout"
         assert expected in (result.get("message") or "")
+
+
+class TestGatewayRunImportDoesNotSetExecAsk:
+    def test_importing_gateway_run_does_not_set_exec_ask(self, tmp_path):
+        """Incidental imports must not poison CLI ask-mode process-wide."""
+        script = rf"""
+import os, sys
+os.environ.pop("HERMES_EXEC_ASK", None)
+sys.path.insert(0, {str(REPO_ROOT)!r})
+# Avoid starting the gateway; only import the module for _gateway_runner_ref
+# style side imports.
+import gateway.run  # noqa: F401
+print("EXEC_ASK=" + repr(os.environ.get("HERMES_EXEC_ASK")))
+"""
+        hermes_home = tmp_path / "import-test-home"
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "HERMES_HOME": str(hermes_home),
+            },
+            timeout=60,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "EXEC_ASK=None" in proc.stdout, proc.stdout + proc.stderr

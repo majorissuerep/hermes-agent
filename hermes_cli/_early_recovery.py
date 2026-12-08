@@ -156,6 +156,27 @@ def _pid_is_running(pid: int) -> bool:
     """
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            synchronize = 0x00100000
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            kernel32.WaitForSingleObject.restype = ctypes.c_ulong
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+            handle = kernel32.OpenProcess(synchronize, False, pid)
+            if not handle:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED
+            try:
+                return kernel32.WaitForSingleObject(handle, 0) == 258
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
     try:
         os.kill(pid, 0)  # windows-footgun: ok — Windows returns above
     except ProcessLookupError:
@@ -478,9 +499,15 @@ def _lock_fd(fd: int, lock: bool) -> bool:
     from ever repairing a checkout the restore handled fine before claims existed.
     """
     try:
-        import fcntl
+        if sys.platform == "win32":
+            import msvcrt
 
-        fcntl.flock(fd, (fcntl.LOCK_EX | fcntl.LOCK_NB) if lock else fcntl.LOCK_UN)
+            os.lseek(fd, 0, os.SEEK_SET)  # msvcrt locks from the file position
+            msvcrt.locking(fd, msvcrt.LK_NBLCK if lock else msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, (fcntl.LOCK_EX | fcntl.LOCK_NB) if lock else fcntl.LOCK_UN)
     except OSError as exc:
         return not (lock and exc.errno in _CLAIM_HELD_ERRNOS)
     return True
@@ -844,14 +871,13 @@ def _index_lock_holder(git_dir: Path, root: Path | None) -> str:
     return f"a running git ({held})" if isinstance(held, _Holder) else "a running git"
 
 
-def _release_dead_index_lock(git_dir: Path, root: Path | None = None, *, any_git: bool = False) -> bool:
-    """Drop a killed git's ``index.lock`` (it refuses every git command) once its owner is PROVEN gone.
+def _release_dead_lock(lock: Path, root: Path | None = None, *, any_git: bool = False) -> bool:
+    """Drop a killed git's ``lock`` (``index.lock`` refuses every git command) once its owner is PROVEN gone.
 
     False while a live git may hold it, or when this platform cannot prove it dead: the caller then
     keeps the interrupted-pull marker, so the next launch tries again instead of a rollback being lost.
     ``any_git``: every git working in ``root`` keeps it, readers included (:func:`_held_open`).
     """
-    lock = git_dir / "index.lock"
     deadline = time.monotonic() + 5
     while lock.exists():
         held = None if sys.platform == "win32" else _held_open(lock, root, any_git=any_git)
@@ -1108,7 +1134,7 @@ def _judge_index_lock(fields: dict[str, str], marker: Path, root: Path, *,
     # a live `git commit` in the editor holds it with its fd closed, which only Linux can still see.
     known_foreign = bool(fields.get("foreign_lock", "").strip()) and \
         fields["foreign_lock"].strip() == _lock_identity(lock)
-    index_free = foreign_lock or (not known_foreign and _release_dead_index_lock(git_dir, root))
+    index_free = foreign_lock or (not known_foreign and _release_dead_lock(lock, root))
     return foreign_lock, known_foreign, index_free
 
 
@@ -1253,7 +1279,7 @@ def _redo_rollback_head(git, git_dir: Path, root: Path, pre: str, mode: str, *, 
     git that exited in this very process (``after_failure``) a lock is never ours to judge.
     """
     lock = git_dir / "index.lock"
-    if lock.exists() and (after_failure or not _release_dead_index_lock(git_dir, root)):
+    if lock.exists() and (after_failure or not _release_dead_lock(lock, root)):
         return f"{_index_lock_holder(git_dir, root)} may still hold .git/index.lock"
     if mode == "detach":
         moved = git("update-ref", "--no-deref", "HEAD", pre)
@@ -1318,6 +1344,16 @@ def relaunch_after_restore() -> None:
     argv = [sys.executable, *sys.orig_argv[1:]]
     sys.stdout.flush()
     sys.stderr.flush()
+    if sys.platform == "win32":
+        # os.execv on Windows spawns and exits, detaching the console's wait on us. The child must
+        # keep the launcher's job like the bootstrap relaunch does (see call_relaunched): imported from
+        # update_lock, which the recovery closure carries (RECOVERY_CLOSURE). A closure from a tree that
+        # predates the helper has none, and then a plain call is all that tree ever did.
+        try:
+            from hermes_cli.update_lock import call_relaunched
+        except ImportError:
+            sys.exit(subprocess.call(argv))  # windows-footgun: ok — interactive child keeps our console
+        sys.exit(call_relaunched(argv))
     os.execv(sys.executable, argv)
 
 
@@ -1370,8 +1406,14 @@ def recover_if_needed(project_root: Path | None = None, argv: list[str] | None =
     args = command_argv(sys.argv[1:] if argv is None else argv)
     if not explicit and args[:1] == ["pm"]:
         return False  # PM's command boundary owns the explicit repair.
-    from pm.environments import install_state_dir
+    from pm.environments import install_state_dir, named_install_state_dir, refuse_dependency_change
 
+    if named_install_state_dir() is not None:
+        # The install's markers are for a process of the install. This one could only build into the
+        # folder its launcher named, then clear or count against a marker it did not act on.
+        if explicit:
+            refuse_dependency_change()
+        return False
     missing_marker = install_state_dir(root) / ".repair-incomplete"
     marker_paths = (root / ".update-incomplete", root / ".lazy-refresh-incomplete", missing_marker)
     markers = [path for path in marker_paths if path.is_file()]

@@ -33,19 +33,11 @@ def _reset_registry():
 @pytest.fixture
 def cfg_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    from hermes_security import vault
-
-    monkeypatch.setattr(vault, "_SCRYPT_N", 1024)
-    vault.init_vault(tmp_path, "synthetic image edit password")
-    vault.unlock(tmp_path, "synthetic image edit password")
-    yield tmp_path
-    vault.clear_vault_cache()
+    return tmp_path
 
 
 def _write_cfg(home, cfg: dict):
-    from hermes_security import io as state_io
-
-    state_io.write_text(home / "config.yaml", yaml.safe_dump(cfg), purpose="config")
+    (home / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -121,6 +113,9 @@ class TestMandatoryKeysSurviveWhitelist:
 class TestFalRouting:
     def _patch_submit(self, monkeypatch, image_tool, capture: dict):
         class _Handler:
+            def iter_events(self_inner, **_):
+                return iter(())
+
             def get(self_inner):
                 return {"images": [{"url": "https://out/img.png", "width": 1, "height": 1}]}
 
@@ -173,6 +168,46 @@ class TestFalRouting:
         assert out["modality"] == "image"
         assert capture["endpoint"] == image_tool.FAL_MODELS["fal-ai/flux-2-pro"]["edit_endpoint"]
         assert upscale_called["hit"] is False
+
+    def test_local_paths_reach_fal_as_data_urls(self, cfg_home, monkeypatch, tmp_path):
+        """FAL only fetches URLs: on the local backend a host path is inlined through the guarded
+        resolver (a raw path failed with file_download_error), and secret files are refused."""
+        import base64
+
+        from PIL import Image
+
+        import tools.image_generation_tool as image_tool
+
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+        _write_cfg(cfg_home, {"image_gen": {"model": "fal-ai/flux-2-pro"}})
+        capture: dict = {}
+        self._patch_submit(monkeypatch, image_tool, capture)
+        Image.new("RGB", (8, 8), "red").save(tmp_path / "src.png")
+        out = json.loads(image_tool.image_generate_tool(prompt="tweak", image_url=str(tmp_path / "src.png")))
+        assert out["success"] is True
+        url = capture["arguments"]["image_urls"][0]
+        assert url.startswith("data:image/png;base64,")
+        assert base64.b64decode(url.split(",", 1)[1]) == (tmp_path / "src.png").read_bytes()
+
+        capture.clear()
+        (cfg_home / ".env").write_text("FAL_KEY=HOST-PRIVATE-KEY\n")
+        raw = image_tool.image_generate_tool(prompt="tweak", image_url=str(cfg_home / ".env"))
+        assert json.loads(raw)["success"] is False and not capture
+        assert "HOST-PRIVATE-KEY" not in raw
+
+    def test_oversized_sources_shrink_under_gateway_budget(self, monkeypatch, tmp_path):
+        """The managed gateway 413s bodies over ~4.5 MB, so inlined sources are downscaled to fit."""
+        import os
+
+        from PIL import Image
+
+        import tools.image_generation_tool as image_tool
+
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+        Image.frombytes("RGB", (1600, 1600), os.urandom(1600 * 1600 * 3)).save(tmp_path / "big.png")
+        urls = image_tool._inline_fal_sources([str(tmp_path / "big.png"), "https://x/ref.png"])
+        assert urls[1] == "https://x/ref.png"
+        assert urls[0].startswith("data:image/jpeg;base64,") and len(urls[0]) <= image_tool._FAL_INLINE_BUDGET
 
 
 # ---------------------------------------------------------------------------

@@ -51,6 +51,28 @@ def test_nvidia_cloud_base_url_applies_billing_origin_header(mock_openai):
     assert headers["X-BILLING-INVOKE-ORIGIN"] == "HermesAgent"
 
 
+@patch("agent.process_bootstrap.OpenAI")
+def test_opencode_go_applies_attribution_via_profile_fallback(mock_openai):
+    """OpenCode (Zen/Go) attributes traffic by header like OpenRouter does.
+    Without profile.default_headers the relay only sees the OpenAI SDK's
+    generic User-Agent and Hermes Agent traffic shows up unattributed."""
+    mock_openai.return_value = MagicMock()
+    agent = AIAgent(
+        api_key="test-key",
+        base_url="https://opencode.ai/zen/go/v1",
+        model="glm-5",
+        provider="opencode-go",
+        quiet_mode=True,
+        skip_context_files=True,
+        skip_memory=True,
+    )
+
+    agent._apply_client_headers_for_base_url("https://opencode.ai/zen/go/v1")
+
+    headers = agent._client_kwargs["default_headers"]
+    assert headers["HTTP-Referer"] == "https://hermes-agent.nousresearch.com"
+    assert headers["X-Title"] == "Hermes Agent"
+    assert headers["User-Agent"] == f"HermesAgent/{get_version_info().base_version}"
 
 
 @patch("agent.process_bootstrap.OpenAI")
@@ -116,7 +138,7 @@ def test_user_default_headers_override_sdk_user_agent(mock_openai):
     mock_openai.return_value = MagicMock()
     agent = AIAgent(
         api_key="test-key",
-        base_url="http://127.0.0.1:1/v1",
+        base_url="http://localhost:8080/v1",
         model="my-custom-model",
         provider="custom",
         quiet_mode=True,
@@ -129,7 +151,7 @@ def test_user_default_headers_override_sdk_user_agent(mock_openai):
     }), patch("hermes_cli.config.load_config_readonly", return_value={
         "model": {"default_headers": {"User-Agent": "curl/8.7.1", "X-Extra": "1"}},
     }):
-        agent._apply_client_headers_for_base_url("http://127.0.0.1:1/v1")
+        agent._apply_client_headers_for_base_url("http://localhost:8080/v1")
 
     headers = agent._client_kwargs["default_headers"]
     assert headers["User-Agent"] == "curl/8.7.1"

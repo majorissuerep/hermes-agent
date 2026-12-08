@@ -11,18 +11,19 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import re
 import sys
 import threading
+import uuid
 from collections import namedtuple
 from functools import partial
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
+from hermes_dir_acl import make_user_dir
 
-from tools.computer_use.backend import ActionResult, CaptureResult, ComputerUseBackend, UIElement, image_dimensions_from_bytes
-from tools.computer_use.private_media import (
-    NOT_NEEDED, Retained, capture_home, capture_scope, retain_element_tree, retain_screenshot,
-)
+from agent.image_eviction_policy import image_dimensions_from_bytes
+from tools.computer_use.backend import ActionResult, CaptureResult, ComputerUseBackend, UIElement
 
 logger = logging.getLogger(__name__)
 
@@ -79,12 +80,11 @@ def _input_target_mismatch(backend, requested_app: str) -> Optional[str]:
 # ── Backend selection — env-swappable for tests ─────────────────────────────
 # Per-Hermes-session cached backends (own cua-driver session, native target, refs, grant namespace).
 _backend_lock = threading.Lock()
-_backend: Optional[ComputerUseBackend] = None  # backward-compatible empty-session injection hook (older tests)
 _backends: dict[str, ComputerUseBackend] = {}
 _backend_call_locks: dict[str, threading.RLock] = {}
 _backend_permission_modes: dict[str, str] = {}
 _backend_displays: dict[str, str] = {}  # DISPLAY the cached backend was spawned against (Bot Desktop rebind)
-# Approval grants live in the shared store (``tools.approval``: session set + permanent allowlist), keyed by the
+# Approval grants live in the shared store (``approval.gate``: session set + permanent allowlist), keyed by the
 # gate's session key, so a computer_use "always" is one allowlist entry like any terminal pattern. Only the
 # once-per-session escalation warning is tracked here.
 _approval_lock = threading.Lock()
@@ -139,8 +139,8 @@ def _cua_permission_mode(session_id: str) -> str:
         from tools.computer_use.cua_backend import _cua_configured_permission_mode
         configured = _cua_configured_permission_mode()
     with contextlib.suppress(Exception):
-        from tools.approval import is_approval_bypass_active_for_session
-        from tools.approval_context import get_current_session_key
+        from approval.gate import is_approval_bypass_active_for_session
+        from approval.context import get_current_session_key
         if is_approval_bypass_active_for_session(session_id) or (
                 bool(key := get_current_session_key(default="")) and is_approval_bypass_active_for_session(key)):
             with _approval_lock:
@@ -160,25 +160,17 @@ def _new_backend(permission_mode: str) -> ComputerUseBackend:
     return get_active_provider().create_backend(permission_mode=permission_mode)
 
 def _install_backend(sid: str, backend: ComputerUseBackend, permission_mode: str) -> ComputerUseBackend:
-    """Record a backend in the session caches (the empty session also mirrors it onto the ``_backend`` hook).
-    Caller holds ``_backend_lock``."""
-    global _backend
+    """Record a backend in the session caches. Caller holds ``_backend_lock``."""
     from tools.computer_use.cua_backend import desktop_identity
     _backends[sid], _backend_permission_modes[sid] = backend, permission_mode
     _backend_displays[sid] = desktop_identity()
     _backend_call_locks[sid] = threading.RLock()
-    _backend = backend if sid == "" else _backend
     return backend
 
 def _detach_locked(sid: str) -> tuple[Optional[ComputerUseBackend], Optional[threading.RLock]]:
-    """Remove one session's cache entries, plus the ``_backend`` injection hook when it aliases the empty session
-    (older callers/tests may populate only the hook). Caller holds ``_backend_lock``."""
-    global _backend
+    """Remove one session's cache entries. Caller holds ``_backend_lock``."""
     _backend_permission_modes.pop(sid, None), _backend_displays.pop(sid, None)
     backend, call_lock = _backends.pop(sid, None), _backend_call_locks.pop(sid, None)
-    if sid == "":
-        backend = _backend if backend is None else backend
-        _backend = None if _backend is backend else _backend
     return backend, call_lock
 
 def _stop_backend(backend: ComputerUseBackend, call_lock: Optional[threading.RLock], on_error: Callable[[Exception], None]) -> None:
@@ -205,8 +197,6 @@ def _get_backend(session_id: str = "") -> ComputerUseBackend:
         with _backend_lock:
             # Mode resolved under the cache lock; YOLO mutation never holds the approval lock while releasing it.
             permission_mode = _cua_permission_mode(bare_sid)  # approval state is keyed by the Hermes session id
-            if sid == "" and _backend is not None and sid not in _backends:
-                _install_backend(sid, _backend, permission_mode)  # fold the injection hook into the cache
             if (cached := _backends.get(sid)) is None:
                 backend = _new_backend(permission_mode)
                 backend.start()  # under the cache lock: one backend per session; a concurrent toggle releases it
@@ -221,7 +211,7 @@ def _get_backend(session_id: str = "") -> ComputerUseBackend:
         _stop_backend(cached, stale_lock, lambda e: None)
 
 @contextlib.contextmanager
-def _backend_for_call(session_id: str = "") -> Iterator[ComputerUseBackend]:
+def _backend_for_call(session_id: str = "") -> Generator[ComputerUseBackend, None, None]:
     """Hold a live backend through dispatch, retrying admission but never an action.
 
     A display/mode change or release can retire a backend before lock lookup or
@@ -254,7 +244,7 @@ def _backend_for_call(session_id: str = "") -> Iterator[ComputerUseBackend]:
 def release_computer_use_session(session_id: str) -> bool:
     """Release one session-owned backend (lifecycle seam for hosts/plugins); idempotent, True iff one was released.
     Cache entries are removed BEFORE stopping so new lookups cannot retain the stale target/ref namespace. Approval
-    grants are not touched here: they live in the shared store and die with ``tools.approval.clear_session``."""
+    grants are not touched here: they live in the shared store and die with ``approval.gate.clear_session``."""
     sid = _scoped_sid(session_id)
     _reset_screenshot_dedup(sid)  # the next capture of a re-created session must deliver pixels
     with _backend_lock:
@@ -262,7 +252,7 @@ def release_computer_use_session(session_id: str) -> bool:
     if backend is None:
         return False
     _stop_backend(backend, call_lock,
-                  lambda e: logger.debug("computer_use backend release failed for session %s", sid, exc_info=True))
+                  lambda e: logger.debug("computer_use backend release failed for session %s", sid, exc_info=e))
     return True
 
 @atexit.register
@@ -275,46 +265,15 @@ def _shutdown_backend_atexit() -> None:
     the Hermes process that spawned it (#28152 item 3). #69903 kept the orphan from burning a core by
     disabling the cursor overlay; the process itself still lingered.
     """
-    global _backend
     with _backend_lock:
         unique = {id(b): (b, _backend_call_locks.get(sid)) for sid, b in _backends.items()}
-        if _backend is not None:
-            unique.setdefault(id(_backend), (_backend, _backend_call_locks.get("")))
-        _backend = None
         _backends.clear(), _backend_call_locks.clear(), _backend_permission_modes.clear(), _backend_displays.clear()
     with _approval_lock:
         _escalation_warned.clear()
     for backend, call_lock in unique.values():
         _stop_backend(backend, call_lock, lambda e: logger.debug("cua-driver atexit teardown failed: %s", e))
 
-def reset_backend_for_tests() -> None:  # pragma: no cover — tear down the cached backend and per-session state
-    _shutdown_backend_atexit()
-    _reset_screenshot_dedup()
-
-def _noop_stub(name: str, *params: str, result: Any = None):
-    # Recording stub: positional args are folded in under *params* (declared params default to None). ``result`` may
-    # be a factory of the recorded kwargs; None -> a trivial ok ActionResult.
-    def method(self, *pos, **kw):
-        self.calls.append((name, call := {**dict.fromkeys(params), **dict(zip(params, pos)), **kw}))
-        return result(call) if callable(result) else ActionResult(ok=True, action=name) if result is None else result
-    return method
-
-class _NoopBackend(ComputerUseBackend):  # pragma: no cover
-    """Test stub (tests patch ``_new_backend`` to return it). Records ``(name, kwargs)`` calls; returns trivial results."""
-
-    def __init__(self) -> None: self.calls: list[tuple[str, dict[str, Any]]] = []
-    start = stop = lambda self: None
-    def is_available(self) -> bool: return True
-
-    capture = _noop_stub("capture", "mode", "app", "pid", "window_id", result=lambda kw: CaptureResult(
-        mode=kw["mode"] or "som", width=1024, height=768, png_b64=None, elements=[], app=kw["app"] or "", window_title=""))
-    click, drag, scroll = _noop_stub("click"), _noop_stub("drag"), _noop_stub("scroll")
-    type_text, key, set_value = _noop_stub("type", "text"), _noop_stub("key", "keys"), _noop_stub("set_value", "value", "element")
-    list_apps, list_windows = _noop_stub("list_apps", result=[]), _noop_stub("list_windows", result=[])
-    focus_app = _noop_stub("focus_app", "app", "raise_window")
-
 # ── Dispatch ────────────────────────────────────────────────────────────────
-@capture_scope()
 def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
     """Main entry point (tools.registry): a JSON string (text-only) or a dict marked `_multimodal`. Order: hard
     blocks (_reject_unsafe) -> approval scopes (destructive action, then 'bring_to_front' — persistent focus is a
@@ -323,6 +282,16 @@ def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
     if not action:
         return json.dumps({"error": "missing `action`"})
     session_id = str(kwargs.get("session_id") or "")  # approval-state / daemon-mode isolation key
+    # Bot Desktop lease: while a human drives the screen every action, capture included, is refused.
+    from bots.desktop import lease as _bd_lease
+    from bots.desktop.runtime import ensure_started_for_tool as _bd_ensure_started
+    def _refused(e: Exception) -> str:
+        return json.dumps({"ok": False, "action": action, "code": "human_has_control", "error": str(e)})
+    try:
+        admitted = _bd_lease.assert_agent_may_act()
+    except _bd_lease.HumanHasControl as e:
+        return _refused(e)
+    _bd_ensure_started()  # headless gateway: bring the profile's screen up before the backend probes DISPLAY
     if (err := _reject_unsafe(action, args)) is not None:
         return err
     scopes = ([action] if action in _ACTIONS and _ACTIONS[action].destructive else []) + (
@@ -343,18 +312,39 @@ def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
         return json.dumps({"error": f"computer_use backend unavailable: {e}", **hint})
     try:
         with call:
-            return _dispatch(backend, action, args, session_id=session_id or None)
+            # Re-check under the dispatch lock: approval, backend start-up and lock waits above can take
+            # seconds, and a human may have taken over meanwhile. A result produced after such a flip is
+            # discarded too — it may picture what they typed.
+            try:
+                _bd_lease.assert_agent_may_act()
+            except _bd_lease.HumanHasControl as e:
+                return _refused(e)
+
+            def _fence() -> None:
+                # Any lease transition since admission voids the frame — including a full take-over /
+                # hand-back cycle that already finished: it still belongs to the human's turn. Capture
+                # paths call this BEFORE the frame is persisted, spilled or sent to auxiliary vision.
+                if _bd_lease.get().epoch != admitted.epoch:
+                    raise _bd_lease.HumanHasControl(
+                        "A human took over this desktop while the action ran; its result was discarded. "
+                        "Tell the user what you need and re-capture once they hand back.")
+            _fence()  # input actions never receive fence=; refuse before the device op starts
+            result = _dispatch(backend, action, args, fence=_fence, session_id=session_id or None)
+            _fence()
+            return result
+    except _bd_lease.HumanHasControl as e:
+        return _refused(e)
     except Exception as e:
         logger.exception("computer_use %s failed", action)
         return json.dumps({"error": f"{action} failed: {e}"})
 
 def _request_approval(action: str, args: dict[str, Any]) -> Optional[str]:
     """None if approved, else a JSON error string. The decision (yolo bypass, session/permanent grants, CLI prompt,
-    gateway pending, cron/unattended policy, fail-closed with nobody to ask) is ``tools.approval``'s shared gate,
+    gateway pending, cron/unattended policy, fail-closed with nobody to ask) is ``approval.gate``'s shared gate,
     so a computer_use grant is one store entry like any terminal pattern. Scope key ``cua:<action>:<mode>``:
     foreground delivery is a visible focus change, so a background ``session`` grant must NOT cover it (#67052).
     """
-    from tools.approval import _run_approval_gate
+    from approval.gate import _run_approval_gate
 
     mode = "foreground" if args.get("delivery_mode") == "foreground" else "background"
     description = f"Allow computer_use to perform `{action}`?"
@@ -405,11 +395,12 @@ def _do_scroll(backend, action, args, **delivery):
     return backend.scroll(direction=args.get("direction", "down"), amount=int(args.get("amount", 3)),
                           element=args.get("element"), **_scroll_xy(args), modifiers=args.get("modifiers"), **delivery)
 
-def _do_capture(backend, action, args, session_id=None, **_):
+def _do_capture(backend, action, args, fence=lambda: None, session_id=None, **_):
     if (mode := str(args.get("mode", "som"))) not in {"som", "vision", "ax"}:
         return json.dumps({"error": f"bad mode {mode!r}; use som|vision|ax"})
     # pid/window_id forwarded only when given so older backends keep their defaults.
     cap = backend.capture(mode=mode, app=args.get("app"), **{k: args[k] for k in ("pid", "window_id") if args.get(k) is not None})
+    fence()
     return _capture_response(cap, session_id=session_id)
 
 def _do_listing(backend, action, args, key, **_):
@@ -460,9 +451,11 @@ _ACTION_SUGGESTIONS = {
     "input_text": "type", "screenshot": "capture", "get_window_state": "capture", "left_click": "click", "mouse_click": "click",
 }
 
-def _dispatch(backend: ComputerUseBackend, action: str, args: dict[str, Any],
+def _dispatch(backend: ComputerUseBackend, action: str, args: dict[str, Any], fence: Callable[[], None] = lambda: None,
               session_id: Optional[str] = None) -> Any:
-    """Dispatch a native action after approval and target validation."""
+    """``fence`` raises when the screen lease moved since admission; capture paths call it as soon as the
+    frame is in hand, before anything derived from it leaves the process (including the screenshot dedup
+    cache keyed by ``session_id``)."""
     spec = _ACTIONS.get(action)
     if spec is None:
         return json.dumps({"error": f"unknown action {action!r}" + (f" — did you mean {hint!r}? See the action enum in the tool schema."
@@ -479,8 +472,8 @@ def _dispatch(backend: ComputerUseBackend, action: str, args: dict[str, Any],
     # handlers forward their kwargs to the backend verbatim, so the lease fence and the dedup session key ride
     # only on read handlers (delivery kwargs would leak into backend input calls, and vice versa).
     res = spec.handler(backend, action, args, **(dict(delivery_mode=args.get("delivery_mode"), bring_to_front=bool(args.get("bring_to_front")))
-                                                 if spec.input else dict(session_id=session_id)))
-    return res if isinstance(res, (str, dict)) else _maybe_follow_capture(backend, res, bool(args.get("capture_after")),
+                                                 if spec.input else dict(fence=fence, session_id=session_id)))
+    return res if isinstance(res, (str, dict)) else _maybe_follow_capture(backend, res, bool(args.get("capture_after")), fence,
                                                                          session_id=session_id)
 
 # ── Response shaping ────────────────────────────────────────────────────────
@@ -549,6 +542,8 @@ _MIN_PROVIDER_IMAGE_DIMENSION = 8
 # Some AX trees (Discord/Slack via UIA, Electron chat clients) expose ENTIRE message bodies as labels; uncapped
 # they blew the tool-result budget and leaked private chat text. Labels identify a control, not text extraction.
 _MAX_ELEMENT_LABEL_CHARS = 120
+# Bounded cache trails: every dense capture can spill, and CLI-only sessions never run the gateway's media cleanup.
+_MAX_SPILL_FILES = _MAX_CAPTURE_FILES = 20
 
 def _capture_image_format(cap: CaptureResult) -> tuple[str, str]:
     # (MIME, file extension): cua-driver's explicit MIME type, else sniff the base64 prefix (JPEG starts with /9j/,
@@ -596,8 +591,6 @@ def _bounds_hints(elements: list[UIElement], image_width: int, image_height: int
             "space — derive click points from element bounds, or scale screenshot positions up accordingly")
     return round(max(max_x / image_width, max_y / image_height), 2), note
 
-_bounds_scale = lambda elements, image_width, image_height: _bounds_hints(elements, image_width, image_height)[0]
-_bounds_space_note = lambda elements, image_width, image_height: _bounds_hints(elements, image_width, image_height)[1]
 
 def _capture_view(cap: CaptureResult, max_elements: int) -> SimpleNamespace:
     """One capture's derived facts, computed once for every response branch: ``visible`` is the capped element list,
@@ -614,14 +607,11 @@ def _capture_view(cap: CaptureResult, max_elements: int) -> SimpleNamespace:
     # The driver's own AX walk may have stopped at the ``max_elements`` the backend sent: then the spill file is
     # NOT the full tree, and the hint must not promise one.
     ax_capped = len(cap.elements) >= cap.ax_max_elements > 0
-    home = capture_home()
-    tree = _spill_elements_to_file(cap, home) if lost_detail else NOT_NEEDED
-    shot = _persist_capture_image(cap, home) if has_image else NOT_NEEDED
     return SimpleNamespace(cap=cap, visible=visible, total=len(cap.elements), width=width, height=height,
                            truncated=len(cap.elements) - len(visible), bounds_scale=scale, bounds_note=note,
                            ax_capped=cap.ax_max_elements if ax_capped else 0,
-                           elements_file=tree.path, elements_unavailable=tree.unavailable,
-                           screenshot_path=shot.path, screenshot_unavailable=shot.unavailable,
+                           elements_file=_spill_elements_to_file(cap) if lost_detail else None,
+                           screenshot_path=_persist_capture_image(cap) if has_image else None,
                            dims_omitted=dims if too_small else None, has_image=has_image)
 
 def _capture_summary_lines(v: SimpleNamespace) -> list[str]:
@@ -630,15 +620,11 @@ def _capture_summary_lines(v: SimpleNamespace) -> list[str]:
     notes = (
         v.bounds_note and v.bounds_note + (f"; estimated scale ~{v.bounds_scale}x (screenshot position x "
                                            f"{v.bounds_scale} ≈ native coordinate)" if v.bounds_scale else ""),
-        v.screenshot_path and f"shareable screenshot saved to {v.screenshot_path} (encrypted; reopen with vision_analyze)",
-        v.screenshot_unavailable and (f"screenshot not retained ({v.screenshot_unavailable}); "
-                                      "it exists only in this response"),
+        v.screenshot_path and f"shareable screenshot saved to {v.screenshot_path}",
         v.cap.note,
         v.elements_file and (f"{'' if v.ax_capped else 'full '}element tree with untruncated labels "
-                             f"saved to {v.elements_file} (encrypted) — read_file/search_files it if you need dropped label "
+                             f"saved to {v.elements_file} — read_file/search_files it if you need dropped label "
                              "text or elements beyond the cap"),
-        v.elements_unavailable and (f"full element tree not retained ({v.elements_unavailable}); only the "
-                                    "capped list below is available"),
         v.ax_capped and (f"accessibility walk capped at {v.ax_capped} elements; pass app= to narrow"),
     )
     return [
@@ -659,8 +645,7 @@ def _text_capture_payload(v: SimpleNamespace, summary: str, extra: Optional[dict
         "elements": [_element_to_dict(e) for e in v.visible], "total_elements": v.total, "summary": summary,
         **(extra or {}),
         **_present(truncated_elements=v.truncated, elements_file=v.elements_file, screenshot_path=v.screenshot_path,
-                   bounds_scale=v.bounds_scale, screenshot_unavailable=v.screenshot_unavailable,
-                   elements_file_unavailable=v.elements_unavailable),
+                   bounds_scale=v.bounds_scale),
     })
 
 def _capture_digest(cap: CaptureResult) -> str:
@@ -690,9 +675,7 @@ def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEME
                             {"type": "image_url", "image_url": {"url": f"data:{_capture_image_format(cap)[0]};base64,{cap.png_b64}"}}],
                 "text_summary": summary,
                 "meta": {"mode": cap.mode, "width": v.width, "height": v.height, "elements": v.total, "png_bytes": cap.png_bytes_len,
-                         **_present(screenshot_path=v.screenshot_path, elements_file=v.elements_file, bounds_scale=v.bounds_scale,
-                                    screenshot_unavailable=v.screenshot_unavailable,
-                                    elements_file_unavailable=v.elements_unavailable)},
+                         **_present(screenshot_path=v.screenshot_path, elements_file=v.elements_file, bounds_scale=v.bounds_scale)},
             }
         # Decide whether to hand the screenshot to the auxiliary.vision pipeline (text-only result) or keep
         # the multimodal envelope (main model handles vision natively). Issue #24015: previously the
@@ -700,8 +683,7 @@ def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEME
         # at the provider boundary even when auxiliary.vision was explicitly configured to handle this.
         routed = _route_capture_through_aux_vision(
             cap, summary, visible_elements=v.visible, truncated_elements=v.truncated,
-            elements_file=v.elements_file, screenshot_path=v.screenshot_path,
-            screenshot_unavailable=v.screenshot_unavailable, elements_unavailable=v.elements_unavailable)
+            elements_file=v.elements_file, screenshot_path=v.screenshot_path)
         if routed is not None:
             return routed
         # Aux routing requested but failed (vision node down, empty analysis...): the multimodal envelope could
@@ -710,13 +692,12 @@ def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEME
                      "omitted. Element-index actions still work — drive via the element list above.)")
         extra = {"vision_unavailable": True}
     if v.truncated:  # text paths carry the `elements` array, so the truncation note applies
-        lines.append(f"  (response truncated to {len(v.visible)} of {v.total} elements; "
-                     + ("the full tree is in elements_file — read_file/search_files it, or " if v.elements_file else "")
-                     + "pass app= to narrow scope)")
+        lines.append(f"  (response truncated to {len(v.visible)} of {v.total} elements; the full tree is in "
+                     "elements_file — read_file/search_files it, or pass app= to narrow scope)")
     return _text_capture_payload(v, "\n".join(lines), extra)
 
 def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_capture: bool,
-                          session_id: Optional[str] = None) -> Any:
+                          fence: Callable[[], None] = lambda: None, session_id: Optional[str] = None) -> Any:
     # No follow-up capture after a failed action: a normal-looking screenshot would suggest success.
     if not do_capture or not res.ok:
         return _text_response(res)
@@ -729,6 +710,7 @@ def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_cap
     except Exception as e:
         logger.warning("follow-up capture failed: %s", e)
         return _text_response(res)
+    fence()  # a frame taken after a takeover never reaches the dedup cache nor the model
     resp, payload = _capture_response(cap, session_id=session_id), _action_payload(res)
     if isinstance(resp, dict) and resp.get("_multimodal"):
         # Keep the evidence/verdict contract visible alongside the image — it governs whether input may repeat.
@@ -737,25 +719,108 @@ def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_cap
         return resp
     return json.dumps({**json.loads(resp), **payload})  # text capture: merge the action payload in
 
-# ── Retained copies (encrypted screenshot, full element tree) ───────────────
-# A capture is as sensitive as the screen it came from: both copies are this profile's encrypted media artifacts
-# (tools.computer_use.private_media), never a plaintext cache. An unavailable vault keeps the in-memory evidence
-# and the response says the copy was not retained; control never breaks on it.
+# ── Cache files (screenshots, element spills, vision temps) ─────────────────
+def _secure_dir_policy(cache_dir) -> None:
+    """Create/reconcile a Hermes media-cache dir owner-only (0700), except managed.
 
-def _persist_capture_image(cap: CaptureResult, home) -> Retained:
-    """Encrypted original capture under the owning ``home`` so vision_analyze / attachment surfaces can reopen it."""
+    A capture is as sensitive as the screen it came from — an open password
+    manager, a private chat, a bank tab. The umask-derived 0755 these dirs
+    used to get made every local account able to list (and read) those
+    frames whenever ``HERMES_HOME`` itself is traversable, which is exactly
+    what the documented ``HERMES_HOME_MODE=0701`` web-server escape hatch
+    arranges. Delegates to the same house policy as every Hermes secret dir —
+    ``hermes_cli.config._secure_dir`` — with the mode passed to ``mkdir`` so
+    there is no window between mkdir and chmod; managed/NixOS installs keep
+    their group-share design (the mode is left to the configured umask/setgid
+    because these lazily-created dirs are not covered by the module's
+    ``systemd.tmpfiles`` rules). Best-effort; never breaks a capture.
+    """
     try:
-        data = base64.b64decode(cap.png_b64, validate=False)
-    except ValueError as exc:
-        return Retained(unavailable=f"undecodable capture: {exc}")
-    return retain_screenshot(home, data, _capture_image_format(cap)[1])
+        managed = False
+        try:
+            from hermes_cli.config import is_managed
 
-def _spill_elements_to_file(cap: CaptureResult, home) -> Retained:
-    """FULL element tree (untruncated labels), encrypted under the owning ``home`` — read_file's escape hatch."""
+            managed = bool(is_managed())
+        except Exception:  # pragma: no cover - defensive
+            pass
+        if managed:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            return
+        make_user_dir(cache_dir, parents=True, exist_ok=True, mode=0o700)
+        try:
+            from hermes_cli.config import _secure_dir
+
+            _secure_dir(cache_dir)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("computer_use: cache dir chmod skipped: %s", exc)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("computer_use: cache dir creation failed for %s: %s", cache_dir, exc)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _write_private_bytes(path, data: bytes) -> None:
+    """Write ``data`` to ``path`` with owner-only (0600) permissions.
+
+    ``Path.write_bytes`` would land 0644 under a default umask. POSIX mode
+    bits are advisory on Windows (``os.chmod`` there only toggles the
+    read-only flag), so this is a best-effort narrowing that falls back to a
+    plain write rather than failing the capture.
+    """
+    import os as _os_priv
+
+    flags = _os_priv.O_WRONLY | _os_priv.O_CREAT | _os_priv.O_TRUNC
+    try:
+        fd = _os_priv.open(str(path), flags, 0o600)
+    except OSError:
+        path.write_bytes(data)
+        return
+    with _os_priv.fdopen(fd, "wb") as handle:
+        handle.write(data)
+
+
+def _cache_file(subdir: str, legacy: str, name: str, pattern: str = "", cap: int = 0):
+    """Path for a new file under ``$HERMES_HOME/<subdir>`` (dir created owner-only, per #77579).
+    With ``pattern``/``cap``, first unlinks the oldest matching files so at most ``cap - 1`` remain
+    (best-effort)."""
+    from hermes_constants import get_hermes_dir  # lazy so tests can patch get_hermes_dir
+    cache_dir = get_hermes_dir(subdir, legacy)
+    _secure_dir_policy(cache_dir)
+    with contextlib.suppress(Exception):
+        files = sorted(cache_dir.glob(pattern), key=lambda p: p.stat().st_mtime) if pattern else []
+        for stale in files[: max(0, len(files) - (cap - 1))]:
+            stale.unlink(missing_ok=True)
+    return cache_dir / name
+
+def _write_cache_file(what: str, subdir: str, legacy: str, name: str, pattern: str, cap: int,
+                      write: Callable[[Any], None]) -> Optional[str]:
+    """Bounded cache write via ``write(path)``; the path, or None on any failure — an unwritable cache must never
+    break control (a capture keeps working without its spill/screenshot copy)."""
+    try:
+        write(path := _cache_file(subdir, legacy, name, pattern, cap))
+        return str(path)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("computer_use: %s failed: %s", what, exc)
+        return None
+
+def _persist_capture_image(cap: CaptureResult) -> Optional[str]:
+    """Copy of the capture in Hermes' media cache so attachment surfaces can deliver it (None without an image)."""
+    png_b64 = cap.png_b64
+    if not png_b64:
+        return None
+    return _write_cache_file(
+        "screenshot persistence", "cache/images", "image_cache", f"computer_use_{uuid.uuid4().hex}{_capture_image_format(cap)[1]}",
+        "computer_use_*.*", _MAX_CAPTURE_FILES,
+        lambda p: _write_private_bytes(p, base64.b64decode(png_b64, validate=False)),
+    )
+
+def _spill_elements_to_file(cap: CaptureResult) -> Optional[str]:
+    """FULL element tree (untruncated labels) in a cache file — the read_file/search_files escape hatch for capped text."""
     payload = {"app": cap.app, "window_title": cap.window_title, "total_elements": len(cap.elements),
                "elements": [{"index": e.index, "role": e.role, "label": e.label, "bounds": list(e.bounds), "app": e.app}
                             for e in cap.elements]}
-    return retain_element_tree(home, json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8"))
+    return _write_cache_file("element spill", "cache/computer_use", "computer_use_cache", f"elements_{uuid.uuid4().hex}.json",
+                             "elements_*.json", _MAX_SPILL_FILES,
+                             lambda p: p.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8"))
 
 # ── auxiliary.vision routing for captured screenshots ───────────────────────
 _MAX_VISION_DIM = 1456  # longest image side handed to the aux vision model: full-resolution desktop captures tokenize heavily
@@ -817,25 +882,24 @@ _VISION_PROMPT = ("Describe what is visible in this desktop application screensh
 
 def _route_capture_through_aux_vision(cap: CaptureResult, summary: str, *, visible_elements: Optional[list[UIElement]] = None,
                                       truncated_elements: int = 0, elements_file: Optional[str] = None,
-                                      screenshot_path: Optional[str] = None, screenshot_unavailable: Optional[str] = None,
-                                      elements_unavailable: Optional[str] = None) -> Optional[str]:
-    """Pre-analyse the capture via ``vision_analyze_tool`` and merge the description with the AX/SOM summary into
-    one text payload. The pixels travel as an in-memory ``data:`` URL — no staged copy on disk. JSON, or None on
-    any failure."""
+                                      screenshot_path: Optional[str] = None) -> Optional[str]:
+    """Pre-analyse the capture via ``vision_analyze_tool`` (temp file under ``$HERMES_HOME/cache/vision/``) and merge
+    the description with the AX/SOM summary into one text payload. JSON, or None on any failure."""
     if not cap.png_b64:
         return None
-    problem = "aux-vision import failed"
+    problem, temp_image_path = "aux-vision import failed", None
     try:
-        from model_tools import _run_async
+        from tools.context import run_async  # health: allow PLC0415 -- this module must import on a host without fcntl, and tools.context imports utils
         from tools.vision_tools import vision_analyze_tool
         problem = "failed to decode capture base64"
         raw = base64.b64decode(cap.png_b64, validate=False)
         problem = None  # from here on failures are loud (warning)
-        mime, ext = _capture_image_format(cap)
+        ext = _capture_image_format(cap)[1]
+        temp_image_path = _cache_file("cache/vision", "temp_vision_images", f"computer_use_{uuid.uuid4().hex}{ext}")
         raw, scale_note = _shrink_capture_for_vision(raw, ext)
+        _write_private_bytes(temp_image_path, raw)
         prompt = _VISION_PROMPT + summary + (f"\n\nNote: {scale_note}" if scale_note else "")
-        data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
-        result_json = _run_async(vision_analyze_tool(data_url, prompt))
+        result_json = run_async(vision_analyze_tool(str(temp_image_path), prompt))
     except Exception as exc:
         if problem:
             logger.debug("computer_use: %s: %s", problem, exc)
@@ -843,6 +907,10 @@ def _route_capture_through_aux_vision(cap: CaptureResult, summary: str, *, visib
             logger.warning("computer_use: auxiliary.vision pre-analysis failed (%s); "
                            "returning to caller without aux analysis", exc)
         return None
+    finally:
+        if temp_image_path is not None:
+            with contextlib.suppress(Exception):
+                os.unlink(str(temp_image_path))
     # The ``analysis`` field of vision_analyze_tool's JSON result; raw text when it isn't JSON; empty -> no merge.
     analysis_text = result_json.strip() if isinstance(result_json, str) else ""
     with contextlib.suppress(TypeError, json.JSONDecodeError):
@@ -854,8 +922,7 @@ def _route_capture_through_aux_vision(cap: CaptureResult, summary: str, *, visib
     # exactly for non-vision main models. Dimensions are the backend's on this branch.
     view = SimpleNamespace(cap=cap, visible=cap.elements if visible_elements is None else visible_elements,
                            total=len(cap.elements), width=cap.width, height=cap.height, truncated=truncated_elements,
-                           elements_file=elements_file, screenshot_path=screenshot_path, bounds_scale=None,
-                           screenshot_unavailable=screenshot_unavailable, elements_unavailable=elements_unavailable)
+                           elements_file=elements_file, screenshot_path=screenshot_path, bounds_scale=None)
     return _text_capture_payload(view, summary, {"vision_analysis": analysis_text,
                                                  "vision_analysis_routed_via": "auxiliary.vision"})
 
@@ -868,7 +935,3 @@ def check_computer_use_requirements() -> bool:
         return get_active_provider().is_available()
     except LookupError:
         return True
-
-def get_computer_use_schema() -> dict[str, Any]:
-    from tools.computer_use.schema import COMPUTER_USE_SCHEMA
-    return COMPUTER_USE_SCHEMA

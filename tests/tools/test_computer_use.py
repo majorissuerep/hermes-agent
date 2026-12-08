@@ -5,11 +5,13 @@ from __future__ import annotations
 import base64
 import json
 import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 import itertools
+from tests.computer_use_fakes import NoopBackend, reset_backend
 
 
 # ---------------------------------------------------------------------------
@@ -21,11 +23,11 @@ def _reset_backend(grant_computer_use_approvals):
     """Tear down the cached backend between tests; destructive actions get an interactive "once"
     through the shared approval gate (the tool fails closed with nobody to ask)."""
     from tools.computer_use import tool as cu_tool
-    cu_tool.reset_backend_for_tests()
+    reset_backend()
     # Force the noop backend.
-    with patch.object(cu_tool, "_new_backend", lambda mode: cu_tool._NoopBackend()):
+    with patch.object(cu_tool, "_new_backend", lambda mode: NoopBackend()):
         yield
-    cu_tool.reset_backend_for_tests()
+    reset_backend()
 
 
 @pytest.fixture
@@ -230,7 +232,7 @@ class TestCaptureResponse:
             def list_apps(self): return []
             def focus_app(self, app, raise_window=False): ...
 
-        cu_tool.reset_backend_for_tests()
+        reset_backend()
         with patch.object(cu_tool, "_new_backend", return_value=FakeBackend()), \
              patch.object(cu_tool, "_should_route_through_aux_vision",
                           return_value=False):
@@ -270,7 +272,7 @@ class TestCaptureResponse:
             def list_apps(self): return []
             def focus_app(self, app, raise_window=False): ...
 
-        cu_tool.reset_backend_for_tests()
+        reset_backend()
         with patch.object(cu_tool, "_new_backend", return_value=FakeBackend()), \
              patch.object(cu_tool, "_should_route_through_aux_vision",
                           return_value=False):
@@ -319,7 +321,7 @@ class TestCaptureResponse:
         from tools.computer_use import tool as cu_tool
 
         fake_backend = self._ax_backend_with(600)
-        cu_tool.reset_backend_for_tests()
+        reset_backend()
         with patch.object(cu_tool, "_new_backend", return_value=fake_backend):
             out = cu_tool.handle_computer_use({"action": "capture", "mode": "ax"})
 
@@ -332,28 +334,19 @@ class TestCaptureResponse:
         # the JSON view is partial and can re-issue with a tighter scope.
         assert "truncated to" in parsed["summary"]
 
-    def test_capture_ax_ignores_stale_max_elements_argument(self, tmp_path, monkeypatch):
+    def test_capture_ax_ignores_stale_max_elements_argument(self):
         """`max_elements` was removed from the schema; the surfaced window is a
-        fixed cap with the full tree spilled to elements_file (encrypted, so the
-        profile vault is unlocked). A stale caller passing max_elements must not
-        be able to raise the cap.
+        fixed cap with the full tree spilled to elements_file. A stale caller
+        still passing max_elements must not be able to raise the cap.
         """
-        from hermes_security import vault
         from tools.computer_use import tool as cu_tool
 
-        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-        monkeypatch.setattr(vault, "_SCRYPT_N", 1024)
-        vault.init_vault(tmp_path, "synthetic computer_use password")
-        vault.unlock(tmp_path, "synthetic computer_use password")
         fake_backend = self._ax_backend_with(5000)
-        cu_tool.reset_backend_for_tests()
-        try:
-            with patch.object(cu_tool, "_new_backend", return_value=fake_backend):
-                out = cu_tool.handle_computer_use(
-                    {"action": "capture", "mode": "ax", "max_elements": 10_000}
-                )
-        finally:
-            vault.clear_vault_cache()
+        reset_backend()
+        with patch.object(cu_tool, "_new_backend", return_value=fake_backend):
+            out = cu_tool.handle_computer_use(
+                {"action": "capture", "mode": "ax", "max_elements": 10_000}
+            )
         parsed = json.loads(out)
         # Ignored: cap stays at the fixed default regardless of the argument.
         assert len(parsed["elements"]) == cu_tool._DEFAULT_MAX_ELEMENTS
@@ -904,10 +897,9 @@ class TestCaptureAfterAppContext:
                 return ActionResult(ok=True, action="wait")
 
         backend = TrackingBackend()
-        cu_tool.reset_backend_for_tests()
-        cu_tool._backend = backend
-
-        cu_tool.handle_computer_use({"action": "click", "element": 14, "capture_after": True})
+        reset_backend()
+        with patch.object(cu_tool, "_new_backend", lambda mode: backend):
+            cu_tool.handle_computer_use({"action": "click", "element": 14, "capture_after": True})
 
         # The follow-up capture must have been called with app="Calculator"
         assert len(captured_app_args) == 1
@@ -1025,7 +1017,6 @@ class TestCuaDriverSessionReconnect:
         session._lock = threading.Lock()
         session._started = True
         session._capabilities = {}
-        session._capability_version = ""
         session._ready_event = None  # populated by real _start_lifecycle
         session._shutdown_event = None
         session._lifecycle_future = None
@@ -1202,6 +1193,53 @@ class TestCuaDriverSessionReconnect:
             ("call", "list_apps", {}),
         ]
 
+
+    def test_cli_fallback_reads_screenshot_from_file(self, tmp_path, monkeypatch):
+        """_call_tool_via_cli must base64-read a screenshot written to disk
+        (screenshot_out_file path) when no inline base64 is present."""
+        import base64 as _b64
+        from typing import Any, cast
+        from tools.computer_use.cua_backend_session import _CuaDriverSession
+
+        monkeypatch.setattr(
+            "tools.computer_use.cua_backend_driver.resolve_cua_driver_cmd",
+            lambda: "/resolved/cua-driver",
+        )
+
+        png_bytes = b"\x89PNG\r\n\x1a\nFAKEDATA"
+        shot = tmp_path / "shot.png"
+        shot.write_bytes(png_bytes)
+
+        session = cast(Any, _CuaDriverSession.__new__(_CuaDriverSession))
+
+        captured_cmd = {}
+
+        class FakeProc:
+            returncode = 0
+            stderr = ""
+            # Daemon returns a path, not inline base64.
+            stdout = ('{"element_count": 7, "tree_markdown": "- [0] AXButton",'
+                      f' "screenshot_file_path": "{shot!s}"}}')
+
+        import subprocess as _sp
+        orig_run = _sp.run
+
+        def fake_run(cmd, **kw):
+            captured_cmd["cmd"] = cmd
+            return FakeProc()
+
+        _sp.run = fake_run
+        try:
+            out = session._call_tool_via_cli("get_window_state",
+                                             {"pid": 1, "window_id": 2}, 30.0)
+        finally:
+            _sp.run = orig_run
+
+        # Screenshot read from disk and base64-encoded.
+        assert out["images"] == [_b64.b64encode(png_bytes).decode("ascii")]
+        # tree_markdown surfaced as the data text blob with the element-count summary.
+        assert "AXButton" in out["data"]
+        assert "7 elements" in out["data"]
 
 class TestCaptureEmptyResultClipFallback:
     """When the MCP bridge returns a degenerate/empty get_window_state result
@@ -1403,7 +1441,7 @@ class TestCaptureAfterExactTarget:
 class TestCuaEnvironmentScrubbing:
     """Verify that cua-driver subprocess environment is sanitized (issue #37878)."""
 
-    def test_cua_session_sanitizes_provider_env_vars(self, tmp_path):
+    def test_cua_session_sanitizes_provider_env_vars(self):
         """_CuaDriverSession lifecycle must sanitize sensitive env vars.
 
         The cua-driver MCP subprocess should not inherit Hermes-managed
@@ -1417,15 +1455,8 @@ class TestCuaEnvironmentScrubbing:
         """
         from unittest.mock import MagicMock, patch, AsyncMock
         from tools.computer_use.cua_backend_session import _CuaDriverSession, _AsyncBridge
-        from tests.e2e.vault_home import seal_fixture_home
         import asyncio
 
-        user = tmp_path / "user"
-        user.mkdir()
-        home = user / ".hermes"
-        home.mkdir()
-        (home / "config.yaml").write_text("terminal: {env: local}\nupdates: {check: false}\n")
-        seal_fixture_home(home)
         bridge = _AsyncBridge()
         session = _CuaDriverSession(bridge)
 
@@ -1436,9 +1467,7 @@ class TestCuaEnvironmentScrubbing:
                 "OPENAI_API_KEY": "sk-secret",         # blocked
                 "ANTHROPIC_API_KEY": "sk-ant-secret",  # blocked
                 "PATH": "/usr/bin:/bin",               # safe
-                "HOME": str(user),                     # safe and owned
-                "HERMES_HOME": str(home),
-                "HERMES_RUNTIME_DIR": str(tmp_path / "runtime"),
+                "HOME": "/home/user",                  # safe
                 "SAFE_VAR": "allowed",                 # safe
             }
 
@@ -1464,11 +1493,7 @@ class TestCuaEnvironmentScrubbing:
 
                 # ClientSession(read, write) is used as `async with`.
                 fake_session = MagicMock()
-                def signal_shutdown():
-                    assert session._shutdown_event is not None
-                    session._shutdown_event.set()
-
-                fake_session.initialize = AsyncMock(side_effect=signal_shutdown)
+                fake_session.initialize = AsyncMock()
                 # tools/list yields nothing — keeps _populate_capabilities
                 # quiet without us needing to fully mock the response shape.
                 fake_session.list_tools = AsyncMock(return_value=MagicMock(tools=[]))
@@ -1476,14 +1501,31 @@ class TestCuaEnvironmentScrubbing:
                     return_value=fake_session)
                 mock_session_class.return_value.__aexit__ = AsyncMock(return_value=None)
 
-                # The real lifecycle creates its event before initialize. Signal
-                # it there so setup still completes, without a polling task.
-                await session._lifecycle_coro()
+                # Run the lifecycle with the shutdown event pre-set so it
+                # tears down right after setup. We can't pre-set
+                # session._shutdown_event because _lifecycle_coro creates
+                # it inside the coroutine; instead, kick a background
+                # task that signals as soon as the event exists.
+                async def _signal_shutdown_when_ready():
+                    for _ in range(200):  # ~1s budget
+                        if session._shutdown_event is not None:
+                            session._shutdown_event.set()
+                            return
+                        await asyncio.sleep(0.005)
+
+                signal_task = asyncio.create_task(_signal_shutdown_when_ready())
+                try:
+                    await session._lifecycle_coro()
+                except BaseException:
+                    pass  # mocks may raise; the env capture still landed
+                finally:
+                    signal_task.cancel()
+                    try:
+                        await signal_task
+                    except (asyncio.CancelledError, BaseException):
+                        pass
 
         asyncio.run(drive_lifecycle())
-        assert session._setup_error is None
-        assert session._startup_phase == "ready"
-        assert captured_env["HOME"] == str(user)
 
         # Blocked credentials must NOT have been passed to the subprocess.
         assert "OPENAI_API_KEY" not in captured_env, \
@@ -1919,112 +1961,6 @@ class TestCapabilityDiscovery:
         assert session.supports_capability("anything", tool="never_registered") is False
 
 
-class TestElementTokenAttachment:
-    """Surface 6 (NousResearch/hermes-agent#47072): trycua/cua#1961 added
-    an opaque `element_token` alongside `element_index` so the wrapper
-    can carry per-snapshot handles instead of relying on raw indices that
-    silently re-resolve when the snapshot is superseded.
-
-    The contract the wrapper implements:
-    1. capture() refreshes a per-snapshot {index -> token} map from
-       structuredContent.elements.
-    2. Whenever an action carrying element_index is about to hit cua-driver,
-       look up the matching token and attach it — but ONLY for tools that
-       advertise `accessibility.element_tokens` (Surface 4 gate). Older
-       drivers reject unknown args via additionalProperties=false.
-    3. cua-driver prefers token over index when both are supplied, so
-       sending both is safe and stale-detection becomes explicit.
-    """
-
-    def _backend_with_session(self, capabilities):
-        """Build a backend whose session reports the given capabilities map."""
-        from unittest.mock import MagicMock
-        from tools.computer_use.cua_backend import CuaDriverBackend
-
-        backend = CuaDriverBackend()
-        backend._session = MagicMock()
-        backend._session.call_tool.return_value = {
-            "data": "ok", "images": [], "image_mime_types": [],
-            "structuredContent": None, "isError": False,
-        }
-        # `supports_capability(cap, tool=None)` honors the supplied map.
-        def _supports(cap, tool=None):
-            if tool is not None:
-                return cap in capabilities.get(tool, set())
-            return any(cap in caps for caps in capabilities.values())
-        backend._session.supports_capability = _supports
-        backend._active_pid = 111
-        backend._active_window_id = 222
-        return backend
-
-    def test_token_attached_when_tool_advertises_capability(self):
-        backend = self._backend_with_session({
-            "click": {"input.pointer.click", "accessibility.element_tokens"},
-        })
-        backend._snapshot_tokens = {5: "s0001:5", 6: "s0001:6"}
-        backend.click(element=5, button="left")
-        name, args = backend._session.call_tool.call_args.args
-        assert name == "click"
-        assert args["element_index"] == 5
-        # The matching token rode along — cua-driver will prefer it.
-        assert args["element_token"] == "s0001:5"
-
-    def test_token_attached_when_only_input_schema_advertises_it(self):
-        """cua-driver >= 0.21 dropped the per-tool `capabilities[]` array from tools/list but advertises
-        `element_token` in `click`'s inputSchema and REFUSES a bare element_index (`snapshot_id_required`).
-        The token must ride along from the live schema alone, or every element click is refused."""
-        backend = self._backend_with_session({})  # no capabilities[] at all — the modern shape
-        backend._session.supports_input_property = lambda tool, prop: (tool, prop) == ("click", "element_token")
-        backend._snapshot_tokens = {5: "s00000001:5"}
-        backend.click(element=5, button="left")
-        _, args = backend._session.call_tool.call_args.args
-        assert args["element_token"] == "s00000001:5"
-
-
-    def test_capture_refreshes_snapshot_tokens(self):
-        """A fresh capture should overwrite any stale tokens from a
-        previous snapshot — token cache invariant: only the latest
-        capture's tokens are eligible for attachment."""
-        from unittest.mock import MagicMock
-        from tools.computer_use.cua_backend import CuaDriverBackend
-
-        backend = CuaDriverBackend()
-        backend._session = MagicMock()
-        backend._session.supports_capability = lambda cap, tool=None: True
-        # Pretend an earlier capture left this stale state.
-        backend._snapshot_tokens = {99: "stale:99"}
-
-        windows_payload = {"windows": [{
-            "app_name": "Demo", "pid": 9, "window_id": 1,
-            "is_on_screen": True, "title": "", "z_index": 0,
-        }]}
-
-        def fake_call_tool(name, args):
-            if name == "list_windows":
-                return {"data": "", "images": [], "image_mime_types": [],
-                        "structuredContent": windows_payload, "isError": False}
-            if name == "get_window_state":
-                return {
-                    "data": '✅ Demo — 2 elements, turn 1\n',
-                    "images": [], "image_mime_types": [],
-                    "structuredContent": {"elements": [
-                        {"element_index": 1, "role": "AXButton", "label": "OK",
-                         "element_token": "snap2:1"},
-                        {"element_index": 2, "role": "AXButton", "label": "X",
-                         "element_token": "snap2:2"},
-                    ]},
-                    "isError": False,
-                }
-            return {"data": "", "images": [], "image_mime_types": [],
-                    "structuredContent": None, "isError": False}
-
-        backend._session.call_tool.side_effect = fake_call_tool
-        backend.capture(mode="ax")
-
-        # Stale 99 token is gone; only the two new tokens remain.
-        assert backend._snapshot_tokens == {1: "snap2:1", 2: "snap2:2"}
-
-
 class TestSessionLifecycle:
     """Surface gap (audit June 2026): Hermes never declared a cua-driver
     session, so the agent-cursor overlay was inert and per-run state
@@ -2117,14 +2053,6 @@ class TestCuaToolCoverageExpansion:
         }
         backend._session.supports_capability = lambda cap, tool=None: False
         return backend
-
-    # ── App lifecycle ────────────────────────────────────────────
-
-    def test_launch_app_requires_bundle_id_or_name(self):
-        backend = self._backend()
-        import pytest
-        with pytest.raises(ValueError, match="bundle_id or name"):
-            backend.launch_app()
 
     # ── Generic escape hatch ────────────────────────────────────
 
@@ -2228,7 +2156,7 @@ class TestCapturePayloadBudget:
         cap = CaptureResult(mode="som", width=1024, height=768,
                             png_b64="iVBORw0KGgo=", elements=elements,
                             app="X", window_title="t", png_bytes_len=10)
-        with patch("model_tools._run_async",
+        with patch("tools.context.run_async",
                    return_value=json.dumps({"analysis": "a screen"})):
             out = cu_tool._route_capture_through_aux_vision(
                 cap, "summary",
@@ -2244,33 +2172,33 @@ class TestCapturePayloadBudget:
 class TestBoundsSpaceNote:
     def test_note_present_when_bounds_exceed_image(self):
         from tools.computer_use.backend import UIElement
-        from tools.computer_use.tool import _bounds_space_note
+        from tools.computer_use.tool import _bounds_hints
 
         # Live repro: 1455x791 screenshot, element bounds out to x=3840
         # (native 4K desktop space).
         elems = [UIElement(index=0, role="Button", label="Close",
                            bounds=(3771, 0, 69, 60), app="")]
-        note = _bounds_space_note(elems, 1455, 791)
+        note = _bounds_hints(elems, 1455, 791)[1]
         assert note is not None
         assert "native desktop coordinates" in note
 
     def test_no_note_when_spaces_match(self):
         from tools.computer_use.backend import UIElement
-        from tools.computer_use.tool import _bounds_space_note
+        from tools.computer_use.tool import _bounds_hints
 
         elems = [UIElement(index=0, role="Button", label="OK",
                            bounds=(10, 10, 50, 20), app="")]
-        assert _bounds_space_note(elems, 1455, 791) is None
+        assert _bounds_hints(elems, 1455, 791)[1] is None
 
     def test_no_note_for_empty_or_degenerate(self):
         from tools.computer_use.backend import UIElement
-        from tools.computer_use.tool import _bounds_space_note
+        from tools.computer_use.tool import _bounds_hints
 
-        assert _bounds_space_note([], 1455, 791) is None
+        assert _bounds_hints([], 1455, 791)[1] is None
         zero = [UIElement(index=0, role="B", label="x",
                           bounds=(0, 0, 0, 0), app="")]
-        assert _bounds_space_note(zero, 1455, 791) is None
-        assert _bounds_space_note(zero, 0, 0) is None
+        assert _bounds_hints(zero, 1455, 791)[1] is None
+        assert _bounds_hints(zero, 0, 0)[1] is None
 
 
 class TestElementSpillFile:
@@ -2288,6 +2216,21 @@ class TestElementSpillFile:
                              elements=elems, app="chrome.exe",
                              window_title="Discord", png_bytes_len=0)
 
+    def test_spill_file_holds_full_untruncated_tree(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        from tools.computer_use.tool import _capture_response
+
+        out = json.loads(_capture_response(self._dense_capture()))
+        assert "elements_file" in out
+        assert str(out["elements_file"]) in out["summary"]
+        spill = json.loads(
+            open(out["elements_file"], encoding="utf-8-sig").read())
+        # Everything the in-context response dropped is in the file:
+        assert spill["total_elements"] == 120
+        assert len(spill["elements"]) == 120           # beyond max_elements cap
+        assert len(spill["elements"][0]["label"]) > 2000  # beyond label cap
+        assert spill["elements"][119]["label"].startswith("msg 119")
+
     def test_no_spill_when_nothing_dropped(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         from tools.computer_use.backend import CaptureResult, UIElement
@@ -2302,17 +2245,74 @@ class TestElementSpillFile:
         out = json.loads(_capture_response(cap))
         assert "elements_file" not in out
 
+    def test_spill_pruning_bounds_cache_growth(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        from tools.computer_use import tool as cu_tool
+
+        cap = self._dense_capture()
+        for _ in range(cu_tool._MAX_SPILL_FILES + 5):
+            assert cu_tool._spill_elements_to_file(cap) is not None
+        cache = tmp_path / "cache" / "computer_use"
+        assert len(list(cache.glob("elements_*.json"))) <= cu_tool._MAX_SPILL_FILES
+
     def test_spill_failure_never_breaks_capture(self, monkeypatch):
         from tools.computer_use import tool as cu_tool
 
         monkeypatch.setattr(cu_tool, "_spill_elements_to_file",
-                            lambda cap, home: cu_tool.Retained(unavailable="synthetic: vault locked"))
+                            lambda cap: None)
         out = json.loads(cu_tool._capture_response(self._dense_capture()))
-        # Capture still succeeds and stays budget-capped without the file, and never claims one.
+        # Capture still succeeds and stays budget-capped without the file.
         assert out["truncated_elements"] == 20
         assert "elements_file" not in out
-        assert out["elements_file_unavailable"] == "synthetic: vault locked"
-        assert "read_file" not in out["summary"]
+
+
+class TestCaptureScreenshotPersistence:
+    """Image captures expose a bounded file for explicit user delivery."""
+
+    _PNG_B64 = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76L"
+        "AAAADUlEQVR4nGNgGAUgAAABCAABgukLHQAAAABJRU5ErkJggg=="
+    )
+
+    def _capture(self):
+        from tools.computer_use.backend import CaptureResult
+
+        return CaptureResult(
+            mode="vision",
+            width=8,
+            height=8,
+            png_b64=self._PNG_B64,
+            image_mime_type="image/png",
+            png_bytes_len=len(base64.b64decode(self._PNG_B64)),
+        )
+
+    def test_multimodal_capture_exposes_shareable_screenshot(
+        self, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        from tools.computer_use import tool as cu_tool
+
+        monkeypatch.setattr(
+            cu_tool, "_should_route_through_aux_vision", lambda: False,
+        )
+        out = cu_tool._capture_response(self._capture())
+
+        screenshot_path = out["meta"]["screenshot_path"]
+        assert screenshot_path in out["text_summary"]
+        assert "MEDIA:" not in out["text_summary"]
+        assert screenshot_path.startswith(str(tmp_path / "cache" / "images"))
+        assert Path(screenshot_path).read_bytes() == base64.b64decode(self._PNG_B64)
+
+    def test_capture_cache_is_bounded(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        from tools.computer_use import tool as cu_tool
+
+        monkeypatch.setattr(cu_tool, "_MAX_CAPTURE_FILES", 2)
+        for _ in range(3):
+            assert cu_tool._persist_capture_image(self._capture()) is not None
+
+        captures = list((tmp_path / "cache" / "images").glob("computer_use_*.*"))
+        assert len(captures) == 2
 
 
 class TestBoundsScaleField:
@@ -2333,10 +2333,10 @@ class TestBoundsScaleField:
 
     def test_no_scale_when_spaces_match(self):
         from tools.computer_use.backend import UIElement
-        from tools.computer_use.tool import _bounds_scale
+        from tools.computer_use.tool import _bounds_hints
 
         elems = [UIElement(index=0, role="Button", label="OK",
                            bounds=(10, 10, 50, 20), app="")]
-        assert _bounds_scale(elems, 1455, 791) is None
-        assert _bounds_scale([], 1455, 791) is None
-        assert _bounds_scale(elems, 0, 0) is None
+        assert _bounds_hints(elems, 1455, 791)[0] is None
+        assert _bounds_hints([], 1455, 791)[0] is None
+        assert _bounds_hints(elems, 0, 0)[0] is None

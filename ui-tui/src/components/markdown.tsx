@@ -4,7 +4,6 @@ import { Fragment, memo, type ReactNode, useMemo } from 'react'
 import { ensureEmojiPresentation } from '../lib/emoji.js'
 import { normalizeExternalUrl } from '../lib/externalLink.js'
 import { BOX_CLOSE, BOX_OPEN, texToUnicode } from '../lib/mathUnicode.js'
-import { privateImagePreviewCommand, privateMediaKind, quotedPrivateMediaPath } from '../lib/privateMedia.js'
 import { highlightLine, isHighlightable } from '../lib/syntax.js'
 import type { Theme } from '../theme.js'
 
@@ -90,47 +89,6 @@ const MATH_BLOCK_CLOSE_BRACKET_RE = /^(.*?)\\\]\s*$/
 export const MEDIA_LINE_RE = /^\s*[`"']?MEDIA:\s*(\S+?)[`"']?\s*$/
 export const AUDIO_DIRECTIVE_RE = /^\s*\[\[audio_as_voice\]\]\s*$/
 
-function MediaReference({ path, theme }: { path: string; theme: Theme }) {
-  const command = privateImagePreviewCommand(path)
-
-  if (command) {
-    return (
-      <Box flexDirection="column">
-        <Text color={theme.color.muted}>Encrypted image: {path}</Text>
-        <Text color={theme.color.accent}>Bounded preview: {command}</Text>
-      </Box>
-    )
-  }
-
-  const privateKind = privateMediaKind(path)
-
-  if (privateKind) {
-    return (
-      <Box flexDirection="column">
-        <Text color={theme.color.muted}>
-          Encrypted {privateKind}: {path}
-        </Text>
-        <Text color={theme.color.muted}>
-          {privateKind === 'audio' || privateKind === 'videos'
-            ? 'Explicit offline recovery: hermes secure-vault export --output /outside-home/recovery.tar (whole-profile plaintext archive).'
-            : 'Original retained; use read_file for authenticated document access.'}
-        </Text>
-      </Box>
-    )
-  }
-
-  return (
-    <Text color={theme.color.muted} wrap="wrap-trim">
-      {'▸ '}
-      <Link url={/^(?:\/|[a-z]:[\\/])/i.test(path) ? `file://${path}` : path}>
-        <Text color={theme.color.accent} underline>
-          {path}
-        </Text>
-      </Link>
-    </Text>
-  )
-}
-
 // Inline markdown tokens, in priority order. The outer regex picks the
 // leftmost match at each position, preferring earlier alternatives on tie —
 // so `**` must come before `*`, `__` before `_`, etc. Each pattern owns its
@@ -189,6 +147,11 @@ const isTableDivider = (row: string) => {
   return cells.length > 1 && cells.every(c => TABLE_DIVIDER_CELL_RE.test(c))
 }
 
+// Same rule as the ink OSC 8 sinks, applied to the label too: an autolink renders its raw URL
+// as text, where an embedded escape sequence would reach the terminal.
+// eslint-disable-next-line no-control-regex -- stripping controls is the point
+const sanitizeTerminalText = (value: string) => value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+
 const autolinkUrl = (raw: string) =>
   raw.startsWith('mailto:') || raw.startsWith('http') || !raw.includes('@') ? raw : `mailto:${raw}`
 
@@ -209,12 +172,12 @@ const authoredLabel = (label: string | undefined): string | undefined => label?.
 // speak OSC 8 make it clickable, and the in-process click dispatcher covers
 // the ones that don't.
 const renderLink = (k: number, t: Theme, rawUrl: string, label?: string) => {
-  const target = normalizeExternalUrl(rawUrl)
+  const target = sanitizeTerminalText(normalizeExternalUrl(rawUrl))
 
   return (
     <Link key={k} url={target}>
       <Text color={t.color.accent} underline>
-        {authoredLabel(label) ?? urlAsText(target)}
+        {sanitizeTerminalText(authoredLabel(label) ?? urlAsText(target))}
       </Text>
     </Link>
   )
@@ -785,11 +748,21 @@ function MdImpl({ cols, compact, t, text }: MdProps) {
         continue
       }
 
-      const media = quotedPrivateMediaPath(line) ?? line.match(MEDIA_LINE_RE)?.[1]
+      const media = line.match(MEDIA_LINE_RE)?.[1]
 
       if (media) {
         start('paragraph')
-        nodes.push(<MediaReference key={key} path={media} theme={t} />)
+        nodes.push(
+          <Text color={t.color.muted} key={key} wrap="wrap-trim">
+            {'▸ '}
+
+            <Link url={/^(?:\/|[a-z]:[\\/])/i.test(media) ? `file://${media}` : media}>
+              <Text color={t.color.accent} underline>
+                {media}
+              </Text>
+            </Link>
+          </Text>
+        )
         i++
 
         continue

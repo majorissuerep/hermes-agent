@@ -1,4 +1,4 @@
-"""Git plumbing for ``hermes update``: fork/upstream sync, trampoline-git detection, lockfile/EOL churn cleanup, orphan rescue refs, parked-branch assessment, fetch-failure classification.
+"""Git plumbing for ``hermes update``: fork-origin identity, trampoline-git detection, lockfile/EOL churn cleanup, orphan rescue refs, parked-branch assessment, fetch-failure classification.
 
 Split out of ``update_cmd.py``, which re-imports every name so ``hermes_cli.update_cmd.<name>``
 still resolves/monkeypatches. Origin helpers are imported lazily per function (no cycle;
@@ -6,6 +6,8 @@ test patches on ``update_cmd`` stay effective).
 """
 
 import logging
+import os
+import shlex
 from contextlib import nullcontext, suppress
 import subprocess
 import sys
@@ -14,6 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 from hermes_cli._subprocess_compat import NO_LAZY_FETCH_ENV, noninteractive_git_env, windows_hide_flags
+from hermes_cli.distribution import INSTALL_PS1_URL, INSTALL_SH_URL, REPOSITORY_URL, is_official_origin
 from hermes_cli.update_cmd_common import _record_stop
 
 logger = logging.getLogger("hermes_cli.update_cmd")  # log-record parity with the origin module
@@ -27,7 +30,6 @@ _ORPHAN_RESCUE_REF_MAX_AGE_DAYS = 30
 _GIT_TEXT_KW = dict(capture_output=True, text=True, encoding="utf-8", errors="replace",
                    creationflags=windows_hide_flags())
 _BAR = "=" * 68
-_UPSTREAM_ADD_CMD = "git remote add upstream https://github.com/majorissuerep/hermes-agent.git"
 
 
 def _git_ok(git_cmd, args, cwd, **kw) -> bool:
@@ -269,31 +271,14 @@ def _print_parked_branch_kept_notice(current_branch: str, target_branch: str, un
     )
 
 
-OFFICIAL_REPO_URLS = {
-    "https://github.com/majorissuerep/hermes-agent.git",
-    "git@github.com:majorissuerep/hermes-agent.git",
-    "https://github.com/majorissuerep/hermes-agent",
-    "git@github.com:majorissuerep/hermes-agent",
-}
-OFFICIAL_REPO_URL = "https://github.com/majorissuerep/hermes-agent.git"
-SKIP_UPSTREAM_PROMPT_FILE = ".skip_upstream_prompt"
-
-
 def _get_origin_url(git_cmd: list[str], cwd: Path) -> Optional[str]:
     """Get the URL of the origin remote, or None if not set."""
     return _git_stdout(git_cmd, ["remote", "get-url", "origin"], cwd)
 
 
 def _is_fork(origin_url: Optional[str]) -> bool:
-    """Check if the origin remote points to a fork (not the official repo)."""
-    if not origin_url:
-        return False
-
-    def _norm(url: str) -> str:
-        url = url.rstrip("/")
-        return url.removesuffix(".git")
-
-    return _norm(origin_url) not in {_norm(official) for official in OFFICIAL_REPO_URLS}
+    """True when origin is neither the fork's GitHub mirror nor its forge (hermes_cli.distribution)."""
+    return bool(origin_url) and not is_official_origin(origin_url)
 
 
 def _has_upstream_remote(git_cmd: list[str], cwd: Path) -> bool:
@@ -302,8 +287,8 @@ def _has_upstream_remote(git_cmd: list[str], cwd: Path) -> bool:
 
 
 def _add_upstream_remote(git_cmd: list[str], cwd: Path) -> bool:
-    """Add the official repo as the 'upstream' remote. Returns True on success."""
-    return _git_ok(git_cmd, ["remote", "add", "upstream", OFFICIAL_REPO_URL], cwd)
+    """This fork never adds NousResearch/hermes-agent as a remote: nothing is added (False)."""
+    return False
 
 
 def _count_commits_between(git_cmd: list[str], cwd: Path, base: str, head: str) -> int:
@@ -316,53 +301,12 @@ def _count_commits_between(git_cmd: list[str], cwd: Path, base: str, head: str) 
 
 
 def _should_skip_upstream_prompt() -> bool:
-    """Check if user previously declined to add upstream."""
-    from hermes_constants import get_hermes_home
-    return (get_hermes_home() / SKIP_UPSTREAM_PROMPT_FILE).exists()
+    """The fork never offers an upstream remote, so the prompt is always skipped."""
+    return True
 
 
 def _mark_skip_upstream_prompt():
-    """Create marker file to skip future upstream prompts."""
-    with suppress(Exception):
-        from hermes_constants import get_hermes_home
-        (get_hermes_home() / SKIP_UPSTREAM_PROMPT_FILE).touch()
-
-
-def _sync_fork_with_upstream(git_cmd: list[str], cwd: Path) -> bool:
-    """Push updated main to origin (sync fork); True on success."""
-    return _git_ok(git_cmd, ["push", "origin", "main", "--force-with-lease"], cwd, network=True)
-
-
-def _offer_upstream_remote(git_cmd: list[str], cwd: Path, *, assume_yes: bool, input_fn) -> bool:
-    """Prompt to add ``upstream`` and add it; False when the user declined, the run is non-interactive, or add failed.
-
-    ``--yes`` means "don't block", not "mutate my remotes", so a non-interactive skip is NOT persisted."""
-    from hermes_cli.update_cmd import _add_upstream_remote, _mark_skip_upstream_prompt
-    print(
-        "\nℹ Your fork is not tracking the official Hermes repository.\n"
-        "  This means you may miss updates from NousResearch/hermes-agent.\n"
-    )
-    if assume_yes or (input_fn is None and not (sys.stdin.isatty() and sys.stdout.isatty())):
-        print(f"  Skipping upstream setup (non-interactive run).\n  Add it later with: {_UPSTREAM_ADD_CMD}")
-        return False
-    if input_fn is not None:
-        response = input_fn("Add official repo as 'upstream' remote? [y/N]", "n").strip().lower()
-    else:
-        try:
-            response = input("Add official repo as 'upstream' remote? [Y/n]: ").strip().lower()
-        except (EOFError, KeyboardInterrupt, UnicodeDecodeError):
-            print()
-            response = "n"
-    if response not in {"", "y", "yes"}:
-        print(f"  Skipped. Run '{_UPSTREAM_ADD_CMD}' to add later.")
-        _mark_skip_upstream_prompt()
-        return False
-    print("→ Adding upstream remote...")
-    if not _add_upstream_remote(git_cmd, cwd):
-        print("  ✗ Failed to add upstream remote. Skipping upstream sync.")
-        return False
-    print("  ✓ Added upstream: https://github.com/majorissuerep/hermes-agent.git")
-    return True
+    """Nothing to remember: the fork never offers an upstream remote."""
 
 
 class UpstreamTargetBroken(Exception):
@@ -373,21 +317,65 @@ class UpstreamTargetBroken(Exception):
         self.sha, self.path, self.error = sha, path, error
 
 
-def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: bool = False, input_fn=None, checkout_move=None) -> bool:
-    """Fork: upstream synchronization removed. This fork updates from its own
-    origin only; there is no path back to NousResearch/hermes-agent and the
-    updater never offers to add the upstream remote."""
+def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: bool = False, input_fn=None,
+                                  checkout_move=None) -> bool:
+    """No upstream sync: this fork updates from its own origin only.
+
+    Never offers or adds NousResearch/hermes-agent as ``upstream``, never fetches or merges from
+    it. False: origin was not compared with anything else, so a checkout whose origin is not one
+    of the fork's own is reported as up to date with that origin only.
+    """
     return False
 
 
 def _push_synced_fork(git_cmd: list[str], cwd: Path) -> None:
-    """Fork updates never publish upstream snapshots over the fork branch."""
-    return
-
+    """Never push: an update does not publish anything to the user's origin."""
 
 
 def _has_http_code(stderr: str, *codes: str) -> bool:
     return any(f"HTTP {code}" in stderr or f"returned error: {code}" in stderr for code in codes)
+
+
+def _damaged_checkout_message(root: Path) -> str:
+    """The repair for a checkout git rejects: the installer pointed at THIS checkout (a bare one-liner
+    would rebuild the default directory and leave a ``--dir`` install broken)."""
+    if sys.platform == "win32":
+        quoted = "'" + str(root).replace("'", "''") + "'"
+        repair = (f"& ([scriptblock]::Create((irm {INSTALL_PS1_URL})))"
+                  f" -InstallDir {quoted}")
+    else:
+        repair = f"curl -fsSL {INSTALL_SH_URL} | bash -s -- --dir {shlex.quote(str(root))}"
+    return (f"✗ This Hermes checkout's git data is damaged (git no longer recognizes {root / '.git'}),"
+            " so it cannot be updated in place.\n"
+            "  Run the installer again to repair it; it moves the damaged checkout aside and keeps"
+            f" your config and chats:\n    {repair}")
+
+
+def _checkout_rejected_by_git(stderr: str, git_cmd, root: Path) -> bool:
+    """The fetch failed because git cannot open *root* itself, not because of its remote.
+
+    git prints the same ``fatal: not a git repository`` for a remote whose ``.git`` is broken, so the
+    stderr line alone is not proof: the checkout must also fail to resolve as its own top level.
+    """
+    if not any(line.startswith("fatal: not a git repository") for line in stderr.splitlines()):
+        return False
+    top = _git_run(git_cmd, ["rev-parse", "--show-toplevel"], cwd=root)
+    return top.returncode != 0 or os.path.normcase(os.path.realpath(top.stdout.strip())) != os.path.normcase(
+        os.path.realpath(root))
+
+
+def _enclosing_repo_of_checkout(git_cmd, root: Path) -> Optional[str]:
+    """The other repository git resolves *root* to, or None when git sees *root* itself (or cannot run).
+
+    With a damaged ``.git`` git walks up to the nearest enclosing repository (a git-managed home
+    directory), and every stash, reset and clean would then run on the user's files there (#146032).
+    """
+    top = _git_run(git_cmd, ["rev-parse", "--show-toplevel"], cwd=root)
+    found = top.stdout.strip()
+    if top.returncode != 0 or not found:
+        return None
+    same = os.path.normcase(os.path.realpath(found)) == os.path.normcase(os.path.realpath(root))
+    return None if same else found
 
 
 # Ordered (predicate, diagnosis): curl reports HTTP errors as ``unable to access '<url>': ... error: 429``,
@@ -413,8 +401,8 @@ _FETCH_FAILURE_RULES = (
     # to the generic message below and left an SSH-remote user with no idea their
     # key (or lack of one) was the cause (#82169).
     (lambda s: "Permission denied (publickey)" in s or "Host key verification failed" in s,
-     "✗ SSH authentication failed — check your SSH key is added to GitHub, or switch"
-     " `origin` to HTTPS: `git remote set-url origin https://github.com/NousResearch/hermes-agent.git`."),
+     "✗ SSH authentication failed — check your SSH key is registered with the remote, or switch"
+     f" `origin` to HTTPS: `git remote set-url origin {REPOSITORY_URL}`."),
 )
 
 
@@ -423,12 +411,19 @@ def _classify_fetch_failure(stderr: str) -> str:
     return next((message for matches, message in _FETCH_FAILURE_RULES if matches(stderr)), "✗ Failed to fetch updates from origin.")
 
 
-def _print_fetch_failure(stderr: str) -> None:
-    """Print the classified diagnosis plus the first raw stderr line."""
+def _print_fetch_failure(stderr: str, *, git_cmd=None, root: Optional[Path] = None) -> None:
+    """Print the classified diagnosis plus bounded raw stderr for diagnosis. With *root*, a checkout
+    git rejects (no fetch can ever work; the ZIP fallback cannot tell user edits apart) gets the
+    installer repair instead."""
     stderr = (stderr or "").strip()
-    print(_classify_fetch_failure(stderr))
+    damaged = root is not None and _checkout_rejected_by_git(stderr, git_cmd, Path(root))
+    print(_damaged_checkout_message(Path(root)) if damaged else _classify_fetch_failure(stderr))
     if stderr:
-        print(f"  {stderr.splitlines()[0]}")
+        lines = stderr.splitlines()
+        for line in lines[:15]:
+            print(f"  {line}")
+        if len(lines) > 15:
+            print(f"  ... ({len(lines) - 15} more lines omitted)")
 
 
 def _probe_fork_bomb(argv: list) -> Optional[bool]:
@@ -450,24 +445,36 @@ def _git_is_trampoline(git_cmd: list) -> bool:
     report False so a probe failure can't block an update.
 
     Git for Windows ships two ~46KB shims (``bin\\git.exe``, ``cmd\\git.exe``) that re-exec the real
-    ``mingw64\\libexec\\git-core\\git.exe``. See #87876.
+    ``<prefix>\\libexec\\git-core\\git.exe`` (``ucrt64`` from 2.56 on x64, ``mingw64`` before). See #87876.
     """
     return _probe_fork_bomb(git_cmd) is True
 
 
 def _portable_git_candidates() -> list:
-    """PortableGit candidates: shared root first (where the managed tree actually lives, not the
-    profile-scoped HERMES_HOME), then profile home as a fallback for custom layouts.
+    """PortableGit candidates: legacy ``<root>/git`` trees (shared root first, then profile home), then
+    the pm store entries ``<store>/git-<version>-<target>/`` newest first, each under every MSYS2 prefix.
 
-    The Hermes-managed PortableGit tree lives under the SHARED root (``<root>/git/...``), not the
-    profile-scoped HERMES_HOME (``<root>/profiles/<name>``), so a profile-scoped ``hermes update`` must look
-    there (monerostar review, #87876).
+    Pre-pm trees lived under the SHARED root (``<root>/git/...``), not the profile-scoped HERMES_HOME
+    (``<root>/profiles/<name>``), so a profile-scoped ``hermes update`` must look there (monerostar
+    review, #87876). install.ps1 (``Get-PinnedGit``) and pm stage the managed tree in the store.
     """
     from hermes_constants import get_default_hermes_root, get_hermes_home
-    candidates = []
+    trees = []
     with suppress(Exception):
-        candidates += [root / "git" / "mingw64" / "libexec" / "git-core" / "git.exe" for root in (get_default_hermes_root(), Path(get_hermes_home()))]
-    return candidates
+        trees += [root / "git" for root in (get_default_hermes_root(), Path(get_hermes_home()))]
+    with suppress(Exception):  # install.ps1 and pm stage it at <store>/git-<version>-<target>/
+        import re
+        from pm.paths import store_root
+        trees += sorted(
+            store_root().glob("git-*-win32-*"),
+            key=lambda entry: [int(n) for n in re.findall(r"\d+", entry.name)],  # 2.56.10 before 2.56.9
+            reverse=True,
+        )
+    return [
+        tree / prefix / "libexec" / "git-core" / "git.exe"
+        for tree in trees
+        for prefix in ("ucrt64", "clangarm64", "mingw64")
+    ]
 
 
 def _locate_real_git() -> Optional[Path]:
@@ -482,7 +489,7 @@ def _locate_real_git() -> Optional[Path]:
     candidates = [
         Path(base) / "Git" / arch / "libexec" / "git-core" / "git.exe"
         for base in (r"C:\Program Files", r"C:\Program Files (x86)")
-        for arch in ("clangarm64", "mingw64", "mingw32")
+        for arch in ("clangarm64", "ucrt64", "mingw64", "mingw32")
     ] + _portable_git_candidates()
     return next((c for c in candidates if c.exists() and _probe_fork_bomb([str(c)]) is False), None)
 
@@ -502,42 +509,17 @@ def _ensure_non_trampoline_git(git_cmd: list) -> list:
     return [str(real_git)] + list(git_cmd[1:])
 
 
-def _npm_lockfile_owners(repo_root: Path) -> set[Path]:
-    """Manifest directories whose specs the single root ``package-lock.json`` records: the root plus every
-    workspace from the root ``workspaces`` globs (same model as ``update_cmd_deps._npm_manifest_paths``).
-    A manifest outside that graph (``website/``, ``scripts/whatsapp-bridge/``) has its own lockfile."""
-    owners = {Path(".")}
-    try:
-        import json
-        package = json.loads((repo_root / "package.json").read_text(encoding="utf-8-sig"))
-        workspaces = package.get("workspaces", [])
-        if isinstance(workspaces, dict):
-            workspaces = workspaces.get("packages", [])
-        if not isinstance(workspaces, list):
-            return owners
-        for pattern in workspaces:
-            # One bad glob (absolute pattern -> NotImplementedError) degrades to "not an owner"
-            # instead of aborting the whole churn cleanup through the caller's suppress(Exception).
-            with suppress(Exception):
-                for directory in repo_root.glob(str(pattern)):
-                    if (directory / "package.json").is_file():
-                        owners.add(directory.relative_to(repo_root))
-    except (OSError, ValueError, TypeError):
-        pass
-    return owners
-
-
 def _no_move(*_targets, **_bound):
     """The ``checkout_move`` of a run with no paused gateways: the step runs unbound."""
     return nullcontext({})
 
 
 def _discard_lockfile_churn(git_cmd, repo_root, *, checkout_move=None):
-    """Restore ``package-lock.json`` files npm rewrote non-deterministically, so the update sees a clean tree
-    instead of autostashing every run. A lockfile is kept when a manifest it records is dirty: for the root
-    lock that is the root or ANY workspace ``package.json`` (reverting it under a dirty ``apps/desktop``
-    manifest desyncs spec and lock and every later ``npm ci`` fails, #112378); a nested lock is kept only
-    with its sibling manifest. Best-effort."""
+    """Restore ``package-lock.json`` files npm rewrote non-deterministically (the npm projects: WhatsApp
+    bridge, Photon sidecar), so the update sees a clean tree instead of autostashing every run. A lock is
+    kept when its sibling ``package.json`` is dirty: reverting it alone desyncs spec and lock and every
+    later ``npm ci`` fails (#112378). ``pnpm-lock.yaml`` is never touched: pnpm's frozen installs do not
+    rewrite it, so a change there is the user's own. Best-effort."""
     from hermes_cli.update_cmd_git import _git_run
     with suppress(Exception):
         diff = _git_run(git_cmd, ["diff", "--name-only"], repo_root)
@@ -545,17 +527,8 @@ def _discard_lockfile_churn(git_cmd, repo_root, *, checkout_move=None):
             return
         changed = [line.strip() for line in diff.stdout.splitlines()]
         dirty_manifests = {Path(p).parent for p in changed if p.endswith("package.json")}
-        root_owners = _npm_lockfile_owners(Path(repo_root))
-        dirty = []
-        for path in changed:
-            if not path.endswith("package-lock.json"):
-                continue
-            lock_dir = Path(path).parent
-            protected = (lock_dir == Path(".") and bool(dirty_manifests & root_owners)) or (
-                lock_dir != Path(".") and lock_dir in dirty_manifests
-            )
-            if not protected:
-                dirty.append(path)
+        dirty = [path for path in changed
+                 if path.endswith("package-lock.json") and Path(path).parent not in dirty_manifests]
         if not dirty:
             return
         with (checkout_move or _no_move)(paths=dirty):

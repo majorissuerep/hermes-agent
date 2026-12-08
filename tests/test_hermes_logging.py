@@ -79,69 +79,33 @@ def liveness_clock(monkeypatch):
     return advance
 
 
-@pytest.mark.platforms("linux", "macos")
-def test_repeated_vault_logging_setup_does_not_wait_for_the_writer(hermes_home, monkeypatch):
-    from hermes_security import frames, vault
-
-    vault.init_vault(hermes_home, "synthetic log password")
-    vault.unlock(hermes_home, "synthetic log password")
-    entered_append = threading.Event()
-    setup_finished = threading.Event()
-    original_append = frames.append
-
-    def observe_append(*args, **kwargs):
-        entered_append.set()
-        return original_append(*args, **kwargs)
-
-    def setup_again():
-        hermes_logging.setup_logging(hermes_home=hermes_home)
-        setup_finished.set()
-
-    monkeypatch.setattr(frames, "append", observe_append)
-    log_path = hermes_home / "logs" / "agent.log"
-    hermes_logging.setup_logging(hermes_home=hermes_home)
-    logger = logging.getLogger("agent.vault_logging_regression")
-    worker = threading.Thread(target=setup_again, daemon=True)
-    try:
-        with frames.stream_lock(log_path):
-            logger.info("vault writer lock witness")
-            assert entered_append.wait(5)
-            worker.start()
-            returned_while_locked = setup_finished.wait(1)
-        worker.join(5)
-        assert returned_while_locked, "agent startup waited for the encrypted log writer"
-        logger.info("one encrypted copy witness")
-        hermes_logging.flush_log_queue()
-        records = list(frames.read_frames(log_path, purpose="log"))
-        assert sum(b"one encrypted copy witness" in line for line in records) == 1
-    finally:
-        vault.clear_vault_cache()
-
-
+@pytest.mark.parametrize("mode,component", [("cli", None), ("gateway", "gateway.log"), ("gui", "gui.log")])
 @pytest.mark.parametrize("configured,explicit,minimum", [(None, None, logging.INFO), ("DEBUG", "WARNING", logging.WARNING), ("DEBUG", None, logging.DEBUG)])
-def test_repeated_setup_routes_records_once(hermes_home, configured, explicit, minimum):
+def test_repeated_setup_routes_records_once(hermes_home, mode, component, configured, explicit, minimum):
     if configured:
         (hermes_home / "config.yaml").write_text(f"logging:\n  level: {configured}\n", encoding="utf-8")
     for _ in range(2):
-        assert hermes_logging.setup_logging(hermes_home=hermes_home, log_level=explicit) == hermes_home / "logs"
+        assert hermes_logging.setup_logging(hermes_home=hermes_home, mode=mode, log_level=explicit) == hermes_home / "logs"
     hermes_logging.set_session_context("routing-session")
-    sources = ["tools.terminal_tool", "agent.context_compressor", "agent.turn_loop",
-               "tools.registry", "hermes_cli.config", "tui_runtime.server"]
+    sources = ["tools.terminal_tool", "agent.context_compressor", "gateway.run",
+               "plugins.platforms.telegram.adapter", "hermes_cli.web_server", "tui_gateway.ws"]
     for index, source in enumerate(sources):
         for level in (logging.DEBUG, logging.INFO, logging.WARNING):
             logging.getLogger(source).log(level, "routing-witness-%s-%s", index, level)
     hermes_logging.flush_log_queue()
     outputs = {path.name: path.read_text(encoding="utf-8-sig") for path in (hermes_home / "logs").glob("*.log")}
-    assert set(outputs) == {"agent.log", "errors.log"}
+    assert set(outputs) == {"agent.log", "errors.log"} | ({component} if component else set())
     for filename, content in outputs.items():
         for index, source in enumerate(sources):
             for level in (logging.DEBUG, logging.INFO, logging.WARNING):
                 accepted = {
                     "agent.log": level >= minimum,
                     "errors.log": level >= logging.WARNING,
+                    "gateway.log": index in (2, 3) and level >= max(logging.INFO, minimum),
+                    "gui.log": index in (4, 5) and level >= max(logging.INFO, minimum),
                 }[filename]
                 witness = f"routing-witness-{index}-{level}"
-                assert content.count(witness) == int(accepted), (filename, witness, content)
+                assert content.count(witness) == int(accepted), (mode, filename, witness, content)
         assert "[routing-session]" in content
 
 
@@ -174,7 +138,8 @@ class TestSetupLogging:
     @pytest.mark.parametrize("launch_redacts, routed_opt_out, routed_redacted", [
         (False, None, True),      # the launch profile opted out, the routed one did not
         (True, "env", False),     # the routed profile opted out in its own .env
-    ], ids=["launch-opt-out", "routed-env-opt-out"])
+        (True, "config", False),  # the routed profile opted out in its config
+    ], ids=["launch-opt-out", "routed-env-opt-out", "routed-config-opt-out"])
     def test_routed_records_follow_their_own_profiles_redaction_policy(
             self, hermes_home, tmp_path, monkeypatch, launch_redacts, routed_opt_out, routed_redacted):
         """The listener thread formats every record after its profile scope is gone, so a routed profile's own
@@ -183,7 +148,8 @@ class TestSetupLogging:
         from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
         monkeypatch.setattr(redact, "_REDACT_ENABLED", launch_redacts)
-        monkeypatch.setattr(redact, "_REDACT_ENABLED_BY_HOME", {})
+        monkeypatch.setattr(redact, "_ENV_POLICY_BY_HOME", {})
+        monkeypatch.setattr(redact, "_CONFIG_POLICY_BY_HOME", {})
         routed = tmp_path / "profile-b"
         routed.mkdir()
         if routed_opt_out == "config":
@@ -304,17 +270,17 @@ class TestSetupLogging:
         assert "once please" not in (hermes_home / "logs" / "agent.log").read_text()
 
     def test_a_component_log_added_after_routing_is_routed_too(self, hermes_home, tmp_path):
-        """setup_logging() for an already-known home AFTER a second home turned
-        routing on: agent.log must be a routed writer, not a bare handler taking every home."""
+        """setup_logging(mode="gateway") for an already-known home AFTER a second home turned
+        routing on: gateway.log must be a routed writer, not a bare handler taking every home."""
         from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
         profile_home = tmp_path / "profile-b"
         profile_home.mkdir()
         hermes_logging.setup_logging(hermes_home=hermes_home)
         hermes_logging.setup_logging(hermes_home=profile_home)
-        hermes_logging.setup_logging(hermes_home=hermes_home)
+        hermes_logging.setup_logging(hermes_home=hermes_home, mode="gateway")
 
-        logger = logging.getLogger("agent.turn_loop.routed-component-test")
+        logger = logging.getLogger("gateway.run.routed-component-test")
         token = set_hermes_home_override(profile_home)
         try:
             logger.info("gw-b")
@@ -323,9 +289,9 @@ class TestSetupLogging:
         logger.info("gw-a")
         hermes_logging.flush_log_queue()
 
-        a_log = (hermes_home / "logs" / "agent.log").read_text()
+        a_log = (hermes_home / "logs" / "gateway.log").read_text()
         assert "gw-a" in a_log and "gw-b" not in a_log
-        assert "gw-b" in (profile_home / "logs" / "agent.log").read_text()
+        assert "gw-b" in (profile_home / "logs" / "gateway.log").read_text()
 
     def test_profile_routing_falls_back_when_profile_home_deleted(
         self, hermes_home, tmp_path, capsys
@@ -795,7 +761,7 @@ class TestExternalRotationRecovery:
 
     def _emit(self, handler: logging.Handler, msg: str) -> None:
         record = logging.LogRecord(
-            name="agent.turn_loop", level=logging.INFO, pathname="", lineno=0,
+            name="gateway.run", level=logging.INFO, pathname="", lineno=0,
             msg=msg, args=(), exc_info=None,
         )
         # Match the record factory that hermes_logging installs at import time.
@@ -804,14 +770,14 @@ class TestExternalRotationRecovery:
         hermes_logging.flush_log_queue()
 
     def test_recovers_after_external_rename(self, tmp_path):
-        """logrotate-style external rename: ``mv agent.log agent.log.1``.
+        """logrotate-style external rename: ``mv gateway.log gateway.log.1``.
 
         Handler's fd was pinned to the renamed inode; new writes used to
-        go to ``agent.log.1`` forever.  After fix, the handler reopens
-        ``agent.log`` at the original path.
+        go to ``gateway.log.1`` forever.  After fix, the handler reopens
+        ``gateway.log`` at the original path.
         """
-        log_path = tmp_path / "agent.log"
-        rotated = tmp_path / "agent.log.1"
+        log_path = tmp_path / "gateway.log"
+        rotated = tmp_path / "gateway.log.1"
         handler = self._make_handler(log_path)
         try:
             self._emit(handler, "before rotation")
@@ -823,9 +789,9 @@ class TestExternalRotationRecovery:
 
             self._emit(handler, "after rotation")
 
-            # The new write should land in a freshly recreated agent.log,
+            # The new write should land in a freshly recreated gateway.log,
             # not appended to the rotated backup.
-            assert log_path.exists(), "handler did not recreate agent.log"
+            assert log_path.exists(), "handler did not recreate gateway.log"
             assert log_path.read_text(encoding="utf-8-sig") == "after rotation\n"
             assert rotated.read_text(encoding="utf-8-sig") == "before rotation\n"
         finally:
@@ -833,7 +799,7 @@ class TestExternalRotationRecovery:
 
 
     def test_external_truncate_does_not_force_reopen(self, tmp_path):
-        """``: > agent.log`` keeps the same inode — no reopen needed.
+        """``: > gateway.log`` keeps the same inode — no reopen needed.
 
         Truncation in place preserves the inode, so subsequent writes
         continue to the same file descriptor.  We assert the post-truncate
@@ -841,7 +807,7 @@ class TestExternalRotationRecovery:
         new writes — i.e. the handler correctly does NOT detect this as
         an inode change.
         """
-        log_path = tmp_path / "agent.log"
+        log_path = tmp_path / "gateway.log"
         handler = self._make_handler(log_path)
         try:
             self._emit(handler, "AAAA" * 32)
@@ -860,19 +826,19 @@ class TestExternalRotationRecovery:
     def test_gateway_log_attached_after_external_rotation_then_re_setup(
         self, hermes_home,
     ):
-        """End-to-end Allen-reproduction: agent.log gets externally rotated,
-        ``setup_logging()`` is re-called, the handler keeps
+        """End-to-end Allen-reproduction: gateway.log gets externally rotated,
+        ``setup_logging(mode='gateway')`` is re-called, the handler keeps
         working.
 
-        Reproduces Allen's symptom (agent.log frozen mid-write, all gateway
+        Reproduces Allen's symptom (gateway.log frozen mid-write, all gateway
         records leaking to agent.log) when something external rotates the
         file between setup_logging() calls.
         """
-        hermes_logging.setup_logging(hermes_home=hermes_home)
-        gw_path = hermes_home / "logs" / "agent.log"
-        rotated = hermes_home / "logs" / "agent.log.1"
+        hermes_logging.setup_logging(hermes_home=hermes_home, mode="gateway")
+        gw_path = hermes_home / "logs" / "gateway.log"
+        rotated = hermes_home / "logs" / "gateway.log.1"
 
-        logging.getLogger("agent.turn_loop").info("line BEFORE rotation")
+        logging.getLogger("gateway.run").info("line BEFORE rotation")
         hermes_logging.flush_log_queue()
         assert "BEFORE rotation" in gw_path.read_text(encoding="utf-8-sig")
 
@@ -883,15 +849,15 @@ class TestExternalRotationRecovery:
         # Caller (or some restart path) re-enters setup_logging.  This used
         # to silently no-op due to the per-path dedup check, leaving the
         # stale fd in place.
-        hermes_logging.setup_logging(hermes_home=hermes_home)
+        hermes_logging.setup_logging(hermes_home=hermes_home, mode="gateway")
 
-        logging.getLogger("agent.turn_loop").info("line AFTER rotation")
+        logging.getLogger("gateway.run").info("line AFTER rotation")
         hermes_logging.flush_log_queue()
 
-        # The new record must reach the live agent.log, not the rotated
+        # The new record must reach the live gateway.log, not the rotated
         # backup.  Allen's logs had everything past the rotation point
-        # going into agent.log only, never agent.log.
-        assert gw_path.exists(), "agent.log was never recreated"
+        # going into agent.log only, never gateway.log.
+        assert gw_path.exists(), "gateway.log was never recreated"
         assert "AFTER rotation" in gw_path.read_text(encoding="utf-8-sig")
         assert "AFTER rotation" not in rotated.read_text(encoding="utf-8-sig")
 
@@ -1069,3 +1035,191 @@ class TestRolloverPreservesLogOwnership:
         monkeypatch.setattr(os, "chown", _refuse)
         self._rolled_handler(log_path)
         assert log_path.exists()
+
+
+def test_profile_router_never_holds_its_lock_while_taking_the_logging_module_lock(hermes_home, monkeypatch):
+    """T23: uvicorn's ``dictConfig`` holds ``logging._lock`` and, in ``logging.shutdown``, waits on
+    every handler's lock. The QueueListener thread routing a record to a not-yet-opened profile
+    home built that home's file handler (``Handler.__init__`` takes ``logging._lock``) while
+    ``Handler.handle`` held the router's lock: a lock-order deadlock that hung
+    ``test_runtime_listener_supervision`` on CI. The router must take the module lock with no
+    lock of its own held."""
+    profile = hermes_home / "profiles" / "t23"
+    (profile / "logs").mkdir(parents=True)
+    hermes_home.joinpath("logs").mkdir(exist_ok=True)
+    existing = RotatingFileHandler(str(hermes_home / "logs" / "agent.log"), encoding="utf-8")
+    router = hermes_logging._ProfileRoutingFileHandler(existing, [profile])
+    existing.close()
+    building, real_new = threading.Event(), hermes_logging._new_file_handler
+
+    def new_file_handler(*args, **kwargs):
+        building.set()
+        return real_new(*args, **kwargs)
+
+    monkeypatch.setattr(hermes_logging, "_new_file_handler", new_file_handler)
+    record = logging.LogRecord("t23", logging.ERROR, __file__, 1, "routed", None, None)
+    record.hermes_home = str(profile)
+    listener = threading.Thread(target=router.handle, args=(record,), daemon=True)
+    with logging._lock:  # dictConfig's configure() holds this across _clearExistingHandlers()
+        listener.start()
+        assert building.wait(5)
+        # logging.shutdown -> h.acquire(): must not wait on a listener blocked on our module lock.
+        acquired = router.lock.acquire(timeout=2)
+        if acquired:
+            router.lock.release()
+    listener.join(5)
+    try:
+        assert acquired, "router held its lock while waiting on logging._lock (dictConfig deadlock)"
+        assert not listener.is_alive()
+        assert "routed" in (profile / "logs" / "agent.log").read_text(encoding="utf-8")
+    finally:
+        router.close()
+
+
+@pytest.mark.parametrize("closed_at", ["after_pick", "before_publish"])
+def test_profile_router_close_is_never_undone_by_a_record_in_flight(hermes_home, monkeypatch, closed_at):
+    """T23 follow-up: with no router lock across ``emit``, ``logging.shutdown`` (uvicorn's
+    ``dictConfig``) can close the router and its per-home handler while a routed record is in
+    flight. ``after_pick``: the record picked the per-home handler, then it was closed; a
+    ``RotatingFileHandler`` in append mode reopens on emit, so the closed file came back (on
+    Windows its lock then stays held and the profile's logs/ cannot be removed). ``before_publish``:
+    the record built a new home's handler, and its ``setdefault`` landed in the closed router (a
+    leaked fd). Real handlers; only the interleaving is forced."""
+    profile = hermes_home / "profiles" / "t23b"
+    (profile / "logs").mkdir(parents=True)
+    hermes_home.joinpath("logs").mkdir(exist_ok=True)
+    existing = RotatingFileHandler(str(hermes_home / "logs" / "agent.log"), encoding="utf-8")
+    router = hermes_logging._ProfileRoutingFileHandler(existing, [profile])
+    existing.close()
+    profile_log = profile / "logs" / "agent.log"
+    built = []
+    if closed_at == "after_pick":
+        router._handler_for_home(profile)  # the home's handler is open before the record arrives
+        real_pick = router._handler_for_home
+
+        def pick_then_shutdown(home):
+            handler = real_pick(home)
+            router.close()  # logging.shutdown runs between the pick and the write
+            profile_log.unlink()
+            return handler
+
+        monkeypatch.setattr(router, "_handler_for_home", pick_then_shutdown)
+    else:
+        real_new = hermes_logging._new_file_handler
+
+        def build_then_shutdown(*args, **kwargs):
+            handler = real_new(*args, **kwargs)
+            built.append(handler)
+            if len(built) == 1:  # the routed home's build; a later default-home build is not raced
+                router.close()  # logging.shutdown runs between the build and the publish
+                profile_log.unlink()
+            return handler
+
+        monkeypatch.setattr(hermes_logging, "_new_file_handler", build_then_shutdown)
+    record = logging.LogRecord("t23", logging.ERROR, __file__, 1, "in flight", None, None)
+    record.hermes_home = str(profile)
+    router.handle(record)
+    assert not profile_log.exists(), "a closed per-home log file was reopened"
+    assert router._profile_handlers == {}
+    assert all(handler.stream is None for handler in built), "a handler built after close leaked its fd"
+
+
+def test_router_never_builds_a_child_handler_under_a_lock_logging_shutdown_takes(hermes_home, monkeypatch):
+    """CI run 39131422357 hung: the listener thread held the router's handler lock while building a
+    child handler (which takes ``logging._lock``), while dictConfig held ``logging._lock`` inside
+    ``logging.shutdown`` and waited on the router's lock. Both sides must finish."""
+    profile_home = (hermes_home / "profiles" / "lockorder").resolve()
+    (profile_home / "logs").mkdir(parents=True)
+    (hermes_home / "logs").mkdir(exist_ok=True)
+    existing = RotatingFileHandler(str(hermes_home / "logs" / "agent.log"), encoding="utf-8")
+    router = hermes_logging._ProfileRoutingFileHandler(existing, [profile_home])
+    existing.close()
+
+    building, go = threading.Event(), threading.Event()
+    real_new_file_handler = hermes_logging._new_file_handler
+
+    def paused_new_file_handler(*args, **kwargs):
+        building.set()
+        go.wait(5)
+        return real_new_file_handler(*args, **kwargs)  # Handler.__init__ takes logging._lock
+
+    monkeypatch.setattr(hermes_logging, "_new_file_handler", paused_new_file_handler)
+    record = logging.LogRecord("lockorder", logging.WARNING, __file__, 1, "routed", None, None)
+    record.hermes_home = str(profile_home)
+    holding_module_lock, emitter_released = threading.Event(), threading.Event()
+    shutdown_got_router_lock = []
+
+    def shutdown_like_dictconfig():
+        # dictConfig.configure holds logging._lock -> _clearExistingHandlers -> logging.shutdown,
+        # whose per-handler step is h.acquire(). Bounded here so a regression fails instead of
+        # wedging the process (a real shutdown would block forever while holding logging._lock).
+        with logging._lock:
+            holding_module_lock.set()
+            emitter_released.wait(5)
+            got = router.lock.acquire(timeout=5)
+            shutdown_got_router_lock.append(got)
+            if got:
+                try:
+                    router.flush()
+                    router.close()
+                finally:
+                    router.release()
+
+    emitter = threading.Thread(target=router.handle, args=(record,), daemon=True)
+    emitter.start()
+    assert building.wait(5)
+    clearer = threading.Thread(target=shutdown_like_dictconfig, daemon=True)
+    clearer.start()
+    assert holding_module_lock.wait(5)
+    go.set()  # the emitter now heads for logging._lock, which the clearer holds
+    emitter_released.set()
+    clearer.join(10)
+    emitter.join(10)
+    for child in list(router._profile_handlers.values()):
+        child.close()
+    assert not clearer.is_alive() and not emitter.is_alive()
+    assert shutdown_got_router_lock == [True], (
+        "lock-order inversion: logging.shutdown (under logging._lock) could not take the router's "
+        "lock while the router built a child handler (which needs logging._lock)")
+
+
+def test_quiet_noisy_loggers_covers_httpx2():
+    """mcp SDK >= 2.0 rides on ``httpx2``, whose INFO request lines interpolate the
+    full URL (query credentials included) — it must be pinned at WARNING like httpx
+    (issue #133713)."""
+    hermes_logging._quiet_noisy_loggers()
+    assert logging.getLogger("httpx2").level == logging.WARNING
+
+
+@pytest.mark.asyncio
+async def test_aiohttp_access_line_never_writes_a_query_credential_to_disk(hermes_home):
+    """The listener serving multiplexed profiles logs every request target with aiohttp's default
+    access logger, so a webhook's query-string auth (BlueBubbles ``?password=``) reached agent.log
+    despite the adapter's own ``access_log=None`` (#143550)."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    hermes_logging.setup_logging(hermes_home=hermes_home)
+    secret = "s3cr3t" + "P4ss" + "w0rd"
+    app = web.Application()
+    app.router.add_post("/p/work/bluebubbles-webhook", lambda _req: web.Response(text="ok"))
+    async with TestClient(TestServer(app)) as client:
+        resp = await client.post(f"/p/work/bluebubbles-webhook?password={secret}&event=new-message")
+        assert resp.status == 200
+    hermes_logging.flush_log_queue()
+
+    log = (hermes_home / "logs" / "agent.log").read_text(encoding="utf-8-sig")
+    assert "/p/work/bluebubbles-webhook?password=***&event=new-message" in log
+    assert secret not in log
+
+
+def test_strict_url_pass_covers_absolute_urls_on_every_log_line():
+    """A log file is a persistence sink (#133713): an absolute URL's credential params are masked on
+    every logger, not only aiohttp's access line (whose relative request target keeps its own pass)."""
+    from agent.redact import RedactingFormatter
+
+    fmt = RedactingFormatter("%(message)s")
+    line = "open https://example.com/magic?token=abcdef123456 to continue"
+    for name in ("aiohttp.access", "gateway.run"):
+        formatted = fmt.format(logging.LogRecord(name, logging.INFO, __file__, 1, line, None, None))
+        assert formatted == "open https://example.com/magic?token=*** to continue", name

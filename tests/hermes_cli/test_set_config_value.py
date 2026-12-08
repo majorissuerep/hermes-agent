@@ -76,6 +76,47 @@ class TestCatchAllPatterns:
 # Non-secret keys → config.yaml
 # ---------------------------------------------------------------------------
 
+class TestGatewayPlatformsPrefixRedirect:
+    """#115212: ``gateway.platforms.<p>.<field>`` lands on the top-level ``platforms.<p>.<field>``
+    the gateway prefers, instead of a nested key that an existing top-level value shadows."""
+
+    def test_set_lands_on_top_level_platforms_block_the_loader_reads(self, _isolated_hermes_home, capsys):
+        (_isolated_hermes_home / "config.yaml").write_text(
+            "platforms:\n  telegram:\n    enabled: false\n", encoding="utf-8")
+        set_config_value("gateway.platforms.telegram.enabled", "true")
+        out = capsys.readouterr().out
+        assert "saved as platforms.telegram.enabled" in out
+        loaded = yaml.safe_load(_read_config(_isolated_hermes_home))
+        assert loaded["platforms"]["telegram"]["enabled"] is True
+        assert "gateway" not in loaded
+        from gateway.config import Platform, load_gateway_config
+        assert load_gateway_config().platforms[Platform.TELEGRAM].enabled is True
+
+    def test_nested_display_setting_still_reaches_display_platforms(self):
+        from hermes_cli.config import _redirect_platform_display_key
+        key, _ = _redirect_platform_display_key("gateway.platforms.telegram.streaming")
+        assert key == "display.platforms.telegram.streaming"
+
+    def test_get_and_unset_still_reach_a_legacy_nested_only_value(self, _isolated_hermes_home, capsys):
+        """A config whose value lives ONLY under ``gateway.platforms`` is still honoured by the gateway
+        (``merge_platform_sections``), so ``get`` must read it and ``unset`` must remove it instead of
+        reporting "not set" while the gateway keeps the platform enabled."""
+        from hermes_cli.config import get_config_value, unset_config_value
+
+        legacy = "gateway:\n  platforms:\n    telegram:\n      enabled: true\n"
+        (_isolated_hermes_home / "config.yaml").write_text(legacy, encoding="utf-8")
+        get_config_value("gateway.platforms.telegram.enabled")
+        assert capsys.readouterr().out.strip().lower() == "true"
+
+        unset_config_value("gateway.platforms.telegram.enabled")
+        assert "gateway" not in (yaml.safe_load(_read_config(_isolated_hermes_home)) or {})
+
+        # set on top of a nested-only value leaves one source of truth, not a shadowed duplicate
+        (_isolated_hermes_home / "config.yaml").write_text(legacy, encoding="utf-8")
+        set_config_value("gateway.platforms.telegram.enabled", "false")
+        loaded = yaml.safe_load(_read_config(_isolated_hermes_home))
+        assert loaded == {"platforms": {"telegram": {"enabled": False}}}
+
 
 class TestConfigYamlRouting:
     """Regular config keys should go to config.yaml, NOT .env."""
@@ -85,6 +126,9 @@ class TestConfigYamlRouting:
         config = _read_config(_isolated_hermes_home)
         assert "gpt-4o" in config
         assert "model" not in _read_env(_isolated_hermes_home)
+
+
+
 
 
     def test_tool_search_defer_is_recognized(self, _isolated_hermes_home, capsys):
@@ -112,6 +156,7 @@ class TestConfigYamlRouting:
             _isolated_hermes_home
         )
         assert "not a recognized config key" not in capsys.readouterr().out
+
 
 
 # ---------------------------------------------------------------------------
@@ -206,14 +251,14 @@ class TestConfigGetPhantomKeyNotice:
     def test_unseeded_live_key_notice_hedges_instead_of_asserting_unread(
         self, _isolated_hermes_home, capsys
     ):
-        # The check is a DEFAULT_CONFIG walk; ``browser.cloud_provider`` is deliberately unseeded
-        # yet read by tools/browser_tool_cloud.py, so the notice must not claim it is never read.
-        (_isolated_hermes_home / "config.yaml").write_text("browser:\n  cloud_provider: local\n")
+        # The check is a DEFAULT_CONFIG walk; ``gateway.proxy_url`` is deliberately unseeded
+        # yet read by gateway/run_turn.py, so the notice must not claim it is never read.
+        (_isolated_hermes_home / "config.yaml").write_text("gateway:\n  proxy_url: http://127.0.0.1:1\n")
 
-        config_command(argparse.Namespace(config_command="get", key="browser.cloud_provider", json=False))
+        config_command(argparse.Namespace(config_command="get", key="gateway.proxy_url", json=False))
 
         captured = capsys.readouterr()
-        assert captured.out.strip() == "local"
+        assert captured.out.strip() == "http://127.0.0.1:1"
         assert "may not read it" in captured.err
         assert "does not read it" not in captured.err
 
@@ -270,7 +315,11 @@ class TestListNavigation:
         assert isinstance(reloaded["custom_providers"], list)
         assert len(reloaded["custom_providers"]) == 2
         # Entry 0 was updated
-        assert reloaded["custom_providers"][0]["api_key"] == "new-a"
+        # The secret moved to .env (#77471); the entry holds the reference.
+        from hermes_cli.config_secret_refs import endpoint_api_key_env
+        env_name = endpoint_api_key_env("https://a.example.com")
+        assert reloaded["custom_providers"][0]["api_key"] == f"${{{env_name}}}"
+        assert f"{env_name}=new-a" in _read_env(_isolated_hermes_home)
         assert reloaded["custom_providers"][0]["name"] == "provider-a"
         assert reloaded["custom_providers"][0]["base_url"] == "https://a.example.com"
         # Entry 1 is untouched
@@ -295,7 +344,8 @@ class TestListNavigation:
         import hermes_yaml as yaml
         reloaded = yaml.safe_load(_read_config(_isolated_hermes_home))
         entry = reloaded["custom_providers"][0]
-        assert entry["api_key"] == "rotated"
+        from hermes_cli.config_secret_refs import endpoint_api_key_env
+        assert entry["api_key"] == f"${{{endpoint_api_key_env('https://a.example.com')}}}"
         assert entry["name"] == "provider-a"
         assert entry["base_url"] == "https://a.example.com"
         assert set(entry["models"].keys()) == {"foo", "bar"}
@@ -415,6 +465,46 @@ class TestSecretRedactionInDisplay:
         assert secret not in captured.out
         assert "Set model.api_key" in captured.out
 
+    def test_redact_config_value_masks_all_digit_secret(self):
+        from hermes_cli.config import redact_config_value
+        # YAML loads an unquoted all-digit password as an int, not a str.
+        cfg = yaml.safe_load(
+            "env:\n  DB_PASSWORD: 48213977261\n  DB_SECRET: 4821.3977\n  USE_TOKEN: true\n  PORT: 5432\n")
+
+        out = redact_config_value(cfg)
+
+        assert "48213977261" not in str(out)
+        assert "4821.3977" not in str(out)
+        assert out["env"]["USE_TOKEN"] is True
+        assert out["env"]["PORT"] == 5432
+
+    def test_set_and_get_mask_all_digit_secret(self, _isolated_hermes_home, capsys):
+        secret = "48213977261"
+        set_config_value("mcp_servers.db.env.DB_PASSWORD", secret)
+        set_output = capsys.readouterr().out
+
+        config_command(argparse.Namespace(
+            config_command="get", key="mcp_servers.db.env.DB_PASSWORD", json=False))
+        leaf_output = capsys.readouterr().out
+        config_command(argparse.Namespace(
+            config_command="get", key="mcp_servers.db", json=False))
+        section_output = capsys.readouterr().out
+
+        assert "Set mcp_servers.db.env.DB_PASSWORD" in set_output
+        for out in (set_output, leaf_output, section_output):
+            assert secret not in out
+
+    def test_set_mapping_value_masks_nested_secret(self, _isolated_hermes_home, capsys):
+        secret = "48213977261"
+        set_config_value("mcp_servers.db.env", f'{{"DB_PASSWORD": {secret}, "PORT": 5432}}')
+        out = capsys.readouterr().out
+
+        assert secret not in out
+        assert "5432" in out
+        saved = yaml.safe_load(_read_config(_isolated_hermes_home))
+        assert saved["mcp_servers"]["db"]["env"]["DB_PASSWORD"] == int(secret)
+
+
 
 # ---------------------------------------------------------------------------
 # #34067: Schema validation for unknown keys
@@ -423,15 +513,18 @@ class TestSecretRedactionInDisplay:
 class TestSchemaValidation:
     """#34067 / #112003 / #114107: only a WRONG-PREFIX path under a known section is provably a typo
     and refused before anything is written (headline case
-    ``agent.terminal.timeout``, correct path ``terminal.timeout``). Every other unknown path — unseeded runtime-read keys
+    ``gateway.discord.gateway_restart_notification``, correct path
+    ``discord.gateway_restart_notification``). Every other unknown path — unseeded runtime-read keys
     and same-section misspellings alike — is written with a post-write notice, because
     DEFAULT_CONFIG is not a complete registry of what the runtime reads.
     """
 
     @pytest.mark.parametrize("key,suggestion", [
-        ("agent.terminal.timeout", "terminal.timeout"),
-        # A misplaced root is refused before it can be persisted as an unused nested option.
-        ("compression.terminal.backend", "terminal.backend"),
+        ("gateway.discord.gateway_restart_notification", "discord.gateway_restart_notification"),
+        # The stray middle segment ``gateway`` fuzzy-matches the sibling ``agent.gateway_timeout``;
+        # the structural wrong-prefix match must win so the path is refused, not written with
+        # a misleading did-you-mean.
+        ("agent.gateway.strict", "gateway.strict"),
     ])
     def test_unknown_subkey_under_known_section_refused_before_write(
         self, key, suggestion, _isolated_hermes_home, capsys
@@ -448,14 +541,17 @@ class TestSchemaValidation:
         assert f"Did you mean: {suggestion}" in err
 
     @pytest.mark.parametrize("key,value,expected,suggestion", [
-        # ``stt.provider`` is read at runtime (tools/transcription_tools.py) but has no seeded
-        # default: a stored value is an explicit user pick, so the schema walk must not refuse it.
-        ("stt.provider", "whisper", "whisper", None),
+        # ``gateway.proxy_url`` is read at runtime (gateway/run_turn.py) but has no seeded
+        # default, so the schema walk must not refuse it.
+        ("gateway.proxy_url", "http://127.0.0.1:1", "http://127.0.0.1:1", None),
         # TRADE-OFF made explicit: a same-section typo (``agent.max_turnz``) is indistinguishable
         # from an unseeded key, so it is written too — the user gets the sibling suggestion
         # (``agent.max_turns``) instead of a refusal.
         ("agent.max_turnz", "50", 50, "agent.max_turns"),
-        ("agent.future_retry_policy", "false", False, None),
+        # ``filter_silence_narration`` is an _EXTRA_KNOWN_ROOT_KEYS top-level form of a nested
+        # gateway setting (gateway/config_loader.py bridge). Its presence in the known roots
+        # must not turn the nested path into a wrong-prefix refusal.
+        ("gateway.filter_silence_narration", "false", False, None),
     ])
     def test_unknown_leaf_under_known_section_is_written_with_notice(
         self, key, value, expected, suggestion, _isolated_hermes_home, capsys
@@ -482,6 +578,14 @@ class TestSchemaValidation:
         assert "not a recognized config key" in capsys.readouterr().out
 
 
+
+
+
+
+
+
+
+
     def test_force_suppresses_notice(self, _isolated_hermes_home, capsys):
         """``--force`` writes unknown keys without the notice (scripted
         forward-compat writes)."""
@@ -498,10 +602,10 @@ class TestValidateConfigKey:
 
     @pytest.mark.parametrize("key", [
         "agent.max_turns",
-        "terminal.timeout",
+        "discord.gateway_restart_notification",
         "mcp_servers.foo.command",
-        "providers.litellm.api_key",
-        "hooks.my_hook.extra.token",
+        "providers.openrouter.api_key",
+        "gateway.platforms.my_platform.extra.token",
         # _EXTRA_KNOWN_ROOT_KEYS: read by the runtime (setup wizard / tools_config save flow)
         # but absent from DEFAULT_CONFIG; they used to trip the false "not a recognized config
         # key" notice with a bogus near-miss suggestion (platform_hints.cli).
@@ -513,8 +617,8 @@ class TestValidateConfigKey:
         assert is_known, f"Expected {key!r} to validate as known"
 
     @pytest.mark.parametrize("key,expected_in_suggestion", [
-        ("agent.terminal.timeout", "terminal.timeout"),
-        ("termina", "terminal"),
+        ("gateway.discord.gateway_restart_notification", "discord.gateway_restart_notification"),
+        ("disco", "discord"),
         ("agent.max_turn", "agent.max_turns"),
         # A typo of an _EXTRA_KNOWN_ROOT_KEYS root points at the real root, not a near-miss.
         ("platform_toolset.cli", "platform_toolsets.cli"),
@@ -543,7 +647,7 @@ class TestValidateConfigKey:
 class TestDisplaySkinTouch:
     """Setting display.skin must bump the named skin file's mtime.
 
-    The local TUI's skin watcher broadcasts ``skin.changed`` on a signature move
+    The gateway's skin watcher broadcasts ``skin.changed`` on a signature move
     of (active name, skin-file mtime). Re-affirming the already-configured skin
     (`hermes config set display.skin X` while it is already X — the recovery
     path when a surface missed the original activation) moves NEITHER part, so
@@ -734,13 +838,12 @@ class TestScalarModelSubKeyPreservation:
         import hermes_yaml as yaml
 
         set_config_value("model", "claude-sonnet")
-        # model.api_key is a sub-key (has a dot), so it stays in config.yaml
         set_config_value("model.api_key", "sk-test")
 
         raw = _read_config(_isolated_hermes_home)
         parsed = yaml.safe_load(raw)
         assert parsed["model"]["default"] == "claude-sonnet"
-        assert parsed["model"]["api_key"] == "sk-test"
+        assert parsed["model"]["api_key"] == "${HERMES_MODEL_API_KEY}"
 
 class TestMalformedYAMLConfigPreservation:
     """#75431: config.yaml with YAML syntax errors must not be overwritten."""
@@ -1062,6 +1165,8 @@ class TestProviderSwitchClearsBaseUrl:
         ("model.provider", "openai-codex", {"provider": "opencode-go", **ROUTE}),  # route IS the target's
         ("model.provider", "mylab", {"provider": "openai", "base_url": "http://10.0.0.5:8000/v1"}),
         ("model.provider", "custom", {"provider": "openai", "base_url": "https://api.openai.com/v1"}),
+        # Typed ``openai`` runs as direct OpenAI, so api.openai.com is its own route.
+        ("model.provider", "openai", {"provider": "openai-api", "base_url": "https://api.openai.com/v1"}),
         ("model.provider", "anthropic", {"provider": "opencode-go", "base_url": "http://proxy.internal:8080/v1"}),
     ])
     def test_route_that_belongs_to_target_is_kept(self, _isolated_hermes_home, capsys, key, target, seed):
@@ -1074,3 +1179,84 @@ class TestProviderSwitchClearsBaseUrl:
         assert "Cleared" not in out
         # Unknown host: kept, but the user is told the old route still applies (from #113725).
         assert ("still applies" in out) == ("proxy.internal" in seed["base_url"])
+
+
+class TestAuxiliaryProviderSwitchClearsStaleRoute:
+    """``config set auxiliary.<task>.provider X`` must drop the previous provider's route exactly
+    like the ``model.provider`` switch does (#141832): a leftover ``base_url`` overrides the new
+    provider (config_defaults: "base_url overrides provider"), so the aux call would post X's
+    credential to the old provider's endpoint — the hazard #113719/#40862 guarded for ``model``."""
+
+    def _seed(self, tmp_path, aux):
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump(
+            {"model": {"provider": "openai"}, "auxiliary": aux}))
+
+    def test_switch_drops_stale_aux_route(self, _isolated_hermes_home, capsys):
+        target = "anthropic"
+        self._seed(_isolated_hermes_home, {"vision": {
+            "provider": "openai-api", "base_url": "https://api.openai.com/v1",
+            "api_mode": "chat_completions"}})
+        set_config_value("auxiliary.vision.provider", target)
+        vision = yaml.safe_load(_read_config(_isolated_hermes_home))["auxiliary"]["vision"]
+        assert vision == {"provider": target}
+        out = capsys.readouterr().out
+        assert "Cleared" in out and "openai-api" in out
+        assert "auxiliary.vision.base_url (https://api.openai.com/v1)" in out
+
+    def test_route_owned_by_target_is_kept(self, _isolated_hermes_home, capsys):
+        self._seed(_isolated_hermes_home, {"vision": {
+            "provider": "opencode-go", "base_url": "https://chatgpt.com/backend-api/codex",
+            "api_mode": "codex_responses"}})
+        set_config_value("auxiliary.vision.provider", "openai-codex")
+        vision = yaml.safe_load(_read_config(_isolated_hermes_home))["auxiliary"]["vision"]
+        assert vision == {"provider": "openai-codex",
+                          "base_url": "https://chatgpt.com/backend-api/codex",
+                          "api_mode": "codex_responses"}
+        out = capsys.readouterr().out
+        assert "Cleared" not in out
+
+    def test_switch_drops_old_endpoints_key(self, _isolated_hermes_home, capsys):
+        # An aux api_key/key_env is passed to whatever provider the block names, so once the
+        # route is gone the old endpoint's key would be sent to the new provider.
+        self._seed(_isolated_hermes_home, {"vision": {
+            "provider": "openai-api", "base_url": "https://api.openai.com/v1",
+            "api_key": "sk-openai-old", "key_env": "OLD_KEY"}})
+        set_config_value("auxiliary.vision.provider", "anthropic")
+        vision = yaml.safe_load(_read_config(_isolated_hermes_home))["auxiliary"]["vision"]
+        assert vision == {"provider": "anthropic"}
+        assert "auxiliary.vision.api_key" in capsys.readouterr().out
+
+    def test_key_set_before_first_provider_is_kept(self, _isolated_hermes_home):
+        # No previous provider and no route: the key just set belongs to the provider set next.
+        # The key itself lives in .env; config.yaml keeps its reference (#77471).
+        self._seed(_isolated_hermes_home, {"vision": {"provider": "auto"}})
+        set_config_value("auxiliary.vision.api_key", "sk-new")
+        set_config_value("auxiliary.vision.provider", "anthropic")
+        vision = yaml.safe_load(_read_config(_isolated_hermes_home))["auxiliary"]["vision"]
+        assert vision == {"provider": "anthropic", "api_key": "${AUXILIARY_VISION_API_KEY}"}
+        assert "AUXILIARY_VISION_API_KEY=sk-new" in _read_env(_isolated_hermes_home)
+
+    # llm.example.com: unknown host, kept with a warning; api.openai.com: dropped, "Cleared" notice.
+    @pytest.mark.parametrize("host", ["llm.example.com", "api.openai.com"])
+    def test_notice_masks_url_credentials(self, _isolated_hermes_home, capsys, host):
+        self._seed(_isolated_hermes_home, {"vision": {
+            "provider": "custom", "base_url": f"https://bob:hunter2secret@{host}/v1"}})
+        set_config_value("auxiliary.vision.provider", "anthropic")
+        out = capsys.readouterr().out
+        assert "auxiliary.vision.base_url" in out and "hunter2secret" not in out
+
+    def test_auto_block_with_dropped_route_loses_its_key(self, _isolated_hermes_home):
+        # auto + base_url + api_key is a live custom route (the resolver pairs them); once the switch
+        # drops that base_url, the key belongs to the dropped endpoint, not the provider being set.
+        self._seed(_isolated_hermes_home, {"vision": {
+            "provider": "auto", "base_url": "https://api.openai.com/v1", "api_key": "sk-old"}})
+        set_config_value("auxiliary.vision.provider", "anthropic")
+        vision = yaml.safe_load(_read_config(_isolated_hermes_home))["auxiliary"]["vision"]
+        assert vision == {"provider": "anthropic"}
+
+    def test_kept_route_keeps_its_key(self, _isolated_hermes_home):
+        self._seed(_isolated_hermes_home, {"vision": {
+            "provider": "opencode-go", "base_url": "https://chatgpt.com/backend-api/codex", "key_env": "CODEX_KEY"}})
+        set_config_value("auxiliary.vision.provider", "openai-codex")
+        vision = yaml.safe_load(_read_config(_isolated_hermes_home))["auxiliary"]["vision"]
+        assert vision["key_env"] == "CODEX_KEY"

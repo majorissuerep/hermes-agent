@@ -118,17 +118,18 @@ def _assert_user_stores_untouched(home, before):
     pytest.param("scope", "managed by your administrator", id="managed-scope"),
     pytest.param("install", "managed by nixos", id="package-managed"),
 ])
-def test_native_credential_lifecycle_refuses_locked_key_without_touching_stores(pinned_env, monkeypatch, method, lock, refusal):
-    from hermes_cli.credential_lifecycle import save_provider_env_credential, remove_provider_env_credential
+def test_api_env_write_of_locked_key_is_refused_and_writes_nothing(pinned_env, monkeypatch, method, lock, refusal):
+    from fastapi.testclient import TestClient
+
+    from hermes_cli.web_server import _SESSION_TOKEN, app
 
     if lock == "install":
         monkeypatch.setenv("HERMES_MANAGED", "nixos")
     home, before = pinned_env
-    with pytest.raises(ValueError, match=refusal):
-        if method == "PUT":
-            save_provider_env_credential("DEEPSEEK_API_KEY", NEW_KEY)
-        else:
-            remove_provider_env_credential("DEEPSEEK_API_KEY")
+    body = {"key": "DEEPSEEK_API_KEY", **({"value": NEW_KEY} if method == "PUT" else {})}
+    resp = TestClient(app).request(method, "/api/env", json=body, headers={"X-Hermes-Session-Token": _SESSION_TOKEN})
+    assert resp.status_code == 400
+    assert refusal in resp.json()["detail"]
     _assert_user_stores_untouched(home, before)
 
 
@@ -163,7 +164,7 @@ def anthropic_homes(tmp_path, monkeypatch):
 
 
 def _disconnect(slug):
-    from tui_runtime import server
+    from tui_gateway import server
 
     return server._methods["model.disconnect"](1, {"slug": slug})
 
@@ -180,3 +181,5 @@ def test_disconnect_on_a_package_managed_install_still_clears_the_auth_store(ant
 
 
 # ── bulk save strips managed leaves ──────────────────────────────────────────
+
+

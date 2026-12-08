@@ -39,14 +39,19 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Sequence
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Optional
 
+from pm import receipt as pm_receipt
+
 logger = logging.getLogger(__name__)
 
 _RECEIPT_KEEP = 20  # keep the last N receipts in the root home's receipt directory
+_PM_ONLY_KEYS = frozenset({"venv_rebuild", "feature_list", "refusal", "plugin_checks"})
+_UPDATE_POINTERS = (pm_receipt.LATEST_UPDATE_FILENAME, pm_receipt.LATEST_FILENAME)
 #: Terminal records finalized by THIS process, by update id (see ``finalized_receipt``).
 _FINALIZED: dict[str, dict[str, Any]] = {}
 COMMAND_BOUNDARY_STOP_REASON = "completed at command boundary"
@@ -146,7 +151,7 @@ class UpdateReceipt:
 
     def __init__(self) -> None:
         self.data: dict[str, Any] = {
-            "schema": 1, "started_at": _utc_now_iso(), "finished_at": None,
+            "schema": 1, "kind": "update", "started_at": _utc_now_iso(), "finished_at": None,
             "argv": list(sys.argv), "pid": os.getpid(),
             "outcome": "running",  # running | success | partial | failed
             "pre_update": _code_identity(), "post_update": {},
@@ -204,7 +209,7 @@ class UpdateReceipt:
             persisted["skipped"] = _str_records(
                 fresh_recovery.get("skipped", []), ("profile", "kind", "supervisor", "reason")
             )
-            # ``hermes serve`` hosts tui_runtime and is not a gateway profile, so neither the
+            # ``hermes serve`` hosts tui_gateway and is not a gateway profile, so neither the
             # per-profile buckets above nor the fleet-version matrix can describe it. Persist its
             # unit outcomes and any process that survived on the pre-update generation, or the
             # receipt keeps claiming a clean recovery the operator's box contradicts.
@@ -247,11 +252,106 @@ def _receipt_dirs() -> list[Path]:
     return [root] if profile.resolve() == root.resolve() else [root, profile]
 
 
+def _is_update_receipt(record: Any) -> bool:
+    """True when ``record`` is an update receipt (new ``kind="update"`` or pre-PMF-01 legacy)."""
+    if not isinstance(record, dict):
+        return False
+    kind = record.get("kind")
+    if kind is not None and kind != "update":
+        return False
+    return not any(key in record for key in _PM_ONLY_KEYS)
+
+
+def _latest_matches_update(
+    current_latest: Optional[dict[str, Any]],
+    update_id: Optional[str],
+    *,
+    legacy_match: bool = False,
+) -> bool:
+    if not _is_update_receipt(current_latest) or current_latest is None:
+        return False
+    if update_id:
+        return current_latest.get("update_id") == update_id
+    return legacy_match
+
+
+def _mirror_dirs(primary: Path) -> list[Path]:
+    primary_resolved = primary.resolve()
+    return [d for d in _receipt_dirs() if d.resolve() != primary_resolved]
+
+
 def _write_latest(payload: bytes) -> None:
-    """Replace ``latest.json`` in every store a reader of this home consults."""
-    for directory in _receipt_dirs():
-        directory.mkdir(parents=True, exist_ok=True)
-        _write_receipt(directory / "latest.json", json.loads(payload))
+    """Replace update and any-kind pointers in every store a reader of this home consults."""
+    pm_receipt.publish_pointers(_receipt_dirs(), payload, pointers=_UPDATE_POINTERS)
+
+
+def _write_update_pointers(directory: Path, payload: bytes, names: Sequence[str] = _UPDATE_POINTERS) -> None:
+    """Replace each pointer on its own (the caller holds ``directory``'s lock): a failed
+    ``latest-update.json`` replace (on Windows, a reader holding it open) must not cost ``latest.json``."""
+    for name in names:
+        with suppress(OSError):
+            pm_receipt.write_receipt_bytes(directory / name, payload)
+
+
+def _mirror_update_pointers(primary: Path, payload: bytes) -> None:
+    for mirror in _mirror_dirs(primary):
+        with suppress(OSError), pm_receipt.receipt_lock(mirror):
+            _write_update_pointers(mirror, payload)
+
+
+def _refresh_update_pointers_locked(
+    directory: Path,
+    payload: bytes,
+    update_id: Optional[str],
+    *,
+    legacy_match: bool = False,
+    write_update_pointer: bool = False,
+) -> None:
+    current_update = pm_receipt.read_receipt_file(directory / pm_receipt.LATEST_UPDATE_FILENAME)
+    current_latest = pm_receipt.read_receipt_file(directory / pm_receipt.LATEST_FILENAME)
+    update_matches = (
+        write_update_pointer
+        or (current_update is not None and bool(update_id) and current_update.get("update_id") == update_id)
+        or (
+            current_update is None
+            and _is_update_receipt(current_latest)
+            and current_latest is not None
+            and bool(update_id)
+            and current_latest.get("update_id") == update_id
+        )
+    )
+    names = [pm_receipt.LATEST_UPDATE_FILENAME] if update_matches else []
+    if _latest_matches_update(current_latest, update_id, legacy_match=legacy_match):
+        names.append(pm_receipt.LATEST_FILENAME)
+    _write_update_pointers(directory, payload, names)
+
+
+def _refresh_mirror_pointers(
+    primary: Path,
+    payload: bytes,
+    update_id: Optional[str],
+    *,
+    legacy_match: bool = False,
+    write_update_pointer: bool = False,
+) -> None:
+    for mirror in _mirror_dirs(primary):
+        with suppress(OSError), pm_receipt.receipt_lock(mirror):
+            _refresh_update_pointers_locked(
+                mirror,
+                payload,
+                update_id,
+                legacy_match=legacy_match,
+                write_update_pointer=write_update_pointer,
+            )
+
+
+def _newest_valid(paths: list[Path], *, predicate=None) -> Optional[dict[str, Any]]:
+    ordered = sorted(paths, key=pm_receipt.safe_mtime, reverse=True)
+    for path in ordered:
+        payload = pm_receipt.read_receipt_file(path)
+        if payload is not None and (predicate is None or predicate(payload)):
+            return payload
+    return None
 
 
 def _run_file(directory: Path, data: dict[str, Any]) -> Path:
@@ -271,48 +371,119 @@ def read_run_record(update_id: str) -> Optional[tuple[Path, dict[str, Any]]]:
     with suppress(OSError):
         for path in _receipt_dir().glob(f"update_*_{update_id}.json"):
             with suppress(OSError, ValueError):
-                record = json.loads(_read_receipt_text(path))
+                record = json.loads(path.read_text(encoding="utf-8-sig"))
                 if isinstance(record, dict) and record.get("update_id") == update_id:
                     return path, record
     return None
 
 
+# Same 5 ms self-incarnation window as update_lock._OWN_CREATE_TIME_EPSILON: a fresh PID
+# namespace (bwrap, containers) hands a killed updater's PID to the next run within 2 s.
+_OWN_CREATE_TIME_EPSILON = 0.005
+
+
+def _stamp_boot_identity(record: dict[str, Any], pid: int, create_time: Any, boot_key: str) -> None:
+    from hermes_cli.process_identity import _live_boot_id, _verified_boot_start
+
+    live_boot_id = _live_boot_id()
+    if live_boot_id is None:
+        return
+    record_boot_id = record.get("boot_id")
+    if not isinstance(record_boot_id, str):
+        record["boot_id"] = live_boot_id
+        record_boot_id = live_boot_id
+    if record_boot_id != live_boot_id or record.get(boot_key) is not None:
+        return
+    boot = _verified_boot_start(pid, create_time)
+    if boot is not None:
+        record[boot_key] = boot
+
+
 def _persist_running(data: dict[str, Any]) -> None:
     """Write the open run to disk: a killed update still leaves its own record. Never raises."""
     with suppress(Exception):
-        from hermes_cli.runtime_state import _atomic_bytes
-
         directory = _receipt_dir()
-        directory.mkdir(parents=True, exist_ok=True)
         path = _run_file(directory, data)
-        # A completion child can finalize while its parent still holds the pre-child
-        # context. That stale running snapshot must never undo the terminal receipt.
-        stored = read_run_record(str(data.get("update_id")))
-        if stored is not None and stored[1].get("finished_at"):
-            return
-        from hermes_platform.child_processes import process_create_time
+        from hermes_cli.process_identity import _process_create_time
 
-        payload = (json.dumps({**data, "writer_pid": os.getpid(),
-                               "writer_create_time": process_create_time(os.getpid())},
-                              indent=2, default=str) + "\n").encode("utf-8")
-        _write_receipt(path, json.loads(payload))
-        _write_latest(payload)
+        payload: Optional[bytes] = None
+        with pm_receipt.receipt_lock(directory):
+            # A completion child can finalize while its parent still holds the pre-child
+            # context. That stale running snapshot must never undo the terminal receipt.
+            stored = read_run_record(str(data.get("update_id")))
+            if stored is not None and stored[1].get("finished_at"):
+                return
+            writer_pid = os.getpid()
+            writer_create_time = _process_create_time(writer_pid)
+            record = {key: value for key, value in data.items() if key != "writer_boot_start"}
+            record["kind"] = "update"
+            record["writer_pid"] = writer_pid
+            record["writer_create_time"] = writer_create_time
+            _stamp_boot_identity(record, writer_pid, writer_create_time, "writer_boot_start")
+            payload = pm_receipt.encode_receipt(record)
+            pm_receipt.write_receipt_bytes(path, payload)
+            _write_update_pointers(directory, payload)
+        if payload is not None:
+            _mirror_update_pointers(directory, payload)
+
+
+def _matches_this_process(create_time: Any, boot: Optional[float]) -> bool:
+    from hermes_cli.process_identity import _process_create_time, boot_start
+
+    if boot is not None and not isinstance(boot, bool):
+        try:
+            boot_value = float(boot)
+        except (TypeError, ValueError):
+            boot_value = None
+        if boot_value is not None:
+            if boot_value < 0:
+                return False
+            try:
+                import psutil
+            except ImportError:
+                live_boot = None
+            else:
+                try:
+                    live_boot = boot_start(psutil.Process(os.getpid()))
+                except (psutil.Error, OSError, AttributeError):
+                    live_boot = None
+            if live_boot is not None:
+                return live_boot == boot_value
+    own_ct = _process_create_time(os.getpid())
+    if own_ct is None:
+        return create_time is None
+    if create_time is None or isinstance(create_time, bool):
+        return False
+    try:
+        return abs(own_ct - float(create_time)) <= _OWN_CREATE_TIME_EPSILON
+    except (TypeError, ValueError):
+        return False
 
 
 def _owner_alive(record: dict[str, Any]) -> bool:
-    from hermes_platform.child_processes import pid_alive_matches
+    from hermes_cli.process_identity import _entry_boot, _pid_alive_matches
 
-    identities = {}
-    for key, time_key in (("pid", "pid_create_time"), ("writer_pid", "writer_create_time")):
+    identities: dict[int, tuple[Any, Optional[float]]] = {}
+    for key, time_key, boot_key in (
+        ("pid", "pid_create_time", "pid_boot_start"),
+        ("writer_pid", "writer_create_time", "writer_boot_start"),
+    ):
         pid = record.get(key)
-        if isinstance(pid, int) and pid > 0:
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
             # Older receipts recorded no writer incarnation. Do not let a duplicate
             # bare PID override the original owner's proven creation-time mismatch.
             create_time = record.get(time_key)
-            if pid not in identities or identities[pid] is None:
-                identities[pid] = create_time
-    return any(pid_alive_matches(pid, create_time) is not False
-               for pid, create_time in identities.items())
+            boot = _entry_boot(record, boot_key)
+            if pid not in identities or (identities[pid][0] is None and identities[pid][1] is None):
+                identities[pid] = (create_time, boot)
+    own_pid = os.getpid()
+    for pid, (create_time, boot) in identities.items():
+        if pid == own_pid:
+            if _matches_this_process(create_time, boot):
+                return True
+        elif _pid_alive_matches(pid, create_time, boot=boot) is not False:
+            return True
+    return False
 
 
 def reconcile_interrupted_runs() -> list[dict[str, Any]]:
@@ -323,25 +494,33 @@ def reconcile_interrupted_runs() -> list[dict[str, Any]]:
     whatever ran before it. Never raises.
     """
     interrupted: list[dict[str, Any]] = []
+    refreshed: list[tuple[Optional[str], bytes]] = []
     with suppress(Exception):
-        from hermes_cli.runtime_state import _atomic_bytes
-
         directory = _receipt_dir()
-        latest = read_latest_receipt() or {}
-        for path in sorted(directory.glob("update_*.json"), key=lambda p: p.stat().st_mtime)[-_RECEIPT_KEEP:]:
-            with suppress(Exception):
-                record = json.loads(_read_receipt_text(path))
-                if not isinstance(record, dict) or record.get("outcome") != "running" or _owner_alive(record):
-                    continue
-                stages = record.get("stages") or []
-                last = stages[-1].get("name") if stages and isinstance(stages[-1], dict) else None
-                record.update(outcome="interrupted", interrupted_detected_at=_utc_now_iso(),
-                              stop_reason=f"process exited during the update (last stage: {last or 'start'})")
-                payload = (json.dumps(record, indent=2, default=str) + "\n").encode("utf-8")
-                _write_receipt(path, json.loads(payload))
-                if latest.get("update_id") == record.get("update_id"):
-                    _write_latest(payload)
-                interrupted.append(record)
+        if directory.is_dir():
+            with pm_receipt.receipt_lock(directory):
+                archives = sorted(directory.glob("update_*.json"), key=pm_receipt.safe_mtime)[-_RECEIPT_KEEP:]
+                for path in archives:
+                    with suppress(Exception):
+                        record = pm_receipt.read_receipt_file(path)
+                        if record is None or record.get("outcome") != "running" or _owner_alive(record):
+                            continue
+                        stages = record.get("stages") or []
+                        last = stages[-1].get("name") if stages and isinstance(stages[-1], dict) else None
+                        record.update(
+                            kind="update",
+                            outcome="interrupted",
+                            interrupted_detected_at=_utc_now_iso(),
+                            stop_reason=f"process exited during the update (last stage: {last or 'start'})",
+                        )
+                        payload = pm_receipt.encode_receipt(record)
+                        pm_receipt.write_receipt_bytes(path, payload)
+                        uid = record.get("update_id")
+                        _refresh_update_pointers_locked(directory, payload, uid)
+                        refreshed.append((uid, payload))
+                        interrupted.append(record)
+            for uid, payload in refreshed:
+                _refresh_mirror_pointers(directory, payload, uid)
     for record in interrupted:
         print(f"⚠ The previous update ({record.get('started_at')}) was interrupted before it finished "
               f"({record.get('stop_reason')}); this update completes the work it still owed.")
@@ -360,13 +539,15 @@ def begin_update_receipt(*, previous: dict | None = None, correlation_id: str | 
         if previous:
             receipt.data.update(copy.deepcopy(previous))
         receipt.correlation_id = correlation_id or receipt.correlation_id
-        receipt.data.update(update_id=receipt.correlation_id, outcome="running", finished_at=None)
+        receipt.data.update(kind="update", update_id=receipt.correlation_id, outcome="running", finished_at=None)
         # A handoff receipt from an older interpreter may predate the field.
         receipt.data["correlation_id"] = receipt.data.get("correlation_id") or _launcher_correlation_id()
         with suppress(Exception):
-            from hermes_platform.child_processes import process_create_time
+            from hermes_cli.process_identity import _process_create_time
 
-            receipt.data.setdefault("pid_create_time", process_create_time(receipt.data["pid"]))
+            pid = receipt.data["pid"]
+            receipt.data.setdefault("pid_create_time", _process_create_time(pid))
+            _stamp_boot_identity(receipt.data, pid, receipt.data.get("pid_create_time"), "pid_boot_start")
         if not previous:
             reconcile_interrupted_runs()
         # The running record is about to replace latest.json: snapshot the previous record's
@@ -378,8 +559,9 @@ def begin_update_receipt(*, previous: dict | None = None, correlation_id: str | 
                 rows = list((prior.get("plan") or {}).get("runtimes") or [])
                 rows += list(prior.get("pending_manual_serves") or [])
                 rows += list(prior.get("carried_manual_serves") or [])  # a run killed before finalize
-                receipt.data["carried_manual_serves"] = [
-                    row for row in rows if isinstance(row, dict) and row.get("supervisor") == "manual-serve"]
+                from hermes_cli.update_serve_obligations import is_reminder_row
+
+                receipt.data["carried_manual_serves"] = [row for row in rows if is_reminder_row(row)]
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("Could not start update receipt: %s", exc)
         return
@@ -443,18 +625,23 @@ def record_user_action(step: str, reason: str) -> None:
 
 def amend_terminal_followup(update_id: str, step: str, reason: str) -> None:
     """A follow-up that failed after the run's receipt was finalized lands on that receipt. Never raises."""
-    found = read_run_record(update_id)
-    if found is None:
+    directory = _receipt_dir()
+    if not directory.is_dir():
         return
-    path, record = found
-    record.setdefault("followups", []).append({"step": step, "reason": reason, "at": _utc_now_iso()})
-    payload = (json.dumps(record, indent=2, default=str) + "\n").encode("utf-8")
+    payload: Optional[bytes] = None
     with suppress(Exception):  # an unwritable store: the printed follow-up line still names it
-        from hermes_cli.runtime_state import _atomic_bytes
-
-        _write_receipt(path, json.loads(payload))
-        if (read_latest_receipt() or {}).get("update_id") == update_id:
-            _write_latest(payload)
+        with pm_receipt.receipt_lock(directory):
+            found = read_run_record(update_id)
+            if found is None:
+                return
+            path, record = found
+            record.setdefault("kind", "update")
+            record.setdefault("followups", []).append({"step": step, "reason": reason, "at": _utc_now_iso()})
+            payload = pm_receipt.encode_receipt(record)
+            pm_receipt.write_receipt_bytes(path, payload)
+            _refresh_update_pointers_locked(directory, payload, update_id)
+        if payload is not None:
+            _refresh_mirror_pointers(directory, payload, update_id)
 
 
 def owe_followup(update_id: Optional[str], step: str, reason: str, **retry: str) -> None:
@@ -672,8 +859,6 @@ def finalize_update_receipt(outcome: str, fleet: list | None = None, stop_reason
         # this update's own. ONE file still carries the whole story
         # (desktop reads a single latest.json).
         try:
-            from pm import receipt as pm_receipt
-
             sync = pm_receipt.last_for_update(receipt.correlation_id, consume=True)
             if isinstance(sync, dict):
                 for key in ("venv_rebuild", "plugin_bisect", "feature_list", "steps", "exit_code"):
@@ -687,17 +872,16 @@ def finalize_update_receipt(outcome: str, fleet: list | None = None, stop_reason
                     receipt.data["pm_refusal"] = sync["refusal"]
         except Exception as exc:  # pragma: no cover — embedding is additive
             logger.debug("pm sync-section embed skipped: %s", exc)
+        receipt.data["kind"] = "update"
         directory = _receipt_dir()
-        directory.mkdir(parents=True, exist_ok=True)
-        # Unique name: stamp+pid collides for nested/concurrent receipts in
-        # the same process+second — the correlation id makes the name unique
-        # per update run. Atomic write for BOTH the stamped receipt and the
-        # latest.json pointer (no torn readers).
+        # The run's own file (named at begin): the durable running record becomes terminal.
         path = _run_file(directory, receipt.data)
-        _write_receipt(path, receipt.data)
-        with suppress(Exception):  # stable pointer for every profile
-            _write_latest((json.dumps(receipt.data, indent=2, default=str) + "\n").encode("utf-8"))
-        _prune_old_receipts(directory)
+        payload = pm_receipt.encode_receipt(receipt.data)
+        with pm_receipt.receipt_lock(directory):
+            pm_receipt.write_receipt_bytes(path, payload)
+            _write_update_pointers(directory, payload)  # stable pointers for the dashboard/desktop
+            _prune_old_receipts(directory)
+        _mirror_update_pointers(directory, payload)
         _publish_shared_metrics(receipt.data)
         return path
     except Exception as exc:
@@ -800,7 +984,7 @@ def _bare_collection_enabled() -> Optional[bool]:
     from hermes_constants import get_hermes_home
 
     try:
-        (get_hermes_home() / "config.yaml").stat()
+        (get_hermes_home() / "config.yaml").stat()  # config-reader: ok — bare interpreter has no config stack; presence probe only
     except FileNotFoundError:
         return False
     except OSError:
@@ -813,7 +997,6 @@ def _park_metric_receipt(data: dict[str, Any], enabled: Optional[bool]) -> None:
     records them when collection is on, ``begin_process`` purges them when it is off. Collection
     known off: park nothing and purge what an earlier run parked."""
     from hermes_constants import get_hermes_home
-    from hermes_cli.runtime_state import _atomic_bytes
 
     pending = get_hermes_home() / "telemetry" / "shared_metrics" / "pending_updates"  # = PENDING_DIRNAME
     if enabled is False:
@@ -822,7 +1005,10 @@ def _park_metric_receipt(data: dict[str, Any], enabled: Optional[bool]) -> None:
         shutil.rmtree(pending, ignore_errors=True)  # opted out: nothing parked may be counted later
         return
     pending.mkdir(parents=True, exist_ok=True)
-    _atomic_bytes(pending / f"{data.get('update_id')}.json", json.dumps(_metric_receipt(data), default=str).encode())
+    pm_receipt.write_receipt_bytes(
+        pending / f"{data.get('update_id')}.json",
+        json.dumps(_metric_receipt(data), default=str).encode(),
+    )
 
 
 def _publish_shared_metrics(data: dict[str, Any]) -> None:
@@ -895,16 +1081,21 @@ def resume_run_record() -> Optional[Path]:
     """
     current = _current.get()
     found = read_run_record(str(current.data.get("update_id"))) if current is not None else None
-    if found is None:
+    if current is None or found is None:
         return None
     path, record = found
     if record.get("finished_at"):
+        token = getattr(current, "current_token", None)
         try:
-            _current.reset(current.current_token)
+            if token is not None:
+                _current.reset(token)
+            else:
+                _current.set(None)
         except ValueError:  # token from another context: pop THIS context only
             _current.set(None)
         return path
-    record.pop("writer_pid", None)
+    for key in ("writer_pid", "writer_create_time", "writer_boot_start"):
+        record.pop(key, None)
     clone = copy.copy(current)
     clone.data = record
     _current.set(clone)
@@ -926,23 +1117,36 @@ def finalize_interrupted_update_receipt(stop_reason: str, *, exit_code: int = 13
     if closed is not None:  # the completion child already closed the run
         return closed
     with suppress(Exception):
-        clone = copy.copy(_current.get())
-        clone.data = copy.deepcopy(clone.data)
-        clone.data["exit_code"] = int(exit_code)
-        _current.set(clone)
+        active = _current.get()
+        if active is not None:
+            clone = copy.copy(active)
+            clone.data = copy.deepcopy(clone.data)
+            clone.data["exit_code"] = int(exit_code)
+            _current.set(clone)
     return finalize_update_receipt("interrupted", stop_reason=stop_reason)
 
 
 def _prune_old_receipts(directory: Path) -> None:
     with suppress(Exception):
-        receipts = (p for p in directory.glob("update_*.json") if p.is_file())
-        for stale in sorted(receipts, key=lambda p: p.stat().st_mtime, reverse=True)[_RECEIPT_KEEP:]:
-            with suppress(OSError):
-                stale.unlink()
+        pm_receipt.rotate_receipts(directory, "update_*.json", keep=_RECEIPT_KEEP, by_mtime=True)
+
+
+def _load_settle_target(directory: Path) -> tuple[Optional[dict[str, Any]], bool]:
+    """Current update receipt in ``directory`` for fleet settlement, plus whether it came from
+    legacy ``latest.json`` (no ``latest-update.json`` yet)."""
+    update_pointer = directory / pm_receipt.LATEST_UPDATE_FILENAME
+    receipt = pm_receipt.read_receipt_file(update_pointer)
+    if _is_update_receipt(receipt):
+        return receipt, False
+    legacy = pm_receipt.read_receipt_file(directory / pm_receipt.LATEST_FILENAME)
+    if _is_update_receipt(legacy):
+        return legacy, not update_pointer.is_file()
+    archives = [p for p in directory.glob("update_*.json") if p.is_file()]
+    return _newest_valid(archives, predicate=_is_update_receipt), False
 
 
 def settle_latest_receipt_fleet(fleet: list[dict[str, Any]], *, discharges) -> bool:
-    """Record on ``latest.json`` that the fleet it still reports as owed now serves the checkout.
+    """Record on ``latest-update.json`` that the fleet it still reports as owed now serves the checkout.
 
     A failed receipt whose plan rows cannot be matched to a live gateway (unknown identity,
     pre-pull SHAs) keeps ``hermes update`` exiting 1 and every CLI start warning about mixed
@@ -950,104 +1154,144 @@ def settle_latest_receipt_fleet(fleet: list[dict[str, Any]], *, discharges) -> b
     caller has just verified every live row is current at the checkout SHA; persisting that
     matrix as the receipt's post-restart ``fleet`` (and un-flagging ``gateway_restart``) is what
     lets the stale-runtime readers see the recovery. ``discharges(settled_receipt)`` decides on
-    the in-memory copy; ``latest.json`` is rewritten only when it answers True, so a catch-up
-    that still owes the restart leaves the receipt byte-identical. Only the ``latest.json`` pointer is
-    rewritten; the archived per-run file keeps the original outcome. Never raises.
+    the in-memory copy; pointers are rewritten under ``.pm-write.lock`` only when it answers True,
+    so a catch-up that still owes the restart leaves the receipt byte-identical. Only the update
+    pointer (and ``latest.json`` when it still names the same update) is rewritten; the archived
+    per-run file keeps the original outcome. Never raises.
     """
     try:
-        from hermes_security.io import atomic_write_state_json, read_state_text
-
-        path = _receipt_dir() / "latest.json"
-        receipt = json.loads(read_state_text(path, purpose="state"))
-        if not isinstance(receipt, dict):
+        directory = _receipt_dir()
+        if not directory.is_dir():
             return False
-        receipt["fleet"] = list(fleet)
-        gateway_restart = receipt.get("gateway_restart")
-        if not isinstance(gateway_restart, dict):
-            gateway_restart = {}
-        gateway_restart.update({"incomplete": False, "phase_error": ""})
-        gateway_restart["settled_from_live_fleet_at"] = _utc_now_iso()
-        receipt["gateway_restart"] = gateway_restart
-        if not discharges(receipt):
-            return False
-        _write_latest((json.dumps(receipt, indent=2, default=str) + "\n").encode("utf-8"))
+        payload: Optional[bytes] = None
+        update_id: Optional[str] = None
+        from_legacy_latest = False
+        with pm_receipt.receipt_lock(directory):
+            receipt, from_legacy_latest = _load_settle_target(directory)
+            if receipt is None:
+                return False
+            receipt["kind"] = "update"
+            receipt["fleet"] = list(fleet)
+            gateway_restart = receipt.get("gateway_restart")
+            if not isinstance(gateway_restart, dict):
+                gateway_restart = {}
+            gateway_restart.update({"incomplete": False, "phase_error": ""})
+            gateway_restart["settled_from_live_fleet_at"] = _utc_now_iso()
+            receipt["gateway_restart"] = gateway_restart
+            if not discharges(receipt):
+                return False
+            update_id = receipt.get("update_id")
+            payload = pm_receipt.encode_receipt(receipt)
+            _refresh_update_pointers_locked(
+                directory,
+                payload,
+                update_id,
+                legacy_match=from_legacy_latest,
+                write_update_pointer=True,
+            )
+        if payload is not None:
+            _refresh_mirror_pointers(
+                directory,
+                payload,
+                update_id,
+                legacy_match=from_legacy_latest,
+                write_update_pointer=True,
+            )
         return True
     except Exception as exc:
         logger.debug("Could not settle latest update receipt from the live fleet: %s", exc)
         return False
 
 
-def _read_receipt_text(path: Path) -> str:
-    from hermes_cli.update_vault import has_owner
+def _closed_run_record(record: dict[str, Any]) -> dict[str, Any]:
+    """``record``, or its run's own archive when that archive closed the run ``record`` shows open.
 
-    if has_owner():
-        from pm.state_io import read_text
-    else:
-        from hermes_security.io import read_state_text as read_text
-    return read_text(path, purpose="state").removeprefix("\ufeff")
-
-
-def _write_receipt(path: Path, data: dict) -> None:
-    from hermes_cli.update_vault import has_owner
-
-    if has_owner():
-        from pm.filesystem import durable_write_bytes
-        from pm.state_io import encode
-
-        durable_write_bytes(path, encode(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", purpose="state"))
-    else:
-        from hermes_security.io import atomic_write_state_json
-
-        atomic_write_state_json(path, data, purpose="state")
+    A pre-PMF-01 parent closes the run its new completion child left open (Ctrl-C mid-update)
+    through its already-loaded writer, which rewrites the archive and ``latest.json`` but never
+    ``latest-update.json``. ``_persist_running`` never reopens a closed run, so the open copy is
+    stale. A closed pointer stays as it is: fleet settlement rewrites the pointer, not the archive.
+    """
+    update_id = record.get("update_id")
+    if record.get("finished_at") or not update_id:
+        return record
+    found = read_run_record(str(update_id))
+    return found[1] if found is not None and found[1].get("finished_at") else record
 
 
 def read_latest_receipt() -> Optional[dict[str, Any]]:
-    """Read the most recent update receipt, or None. Never raises."""
+    """Read the most recent update receipt (``latest-update.json``), or None. Never raises."""
     with suppress(Exception):
-        from hermes_cli.update_vault import has_owner
-
-        if has_owner():
-            from pm.state_io import read_text
-        else:
-            from hermes_security.io import read_state_text as read_text
-
-        # The newest pointer wins (the root on a tie): the last writer of either store, exactly
-        # as when updater and pm shared one folder.
-        points = [d / "latest.json" for d in _receipt_dirs() if (d / "latest.json").is_file()]
-        if not points:
-            return None
-        path = max(points, key=lambda p: p.stat().st_mtime)
-        payload = json.loads(read_text(path, purpose="state").removeprefix("\ufeff"))
-        return payload if isinstance(payload, dict) else None
+        dirs = _receipt_dirs()
+        update_points = [
+            d / pm_receipt.LATEST_UPDATE_FILENAME
+            for d in dirs
+            if (d / pm_receipt.LATEST_UPDATE_FILENAME).is_file()
+        ]
+        found = _newest_valid(update_points, predicate=_is_update_receipt)
+        if found is not None:
+            return _closed_run_record(found)
+        legacy_points = [
+            d / pm_receipt.LATEST_FILENAME
+            for d in dirs
+            if (d / pm_receipt.LATEST_FILENAME).is_file()
+        ]
+        found = _newest_valid(legacy_points, predicate=_is_update_receipt)
+        if found is not None:
+            return found
+        archives = [p for d in dirs for p in d.glob("update_*.json") if p.is_file()]
+        return _newest_valid(archives, predicate=_is_update_receipt)
     return None
 
 
 def read_receipt_for_action(action_id: str) -> Optional[dict[str, Any]]:
-    """Newest receipt written by the dashboard action ``action_id`` (``latest.json`` first, then
-    the retained archive), or None. Never raises."""
+    """Newest receipt written by the dashboard action ``action_id`` (``latest-update.json`` first,
+    then the retained archive), or None. Never raises."""
     latest = read_latest_receipt()
     if latest and latest.get("action_id") == action_id:
         return latest
     with suppress(Exception):
         archives = (p for d in _receipt_dirs() for p in d.glob("update_*.json"))
-        for path in sorted(archives, key=lambda p: p.stat().st_mtime, reverse=True):
-            with suppress(Exception):
-                payload = json.loads(_read_receipt_text(path))
-                if isinstance(payload, dict) and payload.get("action_id") == action_id:
-                    return payload
+        for path in sorted(archives, key=pm_receipt.safe_mtime, reverse=True):
+            payload = pm_receipt.read_receipt_file(path)
+            if payload is not None and payload.get("action_id") == action_id:
+                return payload
     return None
 
 
-def _profile_homes(*args, **kwargs):
-    """Frozen old updater probe; terminal completion owns continuation."""
-    from hermes_cli._old_updater import stop_for_relaunch
-    stop_for_relaunch()
+def _profile_homes() -> list[tuple[str, Path]]:
+    """``(profile, home)`` for the default home plus every valid named profile dir, sorted."""
+    from hermes_cli.profiles import _get_default_hermes_home, _get_profiles_root, _PROFILE_ID_RE
+
+    homes: list[tuple[str, Path]] = []
+    default_home = _get_default_hermes_home()
+    if default_home.is_dir():
+        homes.append(("default", default_home))
+    root = _get_profiles_root()
+    if root.is_dir():
+        homes.extend(
+            (entry.name, entry)
+            for entry in sorted(root.iterdir())
+            if entry.is_dir() and entry.name != "default" and _PROFILE_ID_RE.match(entry.name)
+        )
+    return homes
 
 
-def _socket_identity(*args, **kwargs):
-    """Frozen old updater probe; terminal completion owns continuation."""
-    from hermes_cli._old_updater import stop_for_relaunch
-    stop_for_relaunch()
+def _socket_identity(home: Path) -> Optional[tuple[int, dict]]:
+    """``(pid, identity)`` declared by the gateway owning ``home``'s control socket, else None.
+
+    A live ``identify`` answer is authoritative — no PID-reuse or stale-file heuristics. Callers
+    fall back to ``gateway_state.json`` for gateways that predate the socket or whose socket
+    didn't bind.
+    """
+    try:
+        # Prefer the gateway-owned control socket (#92091): identity declared by the process itself,
+        # including its own supervisor provenance — no argv/PID inference. Scan fallback below.
+        from gateway.control_socket import identify_gateway
+
+        identity = identify_gateway(home)
+        return (int(identity.get("pid")), identity) if identity else None
+    except Exception:  # probe failure, no gateway, or an unparseable pid
+        return None
 
 
 _CODE_ROOT_MAX_DEPTH = 8
@@ -1071,10 +1315,39 @@ def _updater_code_root() -> Optional[Path]:
     return _code_root_for_path(str(Path(__file__).resolve()))
 
 
-def _gateway_code_root(*args, **kwargs):
-    """Frozen old updater probe; terminal completion owns continuation."""
-    from hermes_cli._old_updater import stop_for_relaunch
-    stop_for_relaunch()
+def _gateway_code_root(pid: int, home: Path) -> Optional[Path]:
+    """Resolve the checkout served by a verified live gateway when possible."""
+    # Older gateways cannot publish a new identity field, but their pid-guarded
+    # status record already carries sys.argv (whose first item is the resolved
+    # module path for ``python -m`` launches).
+    with suppress(Exception):
+        from gateway.status import read_runtime_status
+
+        record = read_runtime_status(home / "gateway_state.json") or {}
+        if int(record.get("pid")) == pid:
+            for probe in record.get("argv") or []:
+                root = _code_root_for_path(probe)
+                if root:
+                    return root
+
+    with suppress(Exception):
+        import psutil  # type: ignore
+
+        process = psutil.Process(pid)
+        with suppress(Exception):
+            root = _code_root_for_path((process.environ() or {}).get("VIRTUAL_ENV"))
+            if root:
+                return root
+        probes: list[Any] = []
+        with suppress(Exception):
+            probes.append(process.exe())
+        with suppress(Exception):
+            probes.extend(process.cmdline() or [])
+        for probe in probes:
+            root = _code_root_for_path(probe)
+            if root:
+                return root
+    return None
 
 
 EXTERNAL_STATE = "external"
@@ -1120,10 +1393,97 @@ def _fleet_row(
 _NOT_EXPECTED_STATES = {"stopped", "startup_failed"}
 
 
-def collect_fleet_versions(*args, **kwargs):
-    """Frozen old updater probe; terminal completion owns continuation."""
-    from hermes_cli._old_updater import stop_for_relaunch
-    stop_for_relaunch()
+def collect_fleet_versions(
+    *, pre_restart_pids: Optional[list[int]] = None, self_restart_pending: Optional[set] = None,
+) -> list[dict[str, Any]]:
+    """Snapshot every profile's gateway code identity vs. the current tree.
+
+    ``self_restart_pending`` — pids of gateways that are ancestors of this updater and accepted a
+    self-restart request (cron update inside the gateway tree, #100179). They can only restart after
+    this process exits, so their pre-update ``code_sha`` is expected: such a row is
+    ``restart_pending`` instead of ``stale`` and does not fail the matrix (#119597). Every other
+    live gateway on the old sha keeps its ``stale`` verdict.
+
+    Rollout safety: ``down`` requires membership in ``pre_restart_pids`` — a stale state file from a
+    long-dead gateway (machine reboot, manual kill weeks ago) must NOT fail every future update.
+    Without a pre-restart snapshot (``None``/empty) dead PIDs are skipped (historical behavior).
+
+    ``stale``   — gateway stamped a code_sha that differs from the updated checkout's HEAD (it is still
+    serving pre-update modules). ``unknown`` — gateway predates the code-identity stamp (started before this
+    feature landed), identity could not be resolved, or the state file's live PID is not the
+    verified gateway for that home (``live_gateway_pid_for_home``): ``write_runtime_status`` re-stamps
+    ``pid``/``code_sha`` for whatever process writes it, so a foreign writer must never read as
+    ``current`` (#110420, sibling of #109680). ``down``    — the gateway was ALIVE when this update
+    started (``pre_restart_pids``), its runtime status still says running, but the PID is dead and no
+    successor rewrote the record: the restart phase stopped it and nothing came back. Without this row a
+    killed-and-never-replaced gateway produced NO entry at all and the matrix passed silently (Phase-1
+    verification gap, #88848/#74973 class).
+    """
+    _pre_restart = {int(p) for p in (pre_restart_pids or []) if isinstance(p, int)}
+    _pending = {int(p) for p in (self_restart_pending or ()) if isinstance(p, int)}
+    results: list[dict[str, Any]] = []
+    expected_sha = _code_identity(refresh=True).get("sha")
+    expected_root = _updater_code_root()
+    try:
+        from gateway.status import (
+            live_gateway_pid_for_home,
+            read_runtime_status,
+            runtime_status_pid_is_live,
+        )
+
+        for profile, home in _profile_homes():
+            sock = _socket_identity(home)
+            if sock is not None:
+                pid, identity = sock
+                row = _fleet_row(
+                    profile, pid, identity.get("code_sha"), identity.get("code_version"), expected_sha,
+                    served_profiles=identity.get("served_profiles"),
+                    code_root=_gateway_code_root(pid, home), expected_root=expected_root,
+                    self_restart_pending=_pending,
+                )
+                results.append({**row, "source": "socket"})
+                continue
+            record = read_runtime_status(home / "gateway_state.json")
+            if not record:
+                continue
+            try:
+                pid = int(record.get("pid"))
+            except (TypeError, ValueError):
+                continue
+            # A state file is only a fallback claim. Its SHA is evidence about
+            # its own PID only when the profile's canonical identity resolver
+            # verifies that same live gateway.
+            if live_gateway_pid_for_home(home) == pid:
+                results.append(
+                    _fleet_row(
+                        profile, pid, record.get("code_sha"), record.get("code_version"), expected_sha,
+                        served_profiles=record.get("served_profiles"),
+                        code_root=_gateway_code_root(pid, home), expected_root=expected_root,
+                        self_restart_pending=_pending,
+                    )
+                )
+                continue
+            # A live non-gateway (or a gateway for another profile) can write a
+            # plausible state file. Keep the fail-open visibility row, but never
+            # let that file's self-reported SHA or version classify or label
+            # the process — both claims have the same trust problem.
+            if runtime_status_pid_is_live(record):
+                results.append(_fleet_row(profile, pid, None, None, None))
+                continue
+            # Dead PID (or a live PID recycled by an unrelated process during the update's own
+            # churn): a DOWN row only when this exact pid was alive at update start AND the record
+            # still claims a running state — "the restart phase stopped it and nothing came back."
+            # Everything else (clean stop, startup failure, long-dead stale record) keeps the no-row
+            # behavior so the rollout can't false-positive. ``_pre_restart`` is a bare PID set, not
+            # (pid, start_time) pairs, so a recycled PID from gateway A landing in B's stale record
+            # could still mislabel B as down — inherent to the snapshot's data model.
+            # See #93258.
+            gw_state = record.get("gateway_state")
+            if pid in _pre_restart and isinstance(gw_state, str) and gw_state and gw_state not in _NOT_EXPECTED_STATES:
+                results.append(_fleet_row(profile, pid, None, record.get("code_version"), None, state="down"))
+    except Exception as exc:
+        logger.debug("Fleet version probe failed: %s", exc)
+    return results
 
 
 _FLEET_ROW_LINES = {
@@ -1132,8 +1492,8 @@ _FLEET_ROW_LINES = {
     "down": "  ✗ {profile} — DOWN (gateway was running before the update; pid {pid} is gone and nothing replaced it)",
     "external": "  ◆ {profile} (pid {pid}) @ {short} — separate checkout, not updated by this run",
     RESTART_PENDING_STATE: (
-        "  ↻ {profile} (pid {pid}) @ {short} — restart pending (deferred until this process exits;"
-        " the update runs inside this gateway)"
+        "  ↻ {profile} (pid {pid}) @ {short} — restart pending (it restarts itself once its live work"
+        " is done, or once this update exits when the update runs inside it)"
     ),
 }
 _FLEET_ROW_UNKNOWN = "  ? {profile} (pid {pid}) — version unknown (gateway predates version stamping; restart to enable)"

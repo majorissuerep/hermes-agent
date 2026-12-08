@@ -6,6 +6,7 @@ import { useGateway } from '../app/gatewayContext.js'
 import type { AppOverlaysProps } from '../app/interfaces.js'
 import { $overlayState, hasFloatingPanel, patchOverlayState } from '../app/overlayStore.js'
 import { $uiSessionId, $uiTheme } from '../app/uiStore.js'
+import { NATIVE_MODE } from '../config/env.js'
 
 import { ActiveSessionSwitcher } from './activeSessionSwitcher.js'
 import { FloatBox } from './appChrome.js'
@@ -19,9 +20,11 @@ import { listRowStyle } from './overlayPrimitives.js'
 import { PetPicker } from './petPicker.js'
 import { PluginsHub } from './pluginsHub.js'
 import { ApprovalPrompt, ClarifyPrompt, ConfirmPrompt } from './prompts.js'
+import { RewindBrowse } from './rewindBrowse.js'
 import { SkillsHub } from './skillsHub.js'
 import { SubscriptionOverlay } from './subscriptionOverlay.js'
 import { WidgetGrid, type WidgetGridWidget } from './widgetGrid.js'
+
 const COMPLETION_WINDOW = 16
 
 /**
@@ -59,6 +62,7 @@ function PromptCell({ children, cols, id }: { children: ReactNode; cols: number;
 export function PromptZone({
   cols,
   onApprovalChoice,
+  onApprovalTell,
   onClarifyCancel,
   onClarifyQuestionAnswer,
   onSecretSubmit,
@@ -70,6 +74,7 @@ export function PromptZone({
   AppOverlaysProps,
   | 'cols'
   | 'onApprovalChoice'
+  | 'onApprovalTell'
   | 'onClarifyCancel'
   | 'onClarifyQuestionAnswer'
   | 'onSecretSubmit'
@@ -84,7 +89,13 @@ export function PromptZone({
   if (overlay.approval) {
     return (
       <PromptCell cols={cols} id="approval">
-        <ApprovalPrompt cols={cols} onChoice={onApprovalChoice} req={overlay.approval} t={theme} />
+        <ApprovalPrompt
+          cols={cols}
+          onChoice={onApprovalChoice}
+          onTell={onApprovalTell}
+          req={overlay.approval}
+          t={theme}
+        />
       </PromptCell>
     )
   }
@@ -126,6 +137,35 @@ export function PromptZone({
       <PromptCell cols={cols} id="connection">
         <ConnectionSetupOverlay cols={cols} t={theme} />
       </PromptCell>
+    )
+  }
+
+  if (overlay.rewind) {
+    const req = overlay.rewind
+    const close = () => patchOverlayState({ rewind: null })
+
+    const closeThen =
+      <A,>(fn: (arg: A) => void) =>
+      (arg: A) => {
+        close()
+        fn(arg)
+      }
+
+    return (
+      <Box flexDirection="column" flexShrink={0} paddingX={1}>
+        <RewindBrowse
+          cols={cols}
+          native={NATIVE_MODE}
+          onBack={close}
+          onClose={close}
+          onEdit={closeThen(req.onEdit)}
+          onFork={closeThen(req.onFork)}
+          onPaste={closeThen(req.onPaste)}
+          onType={closeThen(req.onType)}
+          req={req}
+          t={theme}
+        />
+      </Box>
     )
   }
 
@@ -235,7 +275,6 @@ export function FloatingOverlays({
   onModelSelect,
   onNewLiveSession,
   onNewPromptSession,
-  onQuit,
   onResumeSelect,
   pagerPageSize
 }: Pick<
@@ -248,16 +287,14 @@ export function FloatingOverlays({
   | 'onModelSelect'
   | 'onNewLiveSession'
   | 'onNewPromptSession'
-  | 'onQuit'
   | 'onResumeSelect'
   | 'pagerPageSize'
-> & {
-  nativeMode?: boolean
-}) {
+> & { nativeMode?: boolean }) {
   const { gw } = useGateway()
   const overlay = useStore($overlayState)
   const sid = useStore($uiSessionId)
   const theme = useStore($uiTheme)
+
   const hasAny = hasFloatingPanel(overlay) || completions.length
 
   if (!hasAny) {
@@ -268,7 +305,9 @@ export function FloatingOverlays({
   // compIdx + 8 so the dropdown grew from 8 rows to 16 as the user scrolled
   // down, bouncing the height on every keystroke.
   const viewportSize = Math.min(COMPLETION_WINDOW, completions.length)
+
   const start = Math.max(0, Math.min(compIdx - Math.floor(COMPLETION_WINDOW / 2), completions.length - viewportSize))
+
   // Every floating panel is a widget in a single-column grid. Panels keep
   // their intrinsic (content-hugging) widths inside full-width cells today;
   // multi-column tiling on wide terminals is a `columns`/track change here,
@@ -300,6 +339,7 @@ export function FloatingOverlays({
 
   if (overlay.modelPicker) {
     const initialRefresh = typeof overlay.modelPicker === 'object' && overlay.modelPicker.refresh === true
+
     widgets.push({
       id: 'model-picker',
       render: width => (
@@ -406,11 +446,11 @@ export function FloatingOverlays({
       render: () => (
         <FloatBox color={theme.color.primary}>
           {/* No painted panel fill: FloatBox is `opaque`, so rows sit on the
-                    terminal's own background — the one color that is always right
-                    on a canvas we don't own (a full completionBg fill was the lone
-                    surface painting its own background, which is why it could
-                    disagree with every other overlay). Only the ACTIVE row carries
-                    a selection chip, mirroring the session switcher. */}
+              terminal's own background — the one color that is always right
+              on a canvas we don't own (a full completionBg fill was the lone
+              surface painting its own background, which is why it could
+              disagree with every other overlay). Only the ACTIVE row carries
+              a selection chip, mirroring the session switcher. */}
           <Box flexDirection="column" width={Math.max(28, cols - 6)}>
             {(() => {
               const visible = completions.slice(start, start + viewportSize)

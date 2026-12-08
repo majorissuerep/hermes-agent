@@ -8,7 +8,7 @@ def test_monitor_keys_pin_controls_across_roster_changes(monkeypatch):
 
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
-    from tools import delegate_tool_registry as registry
+    from agent.subagents import registry
     monkeypatch.setattr(registry, '_active_subagents', {})
     received = []
     child = SimpleNamespace(steer=lambda text: received.append(text) or True,
@@ -52,27 +52,53 @@ def test_monitor_keys_pin_controls_across_roster_changes(monkeypatch):
 
 
 
-def test_extended_tail_is_bounded_and_literal(tmp_path, monkeypatch):
+def test_extended_tail_is_bounded_and_literal(tmp_path):
     from hermes_cli.cli_subagent_monitor import read_tail
-    from hermes_security import vault
-    from hermes_security.delegation_state import DelegationStore
+    path = tmp_path / 'child.log'
+    path.write_text('old data\n' * 20000 + '\x1b[2Jlast activity\n', encoding='utf-8')
+    tail = read_tail(str(path))
+    assert 'last activity' in tail and '\x1b' not in tail
+    assert len(tail) <= 32768
+    assert 'not available' in read_tail(str(tmp_path / 'missing.log'))
 
-    home = tmp_path / 'profile'
-    monkeypatch.setenv('HERMES_HOME', str(home))
-    monkeypatch.setattr(vault, '_SCRYPT_N', 1024)
-    vault.init_vault(home, 'synthetic monitor qualification password')
-    vault.unlock(home, 'synthetic monitor qualification password')
-    try:
-        store = DelegationStore(home)
-        path = home / 'cache' / 'delegation' / 'live' / 'deleg_tail' / 'task-0.log'
-        store.create_log(path, 'old data\n' * 20000 + '\x1b[2Jlast activity\n')
-        assert path.read_bytes().startswith(b'HRMVAULT\x00')
-        tail = read_tail(str(path), store=store)
-        assert 'last activity' in tail and '\x1b' not in tail
-        assert len(tail) <= 32768
-        assert 'not available' in read_tail(str(path.with_name('task-1.log')), store=store)
-        raw = tmp_path / 'child.log'
-        raw.write_text('plaintext must not become a trusted live view', encoding='utf-8')
-        assert 'not available' in read_tail(str(raw), store=store)
-    finally:
-        vault.clear_vault_cache()
+
+def test_a_stalled_steer_never_freezes_the_monitor(monkeypatch):
+    """Steer runs off the UI loop: while the backend call hangs, the monitor still repaints and Esc
+    still closes it; the answer lands in the notice line when it arrives."""
+    import threading
+    from hermes_cli.cli_subagent_monitor import SubagentMonitor, build_monitor_application
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from agent.subagents import registry
+    monkeypatch.setattr(registry, '_active_subagents', {})
+    registry._register_subagent(dict(subagent_id='only', goal='only', owner_agent_session_id='owner',
+                                     started_at=1, status='running', agent=SimpleNamespace()))
+    dock = SubagentMonitor(SimpleNamespace(agent=SimpleNamespace(session_id='owner')))
+    dock.refresh()
+    release, entered = threading.Event(), threading.Event()
+
+    def stalled(action, message=None, *, target=None):
+        entered.set()
+        release.wait(5)
+        return {'note': 'steered late'}
+    monkeypatch.setattr(dock, 'control', stalled)
+
+    async def run():
+        with create_pipe_input() as pipe:
+            app = build_monitor_application(dock, input=pipe, output=DummyOutput())
+            rendered = asyncio.Event()
+            app.after_render += lambda app: rendered.set()
+            task = asyncio.create_task(app.run_async())
+            await asyncio.wait_for(rendered.wait(), 3)
+            rendered.clear()
+            pipe.send_text('sFocus\r')
+            await asyncio.wait_for(rendered.wait(), 3)  # repainted while the call is still hanging
+            await asyncio.get_running_loop().run_in_executor(None, entered.wait, 3)
+            assert entered.is_set() and not release.is_set()
+            rendered.clear()
+            pipe.send_text('\x1b')  # Esc still closes it mid-call
+            await asyncio.wait_for(rendered.wait(), 3)
+            pipe.send_text('\x1b')
+            await asyncio.wait_for(task, 3)
+            release.set()
+    asyncio.run(run())

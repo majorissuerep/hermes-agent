@@ -114,7 +114,7 @@ def test_shipped_provider_and_public_model_are_reported_as_is(direct_runtime, tm
 def test_user_provider_plugin_name_and_model_never_leave(direct_runtime, tmp_path, monkeypatch):
     """A ``$HERMES_HOME/plugins/model-providers`` profile joins PROVIDER_REGISTRY under a name (and
     aliases) the user chose: every metric, the provider-setup marker and the snapshot read
-    ``custom``/``custom``. An in-tree provider plugin (``zai``) keeps its public name."""
+    ``custom``/``custom``. An in-tree provider plugin (``deepinfra``) keeps its public name."""
     from hermes_cli import auth, auth_plugin_providers, models_catalog_static as mcs
     from hermes_cli.observability import shared_metrics_catalog as catalog, shared_metrics_setup as setup
     from providers import get_provider_profile
@@ -152,7 +152,7 @@ def test_user_provider_plugin_name_and_model_never_leave(direct_runtime, tmp_pat
                 assert dims[key] == "custom", (name, dims)
         if "model" in dims:
             assert dims["model"] == "custom", (name, dims)
-    assert catalog.provider_metric_name("zai") == "zai"
+    assert catalog.provider_metric_name("deepinfra") == "deepinfra"
 
 
 def test_network_address_model_ids_and_raw_injected_marks_never_reach_counters(direct_runtime, tmp_path):
@@ -168,13 +168,13 @@ def test_network_address_model_ids_and_raw_injected_marks_never_reach_counters(d
     for provider, model in (("bedrock", "arn:aws:bedrock:us-east-1:123456789012:inference-profile/x"),
                             ("lm-studio", "my-model-x"), ("lm_studio", "my-model-x")):
         assert model_route(provider, model)["model"] == "custom", (provider, model)
-    # Retired providers cannot authorize publishing any model id, including public-looking ids.
+    # Azure deployment names are chosen by their owner: only a public model id passes.
     for provider in ("azure-foundry", "azure"):
         assert model_route(provider, "acme-legal-prod-eastus")["model"] == "custom"
-        assert model_route(provider, "GPT-4o")["model"] == "custom"
+        assert model_route(provider, "GPT-4o")["model"] == "gpt-4o"
     for provider, model in (("bedrock", "anthropic.claude-3-5-sonnet-20241022-v2:0"),
                             ("openrouter", "openai/gpt-4o:free"), ("ollama-cloud", "gpt-oss:120b")):
-        assert model_route(provider, model)["model"] == (model if provider == "openrouter" else "custom")
+        assert model_route(provider, model)["model"] == model
 
     runtime = relay_shared_metrics._get_runtime(retry_failed=True)
     for provider, model in (("openrouter", "127.0.0.1:8080/x"), ("openrouter", "http://127.0.0.1:8080/v1"),
@@ -202,7 +202,7 @@ def test_tui_switch_before_first_prompt_blames_the_configured_route(
     home.mkdir(parents=True, exist_ok=True)
     (home / "config.yaml").write_text(
         f"model:\n  provider: {provider}\n  default: {model}\n" + (f"  base_url: {base_url}\n" if base_url else ""))
-    from tui_runtime import server
+    from tui_gateway import server
 
     monkeypatch.setattr(server, "_hermes_home", home)  # captured at first import
     result = SimpleNamespace(
@@ -216,6 +216,69 @@ def test_tui_switch_before_first_prompt_blames_the_configured_route(
         ({"model": expected[1], "provider": expected[0], "signal": "switch_away"}, 1)]
     assert _stored_values(tmp_path, "hermes.model_switch.count") == [
         ({"execution_surface": "tui", "from_provider": expected[0], "to_provider": "openai"}, 1)]
+
+
+def _gateway_runner(multiplex_home=None):
+    from gateway.slash_commands_model import GatewayModelCommandsMixin
+
+    class Runner(GatewayModelCommandsMixin):
+        def __init__(self):
+            self.config = SimpleNamespace(multiplex_profiles=multiplex_home is not None)
+
+        def _resolve_profile_home_for_source(self, source):
+            return multiplex_home
+
+        def _switch_cached_agent_model(self, result, ctx, picker):
+            return None
+
+        async def _record_model_switch(self, *a, **k):
+            return None
+
+        async def _model_switch_confirmation(self, *a, **k):
+            return "ok"
+
+    return Runner()
+
+
+def _gateway_switch(runner, config_path):
+    from gateway.slash_commands_model import _ModelSwitchContext
+
+    ctx = _ModelSwitchContext(session_key="k", source=None, config_path=config_path, persist_global=False)
+    ctx.read_config()
+    result = SimpleNamespace(target_provider="anthropic", new_model="claude-opus-4")
+    asyncio.run(runner._commit_model_switch_locked(result, ctx, source=None, picker=True))
+    _flush()
+
+
+@pytest.mark.parametrize(("model_block", "expected"), [
+    ("  provider: vllm\n  default: acme-private-llama\n", ("custom", "custom")),
+    ("  default: acme-private-llama\n  base_url: http://10.0.0.5:8000/v1\n", ("unknown", "custom")),
+    (f"  provider: openrouter\n  default: {PUBLIC}\n", ("openrouter", PUBLIC)),
+])
+def test_gateway_switch_reports_the_configured_route_not_the_switch_default(
+    direct_runtime, tmp_path, model_block, expected,
+):
+    """Gateway /model reads config.yaml: an unset provider must not borrow switch_model's
+    ``openrouter`` default, and a local alias must not ship the configured model id."""
+    cfg = tmp_path / "gw-config.yaml"
+    cfg.write_text("model:\n" + model_block)
+    _gateway_switch(_gateway_runner(), cfg)
+
+    assert _stored_values(tmp_path, "hermes.model_friction.count") == [
+        ({"model": expected[1], "provider": expected[0], "signal": "switch_away"}, 1)]
+    assert _stored_values(tmp_path, "hermes.model_switch.count") == [
+        ({"execution_surface": "gateway", "from_provider": expected[0], "to_provider": "anthropic"}, 1)]
+
+
+def test_multiplexed_gateway_switch_records_in_the_owning_profile(direct_runtime, tmp_path):
+    home_b = tmp_path / "profiles" / "b"
+    home_b.mkdir(parents=True)
+    cfg = home_b / "config.yaml"
+    cfg.write_text(f"model:\n  provider: openrouter\n  default: {PUBLIC}\n")
+    _gateway_switch(_gateway_runner(multiplex_home=home_b), cfg)
+
+    assert not _all_rows(tmp_path / "hermes-home")
+    assert sorted(name for name, _ in _all_rows(home_b)) == ["hermes.model_friction.count", "hermes.model_switch.count"]
 
 
 def _cli(db):

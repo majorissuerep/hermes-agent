@@ -1,143 +1,99 @@
-"""Password-only vaults survive isolated preparation and selected-Python completion."""
+"""An encrypted home's key crosses a source update, whichever updater runs it.
+
+The fork's updaters before 2.0 hand the unlocked key to the replacement tree over the inherited pipe
+named by ``HERMES_UPDATE_VAULT_CHANNEL``; the replacement's stdlib-only stages take it from there. PM's
+runtime cannot decrypt the home's sealed ``config.yaml``, so the update has a helper read its plugin
+selection with that key, or the dependency sync is refused instead of reading the selection as empty.
+The fixture is an encrypted home made by fork build 395a0c5af1.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+import tarfile
+import threading
+from multiprocessing import Pipe
+from pathlib import Path
 
 import pytest
 
-from hermes_security import io, vault
+REPO = Path(__file__).resolve().parents[2]
+FIXTURES = REPO / "tests" / "acceptance" / "fixtures"
 
 
-@pytest.fixture(params=["independent", "shared"])
-def homes(tmp_path, monkeypatch, request):
-    home = tmp_path / "home"
-    sibling = home / "profiles/work"
+@pytest.fixture
+def encrypted_home(tmp_path: Path, monkeypatch) -> tuple[Path, bytes]:
+    """The fixture home, its plugin selection set, locked again; and its master key."""
+    with tarfile.open(FIXTURES / "old-fork-home-395a0c5af1.tar.gz") as tar:
+        tar.extractall(tmp_path, filter="data")
+    home = (tmp_path / ".hermes").resolve()
+    manifest = json.loads((FIXTURES / "old-fork-home-395a0c5af1.json").read_text(encoding="utf-8"))
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    for key in ("HERMES_MASTER_PASSWORD", "HERMES_VAULT_PRIVATE_KEY", "HERMES_VAULT_KEY_FD"):
-        monkeypatch.delenv(key, raising=False)
-    for target in (home, sibling):
-        target.mkdir(parents=True)
-        if target == home or request.param == "independent":
-            vault.init_vault(target, "only the parent knows this password")
-            vault.unlock(target, "only the parent knows this password")
-        io.write_text(target / "config.yaml", f"model: {target.name}-canary\n", purpose="config", encoding="utf-8")
-    yield home, sibling
-    vault.clear_vault_cache()
+    from hermes_security import io as sealed
+    from hermes_security.vault import forget_all, unlock
+
+    key = unlock(home, manifest["passphrase"]).master_key
+    config = home / "config.yaml"
+    sealed.write_text(config, sealed.read_text(config) + "plugins:\n  enabled: [oldupd-probe]\n")
+    forget_all()
+    yield home, key
+    forget_all()
 
 
-@pytest.mark.platforms("any")  # Inherited POSIX descriptors and native Windows pipe handles.
-def test_preparation_uses_owner_while_locked_and_completion_inherits_unlock(homes, tmp_path):
-    from hermes_cli.update_vault import child_vault
+def _old_updater_channel(keys: list[dict]):
+    """The parent half of the pre-2.0 fork updater's channel: the key list, then the channel stays
+    open until the child ends it."""
+    parent, child = Pipe(duplex=True)
+    closed = threading.Event()
 
-    source = Path(__file__).resolve().parents[2]
-    home, sibling = homes
-    selected = tmp_path / "selected.py"
-    selected.write_text('''
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from hermes_cli import source_completion
-from hermes_security import io
-def complete(root, **kwargs):
-    for home in sys.argv[2:]:
-        home = Path(home)
-        assert io.read_text(home / "config.yaml", purpose="config") == f"model: {home.name}-canary\\n"
-    return True
-source_completion.complete_source_checkout = complete
-raise SystemExit(source_completion.main(["--source", sys.argv[1], "--prepared", "--finish-update"]))
-''', encoding="utf-8")
-    preparation = tmp_path / "prepare.py"
-    preparation.write_text('''
-import json, os, subprocess, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-class NoCrypto:
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == "cryptography" or fullname.startswith("cryptography."):
-            raise AssertionError("preparation loaded application crypto")
-sys.meta_path.insert(0, NoCrypto())
-from pm.state_io import encode, read_text
-from pm.runtime import runtime_environment
-from hermes_cli import update_receipt, update_completion
-from hermes_cli.update_vault import child_vault
-from hermes_cli.runtime_state import runtime_lock
-with runtime_lock(Path(sys.argv[1])):
-    for home in (sys.argv[3], sys.argv[4], sys.argv[3]):
-        home = Path(home)
-        assert read_text(home / "config.yaml", purpose="config") == f"model: {home.name}-canary\\n"
-    update_receipt.begin_update_receipt()
-    request = {"home": sys.argv[3], "receipt": {"update_id": update_receipt.current_correlation_id()}}
-    from pm import receipt
-    receipt.accept_worker_receipt({"update_id": request["receipt"]["update_id"], "kind": "sync", "outcome": "failed"},
-                                  request["receipt"]["update_id"])
-    assert receipt.latest()["kind"] == "sync"
-    saved = update_receipt.finalize_pending_update_receipt(1, "a preparation failure must leave a sealed receipt")
-    assert saved and saved.read_bytes().startswith(b"HRMVAULT\\0")
-    assert update_completion._read_terminal_receipt(request)["outcome"] == "failed"
-    profile_receipt = Path(sys.argv[4]) / "logs/update_receipts/probe.json"
-    profile_receipt.parent.mkdir(parents=True, exist_ok=True)
-    profile_receipt.write_bytes(encode(profile_receipt, '{"outcome": "failed"}', purpose="state"))
-    assert profile_receipt.read_bytes().startswith(b"HRMVAULT\\0")
-    assert json.loads(read_text(profile_receipt, purpose="state"))["outcome"] == "failed"
-assert "HERMES_UPDATE_VAULT_CHANNEL" not in runtime_environment()
-env = dict(os.environ)
-with child_vault(env) as kwargs:
-    result = subprocess.run([sys.executable, "-I", sys.argv[2], sys.argv[1], sys.argv[3], sys.argv[4]],
-                            env=env, **kwargs)
-assert result.returncode == 0
-''', encoding="utf-8")
-    env = dict(os.environ)
-    # The original bug tried to activate the graph inside the callback while
-    # PM already held this lock, then could not import cryptography under -S.
-    with child_vault(env) as kwargs:
-        result = subprocess.run([sys.executable, "-I", "-S", str(preparation), str(source),
-                                 str(selected), str(home), str(sibling)], check=False,
-                                env=env, capture_output=True, text=True, timeout=45, **kwargs)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "dependency lock still held" not in result.stderr
-    assert "Unlock master password" not in result.stdout + result.stderr
-    for path in home.glob("logs/update_receipts/*.json"):
-        assert path.read_bytes().startswith(b"HRMVAULT\0")
-        assert json.loads(io.read_text(path, purpose="state", encoding="utf-8-sig"))["outcome"] == "failed"
+    def serve() -> None:
+        parent.send_bytes(json.dumps(keys).encode("utf-8"))
+        try:
+            parent.recv_bytes()
+        except EOFError:
+            closed.set()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return child, thread, closed
 
 
-@pytest.mark.platforms("any")
-def test_preparation_cannot_use_vault_channel_for_other_state(homes, tmp_path):
-    from hermes_cli.update_vault import child_vault
+def test_a_pre_2_0_fork_updater_hands_the_key_over_its_channel(encrypted_home):
+    home, key = encrypted_home
+    child_end, thread, closed = _old_updater_channel(
+        [{"home": str(home), "key": base64.b64encode(key).decode("ascii")}])
+    probe = ("import hashlib, os, sys; sys.path.insert(0, sys.argv[1]); "
+             "from hermes_cli.update_vault import take_update_key; "
+             "key = take_update_key(os.environ['HERMES_HOME']); "
+             "print(hashlib.sha256(key).hexdigest(), 'HERMES_UPDATE_VAULT_CHANNEL' in os.environ)")
+    env = {**os.environ, "HERMES_UPDATE_VAULT_CHANNEL": str(child_end.fileno())}
+    done = subprocess.run([sys.executable, "-I", "-S", "-c", probe, str(REPO)], env=env,
+                          pass_fds=(child_end.fileno(),), capture_output=True, text=True, timeout=60,
+                          stdin=subprocess.DEVNULL, check=False)
+    child_end.close()
+    thread.join(timeout=10)
 
-    source = Path(__file__).resolve().parents[2]
-    home, _ = homes
-    io.write_text(home / ".env", "TOKEN=secret-canary\n", purpose="env", encoding="utf-8")
-    before = (home / ".env").read_bytes()
-    program = '''
-import base64, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from pm.state_io import owner_operation
-path = Path(sys.argv[2])
-payload = base64.b64encode(path.read_bytes()).decode()
-for operation, target, purpose in (
-    ("decrypt", path, "env"),
-    ("decrypt", path, "config"),
-    ("encrypt", path.parent / "config.yaml", "state"),
-    ("rotate", path.parent / "config.yaml", "config"),
-    ("encrypt", path.parent / "logs/unrelated.json", "state"),
-):
-    try:
-        owner_operation(operation, str(target), payload, purpose)
-    except RuntimeError as exc:
-        assert "not an authorized update envelope operation" in str(exc)
-    else:
-        raise AssertionError("preparation accepted a non-PM operation")
-'''
-    script = tmp_path / "restricted.py"
-    script.write_text(program, encoding="utf-8")
-    env = dict(os.environ)
-    with child_vault(env) as kwargs:
-        result = subprocess.run([sys.executable, "-I", "-S", str(script), str(source), str(home / ".env")], check=False,
-                                env=env, capture_output=True, text=True, timeout=30, **kwargs)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert (home / ".env").read_bytes() == before
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == [hashlib.sha256(key).hexdigest(), "False"]
+    assert closed.is_set(), "the stage must end the channel once it holds the key"
+
+
+def test_the_update_reads_a_sealed_plugin_selection_for_pm_only_with_the_key(encrypted_home):
+    home, key = encrypted_home
+    from hermes_cli.update_vault import supply_sealed_selections
+    from pm import sealed_selections
+    from pm.plugins_state import read_home_selection
+
+    sealed_selections.supply(None)
+    with pytest.raises(ValueError, match="sealed"):
+        read_home_selection(home)  # never read as an empty selection
+
+    supply_sealed_selections(REPO, key)
+
+    assert read_home_selection(home)["plugins"]["enabled"] == ["oldupd-probe"]
+    assert sealed_selections.for_request([home])[str(home / "config.yaml")]["plugins"]["enabled"] == ["oldupd-probe"]

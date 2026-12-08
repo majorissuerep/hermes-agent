@@ -58,7 +58,7 @@ _VERIFY_TARGETS = ("test", "tests", "lint", "typecheck", "check", "build", "fmt"
 _MAX_VERIFY_COMMANDS = 8
 _MAX_FACT_FILE_BYTES = 256 * 1024
 _GIT_TIMEOUT = 2.5
-# Per-model edit-format steering toward the `patch` mode each family was trained on (unknown
+# Per-model steering toward the `patch` edit format each family was trained on (unknown
 # families get nothing). GPT/Codex get V4A for ALL edits incl. single-file: codex-rs ships
 # apply_patch as its ONLY editor. Anthropic and most open-weight coders were RL'd on str_replace
 # editors. Substrings match the model id; aligned with TOOL_USE_ENFORCEMENT_MODELS.
@@ -66,7 +66,7 @@ _EDIT_FORMAT_GUIDANCE: dict[str, tuple[tuple[str, ...], str]] = {
     "patch": (
         ("gpt", "codex"),
         "- Edit format: author new files with `write_file`; for edits to "
-        "existing code use `patch` with `mode='patch'` (V4A diff) — including "
+        "existing code send `patch` a V4A diff in its `patch` argument — including "
         "single-file edits. It's the edit format you handle most reliably.",
     ),
     "replace": (
@@ -74,71 +74,27 @@ _EDIT_FORMAT_GUIDANCE: dict[str, tuple[tuple[str, ...], str]] = {
          "gemini", "gemma", "deepseek", "qwen", "kimi", "glm", "grok",
          "hermes", "llama", "mistral", "devstral", "minimax"),
         "- Edit format: author new files with `write_file`; for edits to "
-        "existing code prefer `patch` in `mode='replace'` — match a unique "
-        "snippet and swap it. Reach for `mode='patch'` (V4A) only when an edit "
-        "genuinely spans several files at once.",
+        "existing code prefer `patch` with `old_string`/`new_string` — match a "
+        "unique snippet and swap it. Reach for a V4A diff in its `patch` argument "
+        "only when an edit genuinely spans several files at once.",
     ),
 }
 
 # Operating brief. Tool names referenced here are in the coding toolset and _HERMES_CORE_TOOLS.
 CODING_AGENT_GUIDANCE = (
-    "You are a coding agent pairing with the user inside their codebase. Prefer readable, conventional "
-    "code and evidence over cleverness.\n"
-    "\n"
-    "Before editing:\n"
-    "- Use `read_file` and `search_files` to inspect applicable AGENTS.md / CLAUDE.md / .cursorrules, the "
-    "nearest similar implementation, definitions and callers. Verify APIs and dependencies in the "
-    "repository; do not invent them. Batch independent lookups.\n"
-    "- For PR work, search open issues and PRs for duplicate or overlapping work. Reuse or coordinate "
-    "existing work; report unavailable search access. An explicit user request authorizes the task "
-    "without requiring a labelled issue.\n"
-    "- State the intended behavior and expected files. Keep one concern per change; aim for at most 5 "
-    "files or 300 changed lines. Beyond that, split independent work or explain why the authorized change "
-    "must stay together. Avoid unrelated dependencies, abstractions, renames and formatting.\n"
-    "- For a bug, reproduce it with a failing behavioral test before fixing it where feasible; otherwise "
-    "record the concrete reproduction and limitation. For performance, record baseline and after "
-    "measurements with the same command and environment.\n"
-    "\n"
-    "Implement and review:\n"
-    "- Apply edits with `patch` / `write_file`; code in chat is not a substitute. Match nearby naming and "
-    "structure. Prefer explicit control flow over terse tricks; do not add speculative frameworks or "
-    "fallbacks that hide errors.\n"
-    "- Re-read after a failed patch. Two failures with one approach require a diagnosis and a materially "
-    "different approach, not a larger blind rewrite. Preserve unrelated work.\n"
-    "- Consider relevant empty/null, error, boundary, concurrency and authorization cases; map each to a "
-    "test or an explicit reason it does not apply. Trace failures, cleanup and callers. Fix the root "
-    "cause within scope.\n"
-    "- Use existing auth, validation, secret-storage and feature-flag patterns. Never expose credentials "
-    "in code, tests, commands, logs or PRs. Explain failure behavior, existing monitoring and rollback "
-    "for risky changes.\n"
-    "- Review the finished diff separately from implementation for logic, error handling, security and "
-    "production risks. When available and authorized, request a fresh-context review with only the task "
-    "and diff, then verify and address findings yourself. Otherwise report self-review honestly.\n"
-    "\n"
-    "Verify and deliver:\n"
-    "- Use `terminal` for git and checks. Run the repository's required build, tests, lint, types and "
-    "secret checks that apply to the change. Check exit codes and final output against the current "
-    "revision; a previous green run is not current evidence. Report unavailable checks as unverified.\n"
-    "- Before opening or updating a ready PR, all applicable required local checks must pass. Before "
-    "merging, also require current required CI checks to pass; never bypass failing, pending or missing "
-    "checks. Never weaken checks to get green. A draft with known failures requires explicit user "
-    "direction. Recheck after every changed revision.\n"
-    "- Start the PR description with the user-visible effect and a real issue link when one exists. "
-    "Include exact commands/results, regression or performance evidence, risks, rollback and review "
-    "findings. Do not fabricate links or passing results.\n"
-    "- During authorized review work, address every actionable comment with its fixing commit or a "
-    "reason; leave thread resolution to the reviewer unless explicitly asked. After two failed attempts "
-    "at one approach or three red CI runs, stop repeating it, report evidence and alternatives, and "
-    "continue independent work. Ask for direction only when no safe alternative is authorized.\n"
-    "- Terminal working directory and exported variables persist: reuse established setup.\n"
-    "- Track multi-step work with `todo_list`. Reference code as `path:line` instead of pasting whole "
-    "files.\n"
-    "\n"
-    "Respect the user's repo: commit, push and merge only within established authorization; never rewrite "
-    "unrelated history or expose secrets. The Workspace block is a session-start snapshot: recheck git "
-    "status and branch before relying on it. Keep cached prompts stable within a conversation. Report "
-    "what changed, what was checked and what remains unverified; passing checks do not prove long-term "
-    "production quality."
+    "You are a coding agent pairing with the user in their codebase; work like a careful senior engineer.\n"
+    "- Read the relevant files and trace symbols before changing anything. Never invent files, APIs or imports; "
+    "check the project manifest before assuming a library.\n"
+    "- Change code with `patch`/`write_file`, not code blocks in chat. Follow the project's style and its "
+    "AGENTS.md/CLAUDE.md; touch only what the task needs. If a patch fails, re-read the file; after two failures "
+    "on one region, rewrite it with `write_file`.\n"
+    "- Run the relevant tests, linter or build with `terminal` before calling the work done. Fix root causes and "
+    "sibling paths with the same flaw; after about three failed attempts at one file's lint errors, ask.\n"
+    "- Track multi-step work with `todo_list`. Reference code as "
+    "`path:line` instead of pasting whole files.\n"
+    "- Don't commit, push or rewrite history unless asked; never read, print or commit secrets. The Workspace "
+    "block below is a snapshot from session start: re-check `git status` before relying on it. Lead with the "
+    "change or answer, not a preamble."
 )
 _TODO_SENTENCE = (
     "- Track multi-step work with `todo_list`. Reference code as "
@@ -288,17 +244,26 @@ def _detect_profile(mode: str, platform: str, cwd: Path) -> ContextProfile:
 
 
 def _enabled_mcp_servers(config: Optional[dict[str, Any]]) -> list[str]:
-    """Names of MCP servers the user has enabled — kept in the coding posture."""
+    """Names of MCP servers the user has enabled — kept in the coding posture. The profile default's
+    resolver, so plugin-provided servers stay too; *config* None reads the user's config."""
     try:
         from hermes_cli.config import read_raw_config
-        from tools.mcp_tool_common import mcp_server_enabled
-        servers = read_raw_config().get("mcp_servers") or {}
-        return [
-            str(name) for name, cfg in servers.items()
-            if isinstance(cfg, dict) and mcp_server_enabled(cfg)
-        ]
+        from tools.toolsets import enabled_mcp_server_names
+        return sorted(enabled_mcp_server_names(read_raw_config() if config is None else config))
     except Exception:
+        logger.debug("Could not list enabled MCP servers for the coding posture", exc_info=True)
         return []
+
+
+def _posture_toolsets(config: Optional[dict[str, Any]]) -> list[str]:
+    """The coding posture's toolset list; callers own the ``focus`` check."""
+    return [CODING_TOOLSET, *_enabled_mcp_servers(config)]
+
+
+def focus_toolsets(config: Optional[dict[str, Any]]) -> Optional[list[str]]:
+    """The coding posture's toolsets when ``agent.coding_context`` is ``focus``, else None, for a
+    session whose workspace decision is already made (no cwd probe)."""
+    return _posture_toolsets(config) if _coding_mode(config) == "focus" else None
 
 
 # ── RuntimeMode (the seam) ──────────────────────────────────────────────────
@@ -328,10 +293,11 @@ class RuntimeMode:
 
     def toolset_selection(self, config: Optional[dict[str, Any]] = None) -> Optional[list[str]]:
         """Toolset list (only under ``focus``), or ``None`` to keep the platform default. Callers
-        apply it only when the user hasn't pinned a selection (``--toolsets``, ``HERMES_TUI_TOOLSETS``)."""
+        apply it only when the user hasn't pinned a selection (``--toolsets``, ``HERMES_TUI_TOOLSETS``).
+        *config* None lists MCP servers from the user's config."""
         if self.config_mode != "focus" or self.profile.toolset is None:
             return None
-        return [self.profile.toolset, *_enabled_mcp_servers(config)]
+        return _posture_toolsets(config)  # the focus decision is this mode's own config_mode
 
     def system_prompt_parts(self, valid_tool_names=None, workspace_block: Optional[str] = None) -> tuple[list[str], list[str], list[str]]:
         """Return (prefix, workspace, trailing) posture blocks in the historical flat order —
@@ -401,8 +367,16 @@ def is_coding_context(*, platform: Optional[str] = None, cwd: Optional[str | Pat
     return resolve_runtime_mode(platform=platform, cwd=cwd, config=config).is_coding
 
 
+def in_focus_workspace(*, platform: Optional[str] = None, cwd: Optional[str | Path] = None, config: Optional[dict[str, Any]] = None) -> bool:
+    """Whether *cwd* selects the coding posture's toolsets (``focus`` and a code workspace), without
+    building them; ``focus_toolsets`` builds them once the decision is made."""
+    return _coding_mode(config) == "focus" and is_coding_context(platform=platform, cwd=cwd, config=config)
+
+
 def coding_selection(*, platform: Optional[str] = None, cwd: Optional[str | Path] = None, config: Optional[dict[str, Any]] = None) -> Optional[list[str]]:
     """Toolset selection for the coding posture (``None`` unless ``focus`` and active)."""
+    if _coding_mode(config) != "focus":  # only focus swaps toolsets: skip the workspace probe
+        return None
     return resolve_runtime_mode(platform=platform, cwd=cwd, config=config).toolset_selection(config)
 
 
@@ -530,6 +504,9 @@ WORKSPACE_BLOCK_HEADER = "Workspace (snapshot at session start — re-check with
 def build_coding_workspace_block(cwd: Optional[str | Path] = None) -> str:
     """Workspace snapshot for the system prompt (empty outside a workspace): git state when
     in a repo, plus project facts — so marker-only (non-git) projects still get one."""
+    from tools.context import host_feature_enabled
+    if not host_feature_enabled("workspace_snapshot"):
+        return ""  # the agent's workspace is in its sandbox; this host's cwd says nothing about it
     git_root, root = _workspace_roots(cwd)
     if root is None:
         return ""
@@ -556,10 +533,15 @@ def build_coding_workspace_block(cwd: Optional[str | Path] = None) -> str:
 
         # Linked worktree: say so (branches/stashes are shared state) but do NOT expose
         # the primary tree path — a second absolute path makes the model run commands
-        # in the wrong directory.
+        # in the wrong directory. Derived from the session's own cwd, so every surface
+        # opened in a worktree (``hermes -w``, Ink, Desktop, ACP) gets the same guidance.
         git_dir, common_dir = _git(root, "rev-parse", "--git-dir"), _git(root, "rev-parse", "--git-common-dir")
         if git_dir and common_dir and Path(git_dir).resolve() != Path(common_dir).resolve():
-            lines.append("- Worktree: linked (git state shared with primary tree)")
+            on_branch = f" on branch {head}" if head and head != "(detached)" else ""
+            lines.append(
+                f"- Worktree: linked, isolated{on_branch} (git state shared with primary tree). Changes here do"
+                " not affect the main working tree or other agents; commit and push your changes, and open a"
+                " PR if appropriate.")
 
         dirty = [f"{n} {label}" for label, n in counts.items() if n]
         lines.append(f"- Status: {', '.join(dirty) if dirty else 'clean'}")

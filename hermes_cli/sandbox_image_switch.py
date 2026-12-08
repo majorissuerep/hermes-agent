@@ -1,9 +1,17 @@
-"""Local approval gate for changing a persisted terminal sandbox image.
+"""Approval gate for the default sandbox image change (nikolaik base → hermes-sandbox:desktop).
 
-An unpinned default change never discards an existing writable container layer.
-The interactive CLI offers a choice; headless use keeps the existing sandbox and
-logs an actionable configuration command. User-pinned images retain their normal
-explicit replacement semantics. Modal and Daytona keep their existing snapshots.
+A persisted Docker sandbox is state the user built up; a default flip must not replace it under
+them. ``DockerEnvironment`` keeps a container whose image differs from an UNPINNED default and
+this module is where the user decides: approve (pin the new image; the next terminal use
+recreates the container — ``/root`` and ``/workspace`` are host mounts and carry over, system
+packages get reinstalled, 3.11 venvs need a rebuild) or keep (pin the image the container runs,
+which also ends the notice). Surfaces: the interactive CLI startup offer here, the Screen pane's
+switch action (``display.switchSandboxImage``) and the plain ``hermes config set``. Headless
+surfaces (gateway, cron) never decide; they keep the sandbox and log.
+
+Modal restores its snapshot and Daytona reuses its labeled sandbox regardless of the configured
+image, so existing sandboxes there are untouched without any gate; only fresh ones get the new
+image.
 """
 
 from __future__ import annotations
@@ -28,7 +36,7 @@ def pending() -> Optional[PendingSwitch]:
     unpinned default, and a container labeled for this profile runs another image. ``docker`` is
     consulted (one ``ps``); any failure is "nothing pending"."""
     from hermes_cli.config import load_config_readonly
-    from tools.environments.docker import _container_identity, _docker_query, find_docker
+    from terminal_backends.docker import _container_identity, _docker_query, find_docker
 
     terminal = (load_config_readonly() or {}).get("terminal") or {}
     if terminal.get("backend") != "docker":
@@ -64,7 +72,7 @@ def _image_pinned(terminal_cfg: dict) -> bool:
     launch env, where an operator's ``TERMINAL_DOCKER_IMAGE`` differing from the effective value
     is their choice."""
     from hermes_cli.config import read_raw_config
-    from tools.terminal_scope import get_terminal_scope
+    from terminal_backends.terminal_scope import get_terminal_scope
     raw = read_raw_config().get("terminal")
     if isinstance(raw, dict) and "docker_image" in raw:
         return True
@@ -90,7 +98,7 @@ def decide(switch: PendingSwitch, approve: bool) -> str:
         # The cached environment object still points at the old container; drop it so the next
         # terminal call reattaches, sees the pin and recreates. The container itself keeps running
         # until then (persistent), nothing is removed here.
-        from tools.terminal_tool_lifecycle import _evict_environment_for_task
+        from terminal_backends.lifecycle import _evict_environment_for_task
         _evict_environment_for_task(None)
     return image
 
@@ -99,11 +107,11 @@ def explain_lines(switch: PendingSwitch) -> list[str]:
     n = len(switch.containers)
     return [
         f"Your Docker sandbox ({n} container{'s' if n != 1 else ''}) runs {switch.current_image}.",
-        f"The terminal-only default sandbox image is now {switch.target_image}.",
-        "No display server or remote desktop is included. Browser tools require a sandbox-local browser stack.",
+        f"The default sandbox image is now {switch.target_image}: Python 3.13, Node 26, and a desktop",
+        "so Bot Screen, computer_use and the browser run inside the sandbox instead of on this machine.",
         "Switching recreates the container on the next terminal call. Files in /root and /workspace",
         "stay (they live on this machine); packages installed with apt/pip/npm -g inside the container",
-        "are not preserved; install required packages again after switching. Rebuild incompatible virtualenvs.",
+        "are reinstalled on demand; Python 3.11 virtualenvs need a rebuild.",
     ]
 
 

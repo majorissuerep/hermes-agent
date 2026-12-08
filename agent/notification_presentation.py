@@ -11,7 +11,7 @@ _FREEFORM_EVENTS = frozenset({
     "tool.start", "tool.complete", "tool.generating", "error", "reaction",
 })
 _PRESENTATION_CALLBACKS = (
-    "stream_delta_callback", "interim_assistant_callback", "reasoning_callback",
+    "stream_delta_callback", "interim_assistant_callback", "clarify_context_callback", "reasoning_callback",
     "tool_progress_callback",
     "tool_start_callback", "tool_complete_callback", "tool_gen_callback", "reaction_callback",
 )
@@ -30,7 +30,7 @@ def diagnostic_process_event(event: dict) -> bool:
 
 def notification_config_snapshot():
     """Read the owning effective config once per turn (the loader already returns a fresh copy)."""
-    from agent.warning_notifications import effective_user_config
+    from gateway.warning_notifications import effective_user_config
     return effective_user_config()
 
 

@@ -30,8 +30,6 @@ def hermes_env(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
 
     import importlib
-    import hermes_constants
-    importlib.reload(hermes_constants)
     import cron.jobs
     importlib.reload(cron.jobs)
     import cron.scheduler
@@ -231,7 +229,7 @@ def _legacy_empty_job(hermes_env):
     return dict(job, prompt="   ")
 
 
-def test_run_job_fails_closed_and_never_builds_an_agent(hermes_env):
+def test_run_job_fails_closed_and_never_builds_an_agent(hermes_env, cron_owner):
     from cron import scheduler
 
     job = _legacy_empty_job(hermes_env)
@@ -252,7 +250,7 @@ def test_run_job_fails_closed_and_never_builds_an_agent(hermes_env):
 
 
 
-def test_run_one_job_does_not_resurrect_the_paused_job(hermes_env):
+def test_run_one_job_does_not_resurrect_the_paused_job(hermes_env, cron_owner):
     """The real caller runs post-run bookkeeping (mark_job_run) after run_job
     returns. That must not undo the pause, or the job re-fires every tick."""
     from cron import scheduler
@@ -352,7 +350,7 @@ DESTRUCTIVE_UPDATE_ARGS = {
     "schedule": "0 10 * * *",
     "name": "",
     "repeat": 0,
-    "deliver": "local",
+    "deliver": "whatsapp",
     "skills": [],
     "script": "",
     "no_agent": False,

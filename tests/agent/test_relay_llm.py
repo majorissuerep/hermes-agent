@@ -414,7 +414,10 @@ def test_stream_uses_rewritten_request_and_post_intercept_chunks(relay_turn):
             annotated,
         )
 
-    def rewrite_stream(_name, request, _context, next_call):
+    def rewrite_stream(name, request, context, next_call):
+        assert name == "test-provider"
+        assert context.response_codec is None
+
         async def generate():
             upstream = await next_call(request)
             async for chunk in upstream:

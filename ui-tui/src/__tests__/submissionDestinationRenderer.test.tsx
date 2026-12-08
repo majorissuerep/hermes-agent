@@ -76,6 +76,7 @@ it('submits interpolated queued input only to its captured owner and removes it 
     expect(request).toHaveBeenCalledWith('prompt.submit', {
       session_id: 'owner',
       text: 'private data',
+      submission_id: item.submissionId,
       queued: true
     })
     expect(appended).not.toHaveBeenCalled()
@@ -83,6 +84,9 @@ it('submits interpolated queued input only to its captured owner and removes it 
     patchUiState({ sid: 'owner' })
     expect(queue.queueRef.current).toContain(item)
     resolveSubmit({
+      admission_id: item.submissionId,
+      target_session_id: 'stored-owner',
+      target_profile_home: home,
       status: 'queued'
     })
     await expect.poll(() => queue.queueRef.current.length).toBe(0)
@@ -98,16 +102,11 @@ it('refuses the whole submit when a {!cmd} cannot run instead of sending a place
   const home = mkdtempSync(join(tmpdir(), 'ink-submit-'))
   vi.stubEnv('HERMES_HOME', home)
   resetUiState()
-  patchUiState({
-    sid: 'owner',
-    info: { model: 'test', stored_session_id: 'stored-owner', skills: {}, tools: {} } as any
-  })
+  patchUiState({ sid: 'owner', info: { model: 'test', stored_session_id: 'stored-owner', skills: {}, tools: {} } as any })
 
   // dokterdok N22: the interpolation's failure used to become the literal text `(error)`.
   const request = vi.fn((method: string) =>
-    method === 'shell.exec'
-      ? Promise.reject(Object.assign(new Error('dangerous_command'), { code: 4001 }))
-      : Promise.resolve({})
+    method === 'shell.exec' ? Promise.reject(Object.assign(new Error('dangerous_command'), { code: 4001 })) : Promise.resolve({})
   )
 
   let queue!: ReturnType<typeof useQueue>

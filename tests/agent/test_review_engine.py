@@ -19,8 +19,8 @@ from agent.review_engine import (
     snapshot_recent_messages,
     start_review,
 )
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
+from agent.subagents import background as ad
+from terminal_backends.process_registry import process_registry
 
 @pytest.fixture(autouse=True)
 def _clean_state():
@@ -150,7 +150,7 @@ def _fake_parent():
 def test_delegate_task_credentials_cfg_overrides_delegation_config(monkeypatch):
     """The per-call credentials_cfg dict must reach the credential resolver
     instead of the global delegation config section."""
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     seen = {}
 
@@ -163,7 +163,7 @@ def test_delegate_task_credentials_cfg_overrides_delegation_config(monkeypatch):
 
     fake_child = MagicMock()
     fake_child._delegate_role = "leaf"
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", fake_resolve)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", fake_resolve)
     monkeypatch.setattr(dt, "_build_child_agent", lambda **kw: fake_child)
     monkeypatch.setattr(
         dt, "_run_single_child",
@@ -190,7 +190,7 @@ def test_delegate_task_credentials_cfg_overrides_delegation_config(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_start_review_dispatches_background_and_completes(monkeypatch):
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     captured = {}
 
@@ -216,7 +216,7 @@ def test_start_review_dispatches_background_and_completes(monkeypatch):
 
     monkeypatch.setattr(dt, "_build_child_agent", fake_build)
     monkeypatch.setattr(dt, "_run_single_child", fake_run_single_child)
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
     monkeypatch.setattr(re_mod, "_load_review_credentials_cfg", lambda: None)
 
     msgs = [
@@ -318,7 +318,7 @@ def test_briefing_includes_loaded_skills_instruction():
     assert "skill_view" in context
 
 def test_start_review_threads_loaded_skills_into_context(monkeypatch):
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     fake_child = MagicMock()
     fake_child._delegate_role = "leaf"
@@ -333,7 +333,7 @@ def test_start_review_threads_loaded_skills_into_context(monkeypatch):
         return fake_child
 
     monkeypatch.setattr(dt, "_build_child_agent", fake_build)
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
     monkeypatch.setattr(
         dt, "_run_single_child",
         lambda *a, **k: {
@@ -359,21 +359,19 @@ def test_start_review_threads_loaded_skills_into_context(monkeypatch):
 
 # ---------------------------------------------------------------------------
 # Workspace context files — ALL subagents (reviewer included) get AGENTS.md
-# et al. in their child system prompt (tools/delegate_tool.py)
+# et al. in their child system prompt (agent/subagents/spawn.py)
 # ---------------------------------------------------------------------------
 
 def test_child_system_prompt_embeds_workspace_context(tmp_path):
     """Real file I/O through the same loader the main system prompt uses."""
-    from tools.delegate_tool import _build_child_system_prompt
+    from agent.subagents.spawn import _build_child_system_prompt
 
     workspace = tmp_path / "proj"
     workspace.mkdir()
     (workspace / "AGENTS.md").write_text(
         "# Project Rules\nAll fixes must cover sibling call sites.\n"
     )
-    prompt = _build_child_system_prompt(
-        "do the thing", None, workspace_path=str(workspace)
-    )
+    prompt = _build_child_system_prompt(workspace_path=str(workspace))
     assert "sibling call sites" in prompt
 
 # ---------------------------------------------------------------------------
@@ -390,6 +388,7 @@ def test_review_registered_in_every_aux_surface():
     """
     from hermes_cli.config import DEFAULT_CONFIG
     from hermes_cli.main_provider_setup import _AUX_TASKS
+    from hermes_cli.web_server_config import _AUX_TASK_SLOTS
 
     assert "review" in DEFAULT_CONFIG["auxiliary"], \
         "review missing from DEFAULT_CONFIG['auxiliary']"
@@ -397,7 +396,8 @@ def test_review_registered_in_every_aux_surface():
     aux_keys = {k for k, _name, _desc in _AUX_TASKS}
     assert "review" in aux_keys, "review missing from _AUX_TASKS (CLI picker)"
 
-
+    assert "review" in _AUX_TASK_SLOTS, \
+        "review missing from _AUX_TASK_SLOTS (dashboard REST API)"
 
 # ---------------------------------------------------------------------------
 # format_dispatch_note

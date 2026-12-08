@@ -1,71 +1,36 @@
 ---
 sidebar_position: 17
 title: "Session Heartbeats"
-description: "A recurring prompt that re-enters your current session whenever it's idle — /heartbeat every 10m Check the deployment."
+description: "/heartbeat retired into /loop: /heartbeat every 10m X is now /loop 10m X --later --forever."
 ---
 
-# Session Heartbeats (`/heartbeat`)
+# Session Heartbeats (now `/loop`)
 
-`/heartbeat` gives the **current session** one recurring instruction. Whenever the session is idle and the interval has elapsed, the prompt fires as a normal user turn — same conversation, same context, same prompt cache.
+`/heartbeat` (alias `/hb`) retired into [`/loop`](./loops.md). Typing it runs nothing and answers:
 
 ```
-/heartbeat every 10m Check the deployment and report meaningful changes
+`/heartbeat` is now `/loop … --later --forever`.
 ```
 
-Inspired by Prime-Agent's `/heartbeat`. The Hermes adaptation keeps the strict message-flow invariants: the heartbeat is injected only between turns (never mid-run), as a plain user-role message.
+A heartbeat is a loop whose first run waits one interval and that has no run limit:
 
-## Heartbeat vs cron: which one do I want?
-
-They look similar but serve different jobs:
-
-| | `/heartbeat` | [`hermes cron`](./cron) |
-|---|---|---|
-| Runs in | **This conversation** — full context, memory of the discussion | A fresh isolated session per tick |
-| Survives process restart | State survives (SessionDB); firing requires the owning terminal session | Yes — fully durable scheduler |
-| How many | One per session | Unlimited jobs |
-| Best for | "Keep an eye on X *in this thread* while we work" | Standing jobs, reports, watchdogs, deliveries |
-
-Rule of thumb: if the recurring prompt needs the conversation's context, use `/heartbeat`. If it's a self-contained job, use cron.
-
-## Commands
-
-| Command | What it does |
+| Old | New |
 |---|---|
-| `/heartbeat every <interval> <prompt>` | Set (or replace) the session's heartbeat. Intervals: `90s`, `10m`, `2h`, `1d` (minimum 60s). |
-| `/heartbeat` or `/heartbeat status` | Show the heartbeat, its interval, and time to next fire. |
-| `/heartbeat pause` | Stop firing without clearing. |
-| `/heartbeat resume` | Resume (re-anchors the timer — no instant stale fire). |
-| `/heartbeat clear` | Remove the heartbeat. |
+| `/heartbeat every 10m Check the deployment` | `/loop 10m Check the deployment --later --forever` |
+| `/heartbeat` or `/heartbeat status` | `/loop status` |
+| `/heartbeat pause` / `/heartbeat resume` | `/loop pause` / `/loop resume` |
+| `/heartbeat clear` | `/loop stop` (or `/loop off`) |
 
-`/hb` is an alias in the terminal UI.
+The interval spellings `/heartbeat` accepted (`90s`, `10min`, `1.5h`, `2hours`, `1d`) work in `/loop` too. A fixed-interval `/loop` tick that comes due while a reply is running waits its turn behind that reply, as a heartbeat did.
 
-Historical messaging-session heartbeats remain stored but do not run locally automatically.
-Review the instruction, then explicitly `/heartbeat resume` (or replace it) to claim local execution
-in that conversation. This preserves its transcript without reviving a removed delivery route.
+## Heartbeats you already set
 
-## Behavior details
-
-- **Idle-only.** A heartbeat never interrupts a running turn. If the agent is busy when the tick comes due, it fires at the next idle poll.
-- **Missed ticks coalesce.** If the session was busy (or the process wasn't running) through several intervals, you get **one** heartbeat turn, not a backlog. The timer re-anchors on every fire.
-- **User messages win.** A queued user message always takes priority; the heartbeat waits for the input queue to drain.
-- **Local ownership.** Explicit set/resume claims the current terminal destination. Unsupported historical destinations stay passive and do not consume a tick.
-- **Cache-safe.** The injected prompt is an ordinary user message. No system-prompt mutation, no toolset change.
-- **Persistence.** State lives in `SessionDB.state_meta` keyed by `heartbeat:<session_id>` and follows context-compression session rotations. Firing requires the owning terminal process to be running.
-- **Execution accounting.** A due tick is recorded before dispatch. A dispatch that never starts is refunded unless the schedule changed. A counted fire is not proof of a successful model response; abrupt process death can prevent refund.
-- **Don't-invent-work guard.** The injected prompt tells the agent to reply briefly and stop when nothing meaningful changed, so an idle heartbeat doesn't generate busywork.
-
-## Example
+A heartbeat saved before the change keeps firing, uncapped, on its old schedule. `/loop status` shows it as a loop:
 
 ```
-You: /heartbeat every 15m Check whether the CI run for PR #1234 finished; summarize the result when it does
-
-  ♥ Heartbeat set (every 15m): Check whether the CI run for PR #1234 finished; ...
-
-[15 minutes of you working on other things in the same session]
-
-Hermes: [Heartbeat — recurring instruction, fires every 15m]
-  💻 gh pr checks 1234   (1.2s)
-  CI is still running (14/37 checks complete). Nothing to report yet.
+↻ Loop (active, every 10m, no limit, next in 4m): Check the deployment
 ```
 
-When the answer stops changing, `/heartbeat clear` it — or let it keep watch.
+`/loop pause`, `/loop resume` and `/loop stop` act on it while the session has no `/loop` of its own.
+
+See [Recurring Loops](./loops.md) for everything `/loop` does, and [`hermes cron`](./cron) for durable schedules that run outside a conversation.

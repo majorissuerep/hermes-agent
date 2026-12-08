@@ -23,10 +23,12 @@ import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from hermes_state import SessionDB
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
-def _build_agent_with_db(db: SessionDB, session_id: str, **compressor_kwargs):
+def _build_agent_with_db(db, session_id: str, **compressor_kwargs):
     with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
         from run_agent import AIAgent
 
@@ -35,7 +37,7 @@ def _build_agent_with_db(db: SessionDB, session_id: str, **compressor_kwargs):
             base_url="https://openrouter.ai/api/v1",
             model="test/model",
             quiet_mode=True,
-            session_db=db,
+            persistence=db,
             session_id=session_id,
             skip_context_files=True,
             skip_memory=True,
@@ -92,9 +94,9 @@ def test_f3_mutating_engine_cannot_touch_live_transcript_after_timeout(
     Byte-identity is asserted WHILE the worker is still blocked inside the
     engine; the worker is released only after those assertions.
     """
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "F3_ISOLATION"
-    db.create_session(session_id, source="cli")
+    seed_session(db, session_id, "cli")
     agent = _build_agent_with_db(db, session_id)
     agent._cached_system_prompt = "sys"
 
@@ -140,7 +142,7 @@ def test_f3_mutating_engine_cannot_touch_live_transcript_after_timeout(
     # After the late worker finishes, the live transcript must STILL be
     # untouched (publication only on admitted commit — which was cancelled).
     deadline = time.time() + 5
-    while time.time() < deadline and db.get_compression_lock_holder(session_id):
+    while time.time() < deadline and db.coordination.get_compression_lock_holder(session_id=session_id):
         time.sleep(0.02)
     assert live == baseline
 
@@ -167,9 +169,9 @@ def test_host_timeout_releases_pool_slot_while_protected_provider_is_still_block
     with cc._compress_admission_lock:
         assert cc._compress_admitted_count == 0
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "F3_PROVIDER_OWNER_RELEASE"
-    db.create_session(session_id, source="cli")
+    seed_session(db, session_id, "cli")
     agent = _build_agent_with_db(db, session_id)
     agent._cached_system_prompt = "sys"
 
@@ -220,7 +222,7 @@ def test_host_timeout_releases_pool_slot_while_protected_provider_is_still_block
             time.sleep(0.02)
 
 
-def test_f4_five_step_stale_holder_regression(tmp_path: Path, monkeypatch) -> None:
+def test_f4_five_step_stale_holder_regression(tmp_path: Path) -> None:
     """Reviewer's exact 5-step durable-lease regression (#76354 F4).
 
     1. Block the original summary indefinitely.
@@ -236,10 +238,10 @@ def test_f4_five_step_stale_holder_regression(tmp_path: Path, monkeypatch) -> No
         run_compress_context_with_progress_timeout,
     )
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "F4_FIVE_STEP"
-    db.create_session(session_id, source="telegram")
-    db.append_message(session_id, "user", "original durable")
+    seed_session(db, session_id, "telegram")
+    seed_messages(db, session_id, {"role": "user", "content": "original durable"})
 
     agent = _build_agent_with_db(db, session_id)
     agent.compression_in_place = True
@@ -270,85 +272,79 @@ def test_f4_five_step_stale_holder_regression(tmp_path: Path, monkeypatch) -> No
             messages, "sys", approx_tokens=120_000, commit_fence=fence
         )
 
-    # Keep real SQLCipher/worker preparation outside the short blocked-summary
-    # budget, using the same entry barrier as F3. Its real wait is still bounded
-    # by idle=0.1s and ceiling=1.0s; production timeout behavior is unchanged.
-    futures = _timeout_after_entry(monkeypatch, summary_started)
+    # Step 2: host-owned progress wait times out while summary is blocked.
+    result_msgs, _prompt = run_compress_context_with_progress_timeout(
+        worker=_worker,
+        messages=messages,
+        system_prompt_fallback="fallback",
+        idle_timeout_seconds=0.6,
+        total_ceiling_seconds=1.2,
+    )
+    assert summary_started.wait(timeout=5)
+    assert not release_summary.is_set()  # old worker STILL blocked
+    assert result_msgs is messages
+
+    # Step 3: a NEW compressor acquires the durable lock while the old
+    # summary remains blocked. The host's holder-qualified release freed
+    # the old lease (refresher stopped + row deleted, holder-scoped).
     new_holder = "pid:new:contender"
-    try:
-        # Step 2: host-owned progress wait times out while summary is blocked.
-        result_msgs, _prompt = run_compress_context_with_progress_timeout(
-            worker=_worker,
-            messages=messages,
-            system_prompt_fallback="fallback",
-            idle_timeout_seconds=30,
-            total_ceiling_seconds=60,
-        )
-        assert summary_started.wait(timeout=5)
-        assert not release_summary.is_set()  # old worker STILL blocked
-        assert result_msgs is messages
+    deadline = time.time() + 5
+    acquired = False
+    while time.time() < deadline:
+        if db.coordination.try_acquire_compression_lock(session_id=session_id, holder=new_holder, ttl_seconds=60):
+            acquired = True
+            break
+        time.sleep(0.02)
+    assert acquired, (
+        "a new compressor must be able to acquire the durable lock while "
+        "the timed-out worker is still blocked in its summary"
+    )
+    assert not release_summary.is_set()  # provably still step-3 state
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) == new_holder
 
-        # Step 3: a NEW compressor acquires the durable lock while the old
-        # summary remains blocked. The host's holder-qualified release freed
-        # the old lease (refresher stopped + row deleted, holder-scoped).
-        deadline = time.time() + 5
-        acquired = False
-        while time.time() < deadline:
-            if db.try_acquire_compression_lock(session_id, new_holder, ttl_seconds=60):
-                acquired = True
-                break
-            time.sleep(0.02)
-        assert acquired, (
-            "a new compressor must be able to acquire the durable lock while "
-            "the timed-out worker is still blocked in its summary"
-        )
-        assert not release_summary.is_set()  # provably still step-3 state
-        assert db.get_compression_lock_holder(session_id) == new_holder
+    pre_release_rows = conversation(db, session_id)
 
-        pre_release_rows = db.get_messages_as_conversation(session_id)
+    # Step 4: release the old worker.
+    release_summary.set()
+    # Wait for the late worker to fully unwind (it must NOT touch the lock).
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if db.coordination.get_compression_lock_holder(session_id=session_id) != new_holder:
+            break  # would be a failure — checked below
+        if cooldown_cleared:
+            break
+        time.sleep(0.02)
+    time.sleep(0.3)  # settle: give the stale worker every chance to misbehave
 
-        # Step 4: release the old worker.
-        release_summary.set()
-        # Observe actual completion before asserting that no stale effect landed.
-        for future in futures:
-            future.result(timeout=10)
-
-        # Step 5a: it cannot clear the cooldown.
-        assert not cooldown_cleared, (
-            "late cancelled worker cleared the compression failure cooldown"
-        )
-        # Step 5b: it cannot release the NEW holder's lease (holder-qualified).
-        assert db.get_compression_lock_holder(session_id) == new_holder, (
-            "late worker released the replacement holder's durable lease (ABA)"
-        )
-        # Step 5c: it cannot publish stale state — transcript unchanged, no
-        # in-place compaction landed, session id did not rotate.
-        post_release_rows = db.get_messages_as_conversation(session_id)
-        assert post_release_rows == pre_release_rows
-        assert agent.session_id == session_id
-    finally:
-        release_summary.set()
-        try:
-            for future in futures:
-                future.result(timeout=10)
-        finally:
-            db.release_compression_lock(session_id, new_holder)
-            db.close()
+    # Step 5a: it cannot clear the cooldown.
+    assert not cooldown_cleared, (
+        "late cancelled worker cleared the compression failure cooldown"
+    )
+    # Step 5b: it cannot release the NEW holder's lease (holder-qualified).
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) == new_holder, (
+        "late worker released the replacement holder's durable lease (ABA)"
+    )
+    # Step 5c: it cannot publish stale state — transcript unchanged, no
+    # in-place compaction landed, session id did not rotate.
+    post_release_rows = conversation(db, session_id)
+    assert post_release_rows == pre_release_rows
+    assert agent.session_id == session_id
+    db.coordination.release_compression_lock(session_id=session_id, holder=new_holder)
 
 
 def test_f5_session_contextvar_rebound_after_rotation(
     tmp_path: Path, monkeypatch
 ) -> None:
     """Post-compression tool reads of HERMES_SESSION_ID see the CHILD id."""
-    from agent.session_context import (
+    from gateway.session_context import (
         clear_session_vars,
         get_session_env,
         set_session_vars,
     )
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     parent_sid = "F5_CTXVAR_PARENT"
-    db.create_session(parent_sid, source="telegram")
+    seed_session(db, parent_sid, "telegram")
     agent = _build_agent_with_db(db, parent_sid)
     agent.compression_in_place = False  # rotation mode
     agent._cached_system_prompt = "sys"

@@ -1,28 +1,21 @@
-"""Oneshot (-z) mode: send a prompt, get the final content block, exit.
+"""Output contract shared by the top-level ``hermes -z`` one-shot run.
 
-Toolsets = explicit --toolsets, else the user's "cli" toolsets from `hermes tools`. Rules /
-memory / AGENTS.md / preloaded skills = same as a normal chat turn. Approvals are auto-bypassed
-(HERMES_YOLO_MODE=1). Model/provider mirror `hermes chat`: both optional; only --model → auto-detect
-the provider; only --provider → error (ambiguous).
+The run itself goes through the gateway (``hermes_cli.gateway_chat_startup.launch_gateway_chat``);
+this module keeps the pieces that path and the gateway's CLI turns reuse: the exit-code mapping, the
+``--usage-file`` ledger (with its auxiliary-usage delta) and ``--toolsets`` flag normalization.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
-import sys
-from contextlib import redirect_stderr, redirect_stdout
-import dataclasses
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from agent.session_context import declare_stateless_channel
+# Not used here: re-exported only so ``hermes_cli.oneshot.get_fallback_chain`` stays importable and
+# patchable as on main (external operator scripts set it). The ``-z`` run reads the fallback chain
+# through the gateway from ``hermes_cli.fallback_config``, so patching this name does not change it.
 from hermes_cli.fallback_config import get_fallback_chain
-from hermes_cli.agent_limits import configured_turn_limit
-
-_ALL_TOOLSETS = {"all", "*"}
 
 # Keys copied from the run result into the ``--usage-file`` report. ``service_tier`` is a
 # billing-audit field: the tier REQUESTED via request_overrides.extra_body (None when unset), so
@@ -44,24 +37,36 @@ _AUX_COUNTERS = (
 )
 
 
-def _auxiliary_usage(session_db, session_id: Optional[str]) -> dict[str, dict]:
-    """Per-task aux usage recorded for *session_id*'s lineage (``{}`` without a store / session)."""
-    if session_db is None or not session_id:
+def _auxiliary_usage(session_db, session_id: Optional[str], *, persistence=None) -> dict[str, dict]:
+    """Per-task aux usage recorded for *session_id*'s lineage, read through *persistence* (``{}`` without a
+    handle / session)."""
+    if persistence is None or not session_id:
         return {}
     try:
-        return session_db.auxiliary_usage_by_task(session_id)
+        return {
+            task: {
+                "api_calls": usage.api_call_count, "input_tokens": usage.tokens.input_tokens,
+                "output_tokens": usage.tokens.output_tokens, "cache_read_tokens": usage.tokens.cache_read_tokens,
+                "cache_write_tokens": usage.tokens.cache_write_tokens,
+                "reasoning_tokens": usage.tokens.reasoning_tokens, "estimated_cost_usd": usage.estimated_cost_usd,
+            }
+            for task, usage in persistence.usage.auxiliary_usage_by_task(session_id).items()
+        }
     except Exception:
         logging.debug("oneshot: auxiliary usage read failed", exc_info=True)
         return {}
 
 
 def _attach_auxiliary_usage(result: dict, session_db, before: dict[str, dict],
-                            fallback_session_id: Optional[str] = None) -> None:
+                            fallback_session_id: Optional[str] = None, *, persistence=None) -> None:
     """Store this run's auxiliary usage on *result* as the delta against the pre-turn snapshot
-    (a resumed session already carries earlier runs' aux rows). The caller drains its owned title
-    writers first, so this snapshot includes their final accounting without waiting on other agents.
+    (a resumed session already carries earlier runs' aux rows). Waits (bounded) for the auto-title
+    thread first: it bills from a daemon thread and can still be in flight when the turn returns.
     Failed-turn dicts carry no ``session_id``; *fallback_session_id* keeps the delta readable then."""
-    after = _auxiliary_usage(session_db, result.get("session_id") or fallback_session_id)
+    from agent.title_generator import wait_for_title_upgrades
+
+    wait_for_title_upgrades()
+    after = _auxiliary_usage(session_db, result.get("session_id") or fallback_session_id, persistence=persistence)
     by_task: dict[str, dict] = {}
     for task, counters in after.items():
         prior = before.get(task, {})
@@ -105,19 +110,6 @@ def _oneshot_exit_code(response: Optional[str], result: dict) -> int:
     return 0
 
 
-def _write_result_failure(result: dict, stream) -> None:
-    """A failed result is not an exception, but still needs a user-visible diagnostic."""
-    error = result.get("error")
-    if not error or not (result.get("failed") or result.get("partial") or result.get("completed") is False):
-        return
-    from agent.message_sanitization import _sanitize_surrogates
-    from agent.redact import redact_sensitive_text
-
-    diagnostic = redact_sensitive_text(str(error), force=True, redact_url_credentials=True)
-    stream.write(f"hermes: turn failed: {_sanitize_surrogates(diagnostic)}\n")
-    stream.flush()
-
-
 def _normalize_toolsets(toolsets: object = None) -> list[str] | None:
     """Split repeated/comma-separated toolset flags into a clean list (``None`` when empty)."""
     if not toolsets:
@@ -125,102 +117,6 @@ def _normalize_toolsets(toolsets: object = None) -> list[str] | None:
     items = toolsets if isinstance(toolsets, (list, tuple)) else [toolsets]
     parts = [str(item).split(",") if isinstance(item, str) else [str(item)] for item in items]
     return [p.strip() for chunk in parts for p in chunk if p.strip()] or None
-
-
-def _normalize_skills(skills: object = None) -> list[str]:
-    """Normalize repeated/comma-separated skill flags and preserve order."""
-    return list(dict.fromkeys(_normalize_toolsets(skills) or []))
-
-
-def _build_preloaded_skills_prompt(skills: object = None) -> str | None:
-    """Load requested skills using the same partial-success contract as CLI chat."""
-    parsed_skills = _normalize_skills(skills)
-    if not parsed_skills:
-        return None
-
-    from agent.skill_commands import build_preloaded_skills_prompt, format_missing_skills
-
-    skills_prompt, loaded_skills, missing_skills = build_preloaded_skills_prompt(parsed_skills)
-    if missing_skills:
-        if not loaded_skills:
-            raise ValueError(format_missing_skills(missing_skills))
-        logging.warning(
-            "Skipping %s. Continuing with: %s. List available skills with `hermes skills list`.",
-            format_missing_skills(missing_skills),
-            ", ".join(loaded_skills),
-        )
-    return skills_prompt or None
-
-
-def _configured_mcp_servers() -> tuple[set[str], set[str]]:
-    """``(enabled, disabled)`` MCP server names from config; both empty on any error."""
-    try:
-        from hermes_cli.config import read_raw_config
-        from tools.mcp_tool_common import mcp_server_enabled
-
-        cfg = read_raw_config()
-        mcp_servers = cfg.get("mcp_servers") if isinstance(cfg.get("mcp_servers"), dict) else {}
-        enabled: set[str] = set()
-        disabled: set[str] = set()
-        for name, server_cfg in mcp_servers.items():
-            if not isinstance(server_cfg, dict):
-                continue
-            target = enabled if mcp_server_enabled(server_cfg) else disabled
-            target.add(str(name))
-        return enabled, disabled
-    except Exception:
-        return set(), set()
-
-
-def _validate_explicit_toolsets(toolsets: object = None) -> tuple[list[str] | None, str | None]:
-    normalized = _normalize_toolsets(toolsets)
-    if normalized is None:
-        return None, None
-
-    try:
-        from toolsets import validate_toolset
-    except Exception as exc:
-        return None, f"hermes -z: failed to validate --toolsets: {exc}\n"
-
-    built_in = [name for name in normalized if validate_toolset(name)]
-    unresolved = [name for name in normalized if name not in built_in]
-
-    if unresolved:
-        try:
-            from hermes_cli.plugins import discover_plugins
-
-            discover_plugins()
-            plugin_valid = [name for name in unresolved if validate_toolset(name)]
-        except Exception:
-            plugin_valid = []
-        built_in.extend(plugin_valid)
-        unresolved = [name for name in unresolved if name not in plugin_valid]
-
-    if any(name in _ALL_TOOLSETS for name in built_in):
-        ignored = [name for name in normalized if name not in _ALL_TOOLSETS]
-        if ignored:
-            sys.stderr.write(
-                "hermes -z: --toolsets all enables every toolset; "
-                f"ignoring additional entries: {', '.join(ignored)}\n"
-            )
-        return None, None
-
-    mcp_names, mcp_disabled = _configured_mcp_servers() if unresolved else (set(), set())
-    mcp_valid = [name for name in unresolved if name in mcp_names]
-    disabled = [name for name in unresolved if name in mcp_disabled]
-    unknown = [name for name in unresolved if name not in mcp_names and name not in mcp_disabled]
-    valid = built_in + mcp_valid
-
-    if unknown:
-        sys.stderr.write(f"hermes -z: ignoring unknown --toolsets entries: {', '.join(unknown)}\n")
-    if disabled:
-        sys.stderr.write(
-            "hermes -z: ignoring disabled MCP servers (set enabled: true in config.yaml to use): "
-            f"{', '.join(disabled)}\n"
-        )
-    if not valid:
-        return None, "hermes -z: --toolsets did not contain any valid toolsets.\n"
-    return valid, None
 
 
 def _write_usage_file(path: Optional[str], result: dict, failure: Optional[str] = None) -> None:
@@ -244,479 +140,3 @@ def _write_usage_file(path: Optional[str], result: dict, failure: Optional[str] 
         out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     except Exception:
         pass
-
-
-def run_oneshot(prompt: str, model=None, provider=None, toolsets=None, skills=None,
-                usage_file=None, resume=None, reasoning=None, launch_options=None) -> int:
-    """Hold local profile ownership until the native agent and its children close."""
-    from hermes_constants import get_hermes_home
-    from hermes_state.runtime_ownership import ProfileOwnership
-    ownership = ProfileOwnership()
-    ownership.reserve([get_hermes_home()])
-    try:
-        from hermes_platform.child_processes import register_self
-        register_self("headless")
-        return _run_owned_oneshot(prompt, model, provider, toolsets, skills, usage_file, resume, reasoning,
-                                  **({"launch_options": launch_options} if launch_options else {}))
-    finally:
-        ownership.close()
-
-
-def _run_owned_oneshot(
-    prompt: str,
-    model: Optional[str] = None,
-    provider: Optional[str] = None,
-    toolsets: object = None,
-    skills: object = None,
-    usage_file: Optional[str] = None,
-    resume: Optional[str] = None,
-    reasoning: object = None,
-    launch_options: dict | None = None,
-) -> int:
-    """Execute a single prompt and print only the final content block.
-
-    Model/provider fall back to ``HERMES_INFERENCE_MODEL`` and config.yaml. ``usage_file`` gets a
-    JSON usage report even when the run fails. ``resume`` is a session id (already normalized by
-    the CLI layer: latest/title/--continue resolution) whose transcript is loaded and continued
-    by this turn. Returns the exit code; the caller owns process termination.
-    """
-    # --provider without --model is ambiguous (the provider may not host the configured model, and
-    # picking its catalog default hides the mismatch). Validate BEFORE the stderr redirect.
-    env_model_early = os.getenv("HERMES_INFERENCE_MODEL", "").strip()
-    if provider and not ((model or "").strip() or env_model_early):
-        sys.stderr.write(
-            "hermes -z: --provider requires --model (or HERMES_INFERENCE_MODEL). "
-            "Pass both explicitly, or neither to use your configured defaults.\n"
-        )
-        return 2
-
-    explicit_toolsets, toolsets_error = _validate_explicit_toolsets(toolsets)
-    if toolsets_error:
-        sys.stderr.write(toolsets_error)
-        return 2
-    use_config_toolsets = _normalize_toolsets(toolsets) is None
-
-    # Direct -z callers retain its unattended opt-ins. Shared finite -q calls
-    # pass their explicit policy and resolve unattended approvals without a prompt.
-    if (launch_options or {}).get("yolo", True):
-        os.environ["HERMES_YOLO_MODE"] = "1"
-    if (launch_options or {}).get("accept_hooks", True):
-        os.environ["HERMES_ACCEPT_HOOKS"] = "1"
-    # Same finite-chat marker as `hermes chat -q` (cli.py): the session-source resolver uses it to drop an
-    # inherited terminal transport label, and delegate dispatch to route detached results inline.
-    os.environ["HERMES_SINGLE_QUERY_SESSION"] = "1"
-
-    # Finite turns have no interactive event loop to drain completions. Stateless dispatch
-    # keeps delegated results inline instead of discarding background subagent output.
-    declare_stateless_channel()
-
-    # Redirect stderr AND stdout for the entire call tree; the final response goes to the real
-    # stdout at the end.
-    real_stdout = sys.stdout
-    real_stderr = sys.stderr
-
-    emitter = None
-    if (launch_options or {}).get("output_format") == "stream-json":
-        from hermes_cli.stream_json import StreamJsonEmitter
-        emitter = StreamJsonEmitter(model=model or "", output=real_stdout)
-        launch_options = {**launch_options, "emitter": emitter}
-
-    response: Optional[str] = None
-    result: dict = {}
-    failure: BaseException | None = None
-    with open(os.devnull, "w", encoding="utf-8") as devnull, redirect_stdout(devnull), redirect_stderr(devnull):
-        try:
-            response, result = _run_agent(
-                prompt,
-                model=model,
-                provider=provider,
-                toolsets=explicit_toolsets,
-                use_config_toolsets=use_config_toolsets,
-                skills=skills,
-                resume=resume,
-                reasoning=reasoning,
-                ledger=bool(usage_file),
-                **({"launch_options": launch_options} if launch_options else {}),
-            )
-        except BaseException as exc:  # health: allow BLE001 -- restore real stderr and emit the headless exit protocol outside stdout capture
-            # Capture anything escaping the agent (OSError from prompt_toolkit on a non-TTY pipe,
-            # KeyboardInterrupt, SystemExit, ...) so it reaches the real stderr instead of dying
-            # silently past the redirect — the worst failure mode in cron / SSH / subprocess use.
-            failure = exc
-
-    if failure is not None:
-        # Control-flow exceptions (Ctrl-C / sys.exit inside the agent) re-raise to the parent.
-        if isinstance(failure, (KeyboardInterrupt, SystemExit)):
-            _write_usage_file(usage_file, result, failure=repr(failure))
-            if emitter:
-                code = 130 if isinstance(failure, KeyboardInterrupt) else failure.code
-                code = code if isinstance(code, int) else 1
-                return emitter.emit_result({"interrupted": isinstance(failure, KeyboardInterrupt)}, exit_code=code)
-            raise failure
-        _write_usage_file(usage_file, result, failure=str(failure))
-        real_stderr.write(f"hermes -z: agent failed: {failure}\n")
-        from hermes_constants import emit_partial_update_hint
-        emit_partial_update_hint(failure, file=real_stderr)
-        real_stderr.flush()
-        if emitter:
-            emitter.emit_result({"failed": True, "error": str(failure)}, exit_code=1)
-        return 1
-
-    _write_usage_file(usage_file, result)
-
-    if emitter:
-        return emitter.emit_result(result, session_id=result.get("session_id", ""),
-                                   exit_code=_oneshot_exit_code(response, result))
-    _write_result_failure(result, real_stderr)
-    if response:
-        # Lone UTF-16 surrogates would raise UnicodeEncodeError on a real stdout and abort with
-        # exit 1 after the turn already completed — scrub to U+FFFD first.
-        # Model text can contain lone UTF-16 surrogates (invalid in UTF-8). See #80366.
-        from agent.message_sanitization import _sanitize_surrogates
-
-        response = _sanitize_surrogates(response)
-        real_stdout.write(response)
-        if not response.endswith("\n"):
-            real_stdout.write("\n")
-        real_stdout.flush()
-
-    exit_code = _oneshot_exit_code(response, result)
-    if exit_code == 1:
-        real_stderr.write("hermes -z: no final response was produced; treating the run as failed.\n")
-        real_stderr.flush()
-    return exit_code
-
-
-def _create_session_db_for_oneshot():
-    """Fail closed if the encrypted local session store cannot be acquired."""
-    from hermes_state.registry import acquire
-    return acquire()
-
-
-@dataclass
-class _ModelChoice:
-    model: str
-    provider: str | None
-    base_url: str | None = None
-    api_key: str | None = None
-    api_mode: str | None = None
-
-
-def _configured_model(model_cfg: object) -> str:
-    if isinstance(model_cfg, str):
-        return model_cfg
-    raw = model_cfg.get("default") or model_cfg.get("model") or ""
-    if isinstance(raw, dict):
-        from hermes_cli.config import split_model_config_default
-
-        return split_model_config_default(raw)[0]
-    return str(raw or "")
-
-
-def _resolve_model_and_provider(cfg: dict, model: Optional[str], provider: Optional[str]) -> _ModelChoice:
-    """Effective model = arg → env → config; provider = arg → auto-detect → config/env.
-
-    Auto-detection only runs when the model was explicitly requested (arg or env var) — same
-    semantic as ``/model <name>`` — because the configured default provider may not host it.
-    Config-sourced models are the "use my defaults" path and keep the configured provider.
-    """
-    from hermes_cli.models import detect_provider_for_model
-
-    model_cfg = cfg.get("model") or {}
-    env_model = os.getenv("HERMES_INFERENCE_MODEL", "").strip()
-    explicit_model = (model or "").strip() or env_model
-    choice = _ModelChoice(explicit_model or _configured_model(model_cfg), (provider or "").strip() or None)
-    if choice.provider is not None or not explicit_model:
-        return choice
-
-    # DIRECT_ALIASES (config.yaml ``model_aliases:``) map a user alias to (model, provider,
-    # base_url) for endpoints outside any catalog (local servers, custom proxies, ...).
-    from hermes_cli import model_switch as _ms
-    try:
-        _ms._ensure_direct_aliases()
-        direct = _ms.DIRECT_ALIASES.get(explicit_model.strip().lower())
-    except Exception:
-        direct = None
-    if direct is None:
-        cfg_provider = ""
-        if isinstance(model_cfg, dict):
-            cfg_provider = str(model_cfg.get("provider") or "").strip().lower()
-        current_provider = cfg_provider or os.getenv("HERMES_INFERENCE_PROVIDER", "").strip().lower() or "auto"
-        # Same owner as HermesCLI startup: a provider-qualified string (``custom:<name>:<model>``,
-        # ``<provider>/<model>``) selects that provider before auto-detection can hand the unsplit
-        # string to the configured default (#73943).
-        route = _ms.resolve_startup_model_route(
-            explicit_model, current_provider=current_provider,
-            user_providers=cfg.get("providers"), custom_providers=cfg.get("custom_providers"))
-        if route is not None:
-            choice.provider, choice.model = route.provider, route.model
-            return choice
-        detected = detect_provider_for_model(explicit_model, current_provider)
-        if detected:
-            choice.provider, choice.model = detected
-        return choice
-
-    choice.model = direct.model
-    choice.provider = direct.provider
-    # Resolve through the SAME owner the interactive `/model` path uses: passing `direct.provider`
-    # with a URL-bearing alias would let a label like `anthropic` keep the alias's base_url yet
-    # fall back to the live vendor token — a bearer credential crossing an origin boundary. The
-    # helper forces bare `custom` for URL-bearing aliases and carries the alias's own key.
-    try:
-        choice.provider, choice.api_key = _ms.direct_alias_runtime_request(direct)
-    except Exception:
-        choice.api_key = None
-    if direct.base_url:
-        choice.base_url = direct.base_url.rstrip("/")
-    return choice
-
-
-def _load_resume_target(session_db, resume: Optional[str]) -> tuple[Optional[str], list, Optional[dict]]:
-    """Resolve ``resume`` to ``(session_id, conversation_history, session_meta)`` for a oneshot turn.
-
-    Follows the same contract as the interactive CLI resume: compression-chain redirect via
-    ``resolve_resume_session_id``, safe-resume guard, model-projection history with
-    ``session_meta`` rows dropped. An unknown session raises (the user passed an explicit id;
-    silently starting a fresh session is the resume-dropped failure mode this exists to fix —
-    see #105892). An empty stored transcript still returns the resolved id: the turn replays
-    nothing but is recorded under the requested session — ``hermes -z "hello" -c <title>
-    --create-if-missing`` must fill the titled session it created, not mint a fresh id
-    (same contract as the interactive /resume of an empty session).
-
-    The resolved row is also reopened (best effort): the previous run stamped ``ended_at``,
-    the existing-row upsert never clears the end fields, and ``end_session()`` only writes
-    rows whose ``ended_at`` is null — so without this step the resumed turn would be recorded
-    under a session that stays closed and its new lifecycle boundary would be lost (same
-    reason the interactive resume calls ``reopen_session()`` before continuing).
-    """
-    if not resume:
-        return None, [], None
-    if session_db is None:
-        raise RuntimeError(f"cannot resume session {resume}: session store unavailable")
-    resolved = session_db.resolve_resume_session_id(resume) or resume
-    session_meta = session_db.get_session(resolved)
-    if not session_meta:
-        raise RuntimeError(f"session not found: {resume}")
-    # A Kanban worker transcript resumes only through a dispatcher-owned run (#68779): a
-    # quiet one-shot resume would be a write-capable process the board cannot observe.
-    from hermes_cli.kanban_resume_guard import kanban_resume_refusal
-    if (kanban_refusal := kanban_resume_refusal(session_db, resolved)) is not None:
-        raise RuntimeError(f"cannot resume session {resume}: {kanban_refusal}")
-    session_db.assert_resume_safe(resolved, tip_only=True)
-    restored, _display = session_db.get_resume_conversations(resolved)
-    history = [m for m in restored if m.get("role") != "session_meta"]
-    try:
-        session_db.reopen_session(resolved)
-    except Exception:
-        logging.debug("reopen_session failed for resumed one-shot session %s", resolved, exc_info=True)
-    return resolved, history, session_meta
-
-
-def _apply_stored_session_runtime(
-    choice: _ModelChoice, session_meta: Optional[dict], *, explicit_model: bool,
-) -> _ModelChoice:
-    """Run a resumed one-shot on the session's stored runtime, not the ambient config — the same
-    contract as the interactive ``_restore_session_model``, via the shared ``stored_session_route``.
-    An explicit ``--model`` keeps the ambient choice. A changed provider drops the resolved
-    ``api_key``: it belongs to the ambient endpoint and is never persisted, so runtime resolution
-    re-fetches credentials for the restored provider."""
-    if explicit_model:
-        return choice
-    from hermes_cli.cli_model_switch_mixin import stored_session_route
-
-    route = stored_session_route(session_meta, current_model=choice.model, current_provider=choice.provider)
-    if route is None:
-        return choice
-    choice.model, stored_provider, stored_base_url, stored_api_mode, provider_changed = route
-    if provider_changed:
-        choice.provider = stored_provider
-        choice.base_url = stored_base_url
-        choice.api_key = None
-    if stored_api_mode:
-        choice.api_mode = str(stored_api_mode)
-    return choice
-
-
-def _run_agent(
-    prompt: str,
-    model: Optional[str] = None,
-    provider: Optional[str] = None,
-    toolsets: object = None,
-    use_config_toolsets: bool = True,
-    skills: object = None,
-    resume: Optional[str] = None,
-    reasoning: object = None,
-    ledger: bool = False,
-    conversation_runner=None,
-    launch_options: dict | None = None,
-) -> tuple[str, dict]:
-    """Build an AIAgent exactly like a normal CLI chat turn, run one conversation, and return
-    ``(final_response, run_result)``. Imports are local to keep CLI startup cheap. *ledger* (set when
-    ``--usage-file`` is requested) attaches this run's auxiliary usage to the result."""
-    from hermes_cli.config import load_config
-    from hermes_cli.runtime_provider import resolve_runtime_with_fallback
-    from hermes_cli.tools_config import _get_platform_tools
-    from run_agent import AIAgent
-
-    cfg = load_config()
-    choice = _resolve_model_and_provider(cfg, model, provider)
-    # Resume resolves BEFORE the runtime provider: the session's stored model/route must
-    # replace the ambient config (see _apply_stored_session_runtime) and the ended row must
-    # be reopened before the agent can stamp a new lifecycle boundary.
-    session_db = _create_session_db_for_oneshot()
-    agent = relay_session_id = None
-    try:
-        resume_sid, conversation_history, resume_meta = _load_resume_target(session_db, resume)
-        choice = _apply_stored_session_runtime(choice, resume_meta, explicit_model=bool((model or "").strip()))
-        overrides = launch_options or {}
-        choice = dataclasses.replace(choice,
-            base_url=overrides.get("base_url", choice.base_url),
-            api_key=overrides.get("api_key", choice.api_key))
-        # Resolution-time fallback (#81209): a quota-exhausted/expired primary raises AuthError here, before
-        # AIAgent (and its mid-session ``fallback_model`` wiring) exists, so walk the fallback chain before construction.
-        runtime, fallback_entry = resolve_runtime_with_fallback(
-            cfg,
-            requested=choice.provider,
-            target_model=choice.model or None,
-            explicit_base_url=choice.base_url,
-            explicit_api_key=choice.api_key,
-        )
-        if fallback_entry is not None:
-            # The chosen entry names the model that will be sent; the primary's stored api_mode no longer applies.
-            choice = dataclasses.replace(choice, model=fallback_entry["model"], provider=runtime.get("provider"),
-                                         api_mode=None)
-        if choice.api_mode:
-            runtime["api_mode"] = choice.api_mode
-
-        from hermes_constants import parse_reasoning_effort, resolve_reasoning_config
-
-        reasoning_config = resolve_reasoning_config(cfg, choice.model)
-        if reasoning is not None and str(reasoning).strip():
-            parsed_reasoning = parse_reasoning_effort(reasoning)
-            if parsed_reasoning is None:
-                logging.warning("Unknown --reasoning '%s', keeping the configured level", reasoning)
-            else:
-                reasoning_config = parsed_reasoning
-
-        # sorted() gives stable ordering for config-derived sets; explicit values preserve user order.
-        toolsets_list = _normalize_toolsets(toolsets)
-        if toolsets_list is None and use_config_toolsets:
-            toolsets_list = sorted(_get_platform_tools(cfg, "cli"))
-
-        # Oneshot builds AIAgent directly, bypassing cli.py's MCP background discovery and
-        # _init_agent's wait, so the construction-time tool snapshot would miss late MCP servers.
-        # Idempotent start + bounded wait with the single-query bound (there is no later turn).
-        # Ensure MCP tools are discovered before building the agent. This helper starts discovery if needed
-        # (idempotent) and bounded-waits with the larger single-query bound (default 15s) because there is only
-        # ONE turn and no between-turns late-binding refresh (#38448).
-        from hermes_cli.mcp_startup import ensure_mcp_discovery_before_agent_build
-
-        ensure_mcp_discovery_before_agent_build(logger=logging.getLogger(__name__), single_query=True)
-
-        skills_prompt = _build_preloaded_skills_prompt(skills)
-
-        # The try spans agent construction (not just ``chat``) so the store is always closed, even when
-        # ``AIAgent(...)`` raises — the one-shot exit path hard-exits via os._exit and skips finalizers.
-        agent = AIAgent(
-            api_key=runtime.get("api_key"),
-            base_url=runtime.get("base_url"),
-            provider=runtime.get("provider"),
-            requested_provider=runtime.get("requested_provider"),
-            api_mode=runtime.get("api_mode"),
-            model=choice.model,
-            enabled_toolsets=toolsets_list,
-            quiet_mode=True,
-            platform="cli",
-            session_db=session_db,
-            session_id=resume_sid,
-            credential_pool=runtime.get("credential_pool"),
-            fallback_model=get_fallback_chain(cfg) or None,
-            # The resolved provider's request body (a custom entry's extra_body), as `hermes chat` passes it.
-            request_overrides=runtime.get("request_overrides"),
-            ephemeral_system_prompt=skills_prompt,
-            reasoning_config=reasoning_config,
-            # The only interactive callback wired: no user sits at a terminal. Sudo prompts gate on
-            # HERMES_INTERACTIVE (never set), hook approval via HERMES_ACCEPT_HOOKS=1, dangerous
-            # commands via HERMES_YOLO_MODE=1, skill secret capture degrades gracefully.
-            clarify_callback=_oneshot_clarify_callback,
-            max_iterations=configured_turn_limit(cfg, overrides.get("max_turns")),
-            **({"run_budget_seconds": overrides["run_budget"]} if overrides.get("run_budget") is not None else {}),
-            skip_context_files=bool(overrides.get("ignore_rules")),
-            skip_memory=bool(overrides.get("ignore_rules")),
-        )
-        # Belt-and-braces: no streaming display callbacks may bypass our stdout capture.
-        agent.suppress_status_output = True
-        agent.stream_delta_callback = None
-        agent.tool_gen_callback = None
-        emitter = overrides.get("emitter")
-        if emitter:
-            emitter.bind_session(agent.session_id or "")
-            emitter.attach(agent)
-
-        aux_before = _auxiliary_usage(session_db, resume_sid) if ledger else {}
-        # Relay keys the root conversation to the id at turn entry; compression may rotate
-        # agent.session_id mid-turn without opening a second root, so keep the entry id.
-        relay_session_id = getattr(agent, "session_id", None)
-        result = (conversation_runner(agent, prompt, conversation_history) if conversation_runner
-                  else agent.run_conversation(prompt, conversation_history=conversation_history or None))
-        from agent.turn_context import wait_for_agent_title_upgrades
-
-        wait_for_agent_title_upgrades(agent)
-        if ledger:
-            _attach_auxiliary_usage(result, session_db, aux_before,
-                                    fallback_session_id=agent.session_id or resume_sid)
-        return (result.get("final_response") or "", result)
-    finally:
-        _close_agent(agent, session_db, relay_session_id)
-
-
-def _quietly(what: str, fn) -> None:
-    """Run a cleanup step, logging (never raising) on failure."""
-    try:
-        fn()
-    except Exception:
-        logging.debug("oneshot %s failed", what, exc_info=True)
-
-
-def _linger_for_background_completions() -> None:
-    # Linger (bounded) for background processes this turn spawned with notify_on_complete=true BEFORE
-    # agent.close(): close() calls process_registry.kill_all(task_id) and the dying parent owns the
-    # children's stdout pipes, so exiting now can destroy in-flight terminal child output.
-    from tools.process_registry import process_registry
-
-    process_registry.wait_for_pending_completions(None)
-
-
-def _close_agent(agent, session_db, relay_session_id=None) -> None:
-    """Release native agent and database resources before the hard-exit path skips finalizers."""
-    if agent is not None:
-        from agent.turn_context import wait_for_agent_title_upgrades
-
-        # Also covers a turn that raised before its normal accounting barrier.
-        wait_for_agent_title_upgrades(agent)
-        # Linger (bounded) for notify_on_complete background processes BEFORE agent.close():
-        # close() kill_all()s the task and the dying parent owns the children's stdout pipes, so
-        # exiting now can destroy in-flight terminal child output.
-        _quietly("background completion wait", _linger_for_background_completions)
-        if relay_session_id:
-            # run_conversation ends the turn but keeps the Relay root resumable; one-shot has no
-            # next turn and os._exit skips atexit, so close the root (and fire on_session_finalize).
-            from hermes_cli.lifecycle import finalize_session
-
-            _quietly("session finalize", lambda: finalize_session(
-                session_id=relay_session_id, platform=getattr(agent, "platform", None) or "cli",
-                reason="shutdown"))
-        session_messages = getattr(agent, "_session_messages", None)
-        memory_args = (session_messages,) if isinstance(session_messages, list) else ()
-        _quietly("memory/context cleanup", lambda: agent.shutdown_memory_provider(*memory_args))
-        _quietly("agent cleanup", lambda: agent.close())
-    # agent.close() ends the session but leaves the connection open; close it to checkpoint the WAL.
-    if session_db is not None:
-        _quietly("session store cleanup", lambda: session_db.close())
-
-
-def _oneshot_clarify_callback(questions: list) -> dict:
-    """Clarify is disabled in oneshot mode — tell the agent to pick a default and proceed."""
-    return {"answers": {}, "outcome": "undelivered", "notice": (
-        "oneshot mode: no user available. Pick the best choices using your own judgment, "
-        "or make the most reasonable assumption you can, and continue.")}

@@ -93,10 +93,10 @@ def test_mcp_actions_belong_to_mcp_targets_only():
     # The MCP verbs are in the enum for mcp:true targets only. The callback that an earlier
     # fold could not reach through registry.dispatch now arrives via the inline executor.
     enum = MANAGE_CONNECTIONS_SCHEMA["parameters"]["properties"]["action"]["enum"]
-    assert {"install", "enable", "authorize"} <= set(enum)
+    assert {"enable", "authorize"} <= set(enum) and "install" not in enum
 
-    out = json.loads(manage_connections({"action": "install", "connectors": ["linear"]}))
-    assert "mcp" in out["error"] and "install" in out["error"]
+    out = json.loads(manage_connections({"action": "enable", "connectors": ["linear"]}))
+    assert "mcp" in out["error"] and "enable" in out["error"]
 
     out = json.loads(
         manage_connections({"action": "connect", "connectors": [{"name": "linear", "mcp": True}]})
@@ -126,7 +126,7 @@ def _session_tool_names(enabled_toolsets, *, connectors, disabled_toolsets=None)
     check_fn, not about how many MCP servers the developer running the suite
     happens to have configured.
     """
-    from model_tools import _compute_tool_definitions
+    from tools.schemas import _compute_tool_definitions
     from tools.registry import invalidate_check_fn_cache
 
     with patch("tools.connectors.gateway.config.connectors_available",
@@ -145,28 +145,38 @@ def _session_tool_names(enabled_toolsets, *, connectors, disabled_toolsets=None)
 
 
 
-def test_cli_session_gets_the_tool_outside_a_code_workspace(tmp_path, monkeypatch):
-    """The path a plain `hermes` run takes: _get_platform_tools, no git cwd."""
-    from hermes_cli.tools_config import _get_platform_tools
+_CLI_CONNECTIONS = {"platform_toolsets": {"cli": ["hermes-cli", "connections"]}}
+
+
+def test_cli_session_gets_the_tool_once_enabled_outside_a_code_workspace(tmp_path, monkeypatch):
+    """The path a plain `hermes` run takes: _get_platform_tools, no git cwd. The lean terminal default
+    leaves connections off; a profile that enables the toolset gets the tool."""
+    from tools.toolsets import _get_platform_tools
 
     monkeypatch.chdir(tmp_path)
-    enabled = sorted(_get_platform_tools({}, "cli", include_default_mcp_servers=True))
+    default = sorted(_get_platform_tools({}, "cli", include_default_mcp_servers=True))
+    assert "connections" not in default
+    assert "manage_connections" not in _session_tool_names(default, connectors=True)
 
+    enabled = sorted(_get_platform_tools(_CLI_CONNECTIONS, "cli", include_default_mcp_servers=True))
     assert "connections" in enabled
     assert "manage_connections" in _session_tool_names(enabled, connectors=True)
 
 
 
 
-def test_tui_and_desktop_sessions_get_the_tool(monkeypatch):
-    """The path the TUI/desktop gateway takes to build its selection."""
-    from tui_runtime.server import _load_enabled_toolsets
+def test_tui_and_desktop_sessions_get_the_tool_once_enabled(monkeypatch):
+    """The path the TUI/desktop gateway takes to build its selection: off on the lean default,
+    present once the profile enables the connections toolset."""
+    from hermes_cli.config import save_config
+    from tui_gateway.server import _load_enabled_toolsets
 
     monkeypatch.delenv("HERMES_TUI_TOOLSETS", raising=False)
     for platform in ("tui", "desktop"):
-        selection = _load_enabled_toolsets(platform)
-        names = _session_tool_names(selection, connectors=True)
-        assert "manage_connections" in names, platform
+        assert "manage_connections" not in _session_tool_names(_load_enabled_toolsets(platform), connectors=True)
+    save_config(_CLI_CONNECTIONS)
+    for platform in ("tui", "desktop"):
+        assert "manage_connections" in _session_tool_names(_load_enabled_toolsets(platform), connectors=True), platform
 
 
 def test_focus_mode_coding_posture_gets_the_tool(monkeypatch):
@@ -189,14 +199,14 @@ def test_session_the_portal_has_not_enabled_never_receives_the_tool(tmp_path, mo
     for connectors does not get ``manage_connections`` in its schema on any surface, so the
     model cannot call it and read the gateway's 404 back to the user. The handler keeps the same
     gate for the direct RPC path."""
-    from hermes_cli.tools_config import _get_platform_tools
+    from tools.toolsets import _get_platform_tools
     from tools.registry import registry
-    from tui_runtime.server import _load_enabled_toolsets
+    from tui_gateway.server import _load_enabled_toolsets
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("HERMES_TUI_TOOLSETS", raising=False)
     selections = [
-        sorted(_get_platform_tools({}, "cli", include_default_mcp_servers=True)),
+        sorted(_get_platform_tools(_CLI_CONNECTIONS, "cli", include_default_mcp_servers=True)),
         _load_enabled_toolsets("tui"),
         _load_enabled_toolsets("desktop"),
         ["coding"],
@@ -216,10 +226,10 @@ def test_operator_can_still_turn_it_off(tmp_path, monkeypatch):
     like any other. Naming a platform composite instead must NOT strip it —
     that branch preserves core tools on purpose (#33924).
     """
-    from hermes_cli.tools_config import _get_platform_tools
+    from tools.toolsets import _get_platform_tools
 
     monkeypatch.chdir(tmp_path)
-    enabled = sorted(_get_platform_tools({}, "cli", include_default_mcp_servers=True))
+    enabled = sorted(_get_platform_tools(_CLI_CONNECTIONS, "cli", include_default_mcp_servers=True))
 
     assert "manage_connections" not in _session_tool_names(
         enabled, connectors=True, disabled_toolsets=["connections"]
@@ -230,7 +240,7 @@ def test_operator_can_still_turn_it_off(tmp_path, monkeypatch):
 
 
 def test_tool_is_never_deferrable():
-    from tools.tool_search import is_deferrable_tool_name
+    from tools.deferral import is_deferrable_tool_name
 
     # Core names short-circuit before the toolset check, so listing
     # "connections" in _DIRECT_SURFACE_TOOLSETS would be redundant.

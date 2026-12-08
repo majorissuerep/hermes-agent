@@ -7,7 +7,7 @@ import pytest
 from cron import executions, jobs
 from hermes_cli.observability import relay_shared_metrics as rsm
 from hermes_cli.observability import shared_metrics_contract as contract
-from hermes_cli.observability import shared_metrics_sessions as smg
+from hermes_cli.observability import shared_metrics_gateway as smg
 
 
 @pytest.fixture
@@ -35,17 +35,17 @@ def _execution(job_id, deliver, *, start=True):
 
 
 def test_each_terminal_execution_is_one_row_classified_without_job_details(cron_rows):
-    ok = _execution("job1", "local")
+    ok = _execution("job1", "telegram:-100555")
     executions.finish_execution(ok, success=True, delivery_outcome="delivered")
     executions.finish_execution(ok, success=False, error="late duplicate")  # write-once: no second row
     executions.finish_execution(_execution("job2", "local"), success=False, error="boom")
-    refused = _execution("job3", "local", start=False)  # claim lost before any side effect
+    refused = _execution("job3", "webhook", start=False)  # claim lost before any side effect
     executions.finish_execution(refused, success=False, error="Fire claim lost; execution was not started.")
-    gated = _execution("job4", "local")
+    gated = _execution("job4", "origin")
     smg.note_cron_skipped({"execution_id": gated})  # pre-run script said wakeAgent=false
     executions.finish_execution(gated, success=True, delivery_outcome="suppressed")
     assert [(r["outcome"], r["delivery_kind"]) for r in cron_rows()] == [
-        ("success", "local"), ("failed", "local"), ("skipped", "local"), ("skipped", "local"),
+        ("success", "platform"), ("failed", "local"), ("skipped", "webhook"), ("skipped", "platform"),
     ]
 
 
@@ -59,3 +59,21 @@ def test_an_occurrence_dropped_after_downtime_is_one_missed_row(tmp_path, cron_r
         assert jobs.get_due_jobs() == []
         assert jobs.get_due_jobs() == []
     assert cron_rows() == [{"delivery_kind": "local", "duration_bucket": "lt_1s", "outcome": "missed"}]
+
+
+def test_a_stopped_run_row_validates_against_the_package_schema(tmp_path):
+    import json
+    from pathlib import Path
+
+    from hermes_cli.observability.shared_metrics import SharedMetricsStore
+
+    jsonschema = pytest.importorskip("jsonschema")
+    schema = Path(__file__).resolve().parents[2] / "hermes_cli/observability/schemas/hermes.shared_metrics.v4.schema.json"
+    resource = {"architecture": "x86_64", "hermes_version": "test", "install_method": "git", "os_family": "linux"}
+    store = SharedMetricsStore(tmp_path / "metrics.sqlite3", tmp_path / "outbox")
+    store.record_counter(
+        contract.CRON_RUN_METRIC, smg.cron_run_fields(outcome="cancelled", delivery_kind="local", seconds=3), resource)
+
+    [package_path] = store.create_and_export_package()
+    package = json.loads(package_path.read_text(encoding="utf-8-sig"))
+    jsonschema.Draft202012Validator(json.loads(schema.read_text(encoding="utf-8-sig"))).validate(package)

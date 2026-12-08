@@ -5,6 +5,7 @@ prompt_toolkit-free for the gateway."""
 from __future__ import annotations
 
 import functools
+import logging
 import os
 import shutil
 import subprocess
@@ -20,7 +21,7 @@ from hermes_cli.commands import COMMANDS, SUBCOMMANDS
 
 # (config-file signature, personalities) memo for /personality completion.
 _personalities_memo: Optional[
-    tuple[tuple[Optional[str], Optional[int], Optional[int]], dict[str, Any]]
+    tuple[tuple[Any, ...], dict[str, Any]]
 ] = None
 
 
@@ -30,18 +31,19 @@ def _personalities_from_cli_config() -> dict[str, Any]:
     Falls back to a fresh load when the file cannot be stat'ed."""
     global _personalities_memo
     from cli import load_cli_config
-    from utils import file_signature
     from hermes_cli.personality import available_personalities
     try:
         from hermes_cli.config import get_config_path
+        from hermes_cli.config_backend import config_cache_version
         cfg_path = get_config_path()
-        st = cfg_path.stat()
-        sig = (str(cfg_path), *file_signature(st))
+        sig = (str(cfg_path), *config_cache_version(cfg_path))
     except Exception:
         sig = (None, None, None, None, None)
-    if _personalities_memo is None or _personalities_memo[0] != sig:
-        _personalities_memo = (sig, available_personalities(load_cli_config()))
-    return _personalities_memo[1]
+    memo = _personalities_memo
+    if memo is None or memo[0] != sig:
+        memo = (sig, available_personalities(load_cli_config()))
+        _personalities_memo = memo
+    return memo[1]
 
 
 def _file_size_label(path: str) -> str:
@@ -123,8 +125,7 @@ def _tools_completions(sub_text: str, sub_lower: str):
         return
     already = set(completed[1:])
     from hermes_cli.config import load_config_readonly
-    from hermes_cli.tools_config import (
-        CONFIGURABLE_TOOLSETS, _get_platform_tools, _get_plugin_toolset_keys)
+    from tools.toolsets import CONFIGURABLE_TOOLSETS, _get_platform_tools, _get_plugin_toolset_keys
     # Readonly loader: per keystroke and never mutates, so skip load_config()'s deepcopy.
     # Read-only path: the completer only inspects the config (toolset enable state + MCP server names) — it
     # never mutates it. Use the readonly loader so the per-keystroke completion doesn't pay the defensive
@@ -143,15 +144,38 @@ def _tools_completions(sub_text: str, sub_lower: str):
         ((k, m) for k, m in rows if k not in already), partial, skip_exact=False)
 
 
+def _handoff_completions(sub_text: str, sub_lower: str):
+    """/handoff — connected gateway platforms, first arg only. A home channel is not required
+    (often learned at runtime); the meta hints whether one is set."""
+    completed, partial = _split_args(sub_text)
+    if completed:
+        return
+    try:
+        from gateway.config import load_gateway_config
+        gw = load_gateway_config()
+        platforms = gw.get_connected_platforms()
+    except Exception:
+        return
+    for platform in platforms:
+        name = platform.value
+        if not name.startswith(partial.lower()):
+            continue
+        try:
+            home = gw.get_home_channel(platform)
+        except Exception:
+            home = None
+        home_name = getattr(home, "name", None) if home else None
+        yield _completion(
+            name, partial, name, f"→ {home_name}" if home_name else "send this session here")
 
 
 # base command -> (handler(sub_text, sub_lower), single_word_only). Single-word handlers only
-# run while the first argument is typed; /tools parses multi-word input itself.
+# run while the first argument is typed; /tools and /handoff parse multi-word input themselves.
 _DYNAMIC_COMPLETIONS: dict[str, tuple[Callable[..., Any], bool]] = {
     "/skin": (_skin_completions, True),
     "/personality": (_personality_completions, True),
-    "/tools": (_tools_completions, False)
-}
+    "/tools": (_tools_completions, False),
+    "/handoff": (_handoff_completions, False)}
 
 
 def _extract_path_word(text: str) -> str | None:
@@ -249,8 +273,10 @@ class SlashCommandCompleter(Completer):
         self,
         skill_commands_provider: Callable[[], Mapping[str, dict[str, Any]]] | None = None,
         command_filter: Callable[[str], bool] | None = None,
-        skill_bundles_provider: Callable[[], Mapping[str, dict[str, Any]]] | None = None) -> None:
+        skill_bundles_provider: Callable[[], Mapping[str, dict[str, Any]]] | None = None,
+        plugin_commands_provider: Callable[[], Mapping[str, str] | None] | None = None) -> None:
         self._skill_commands_provider = skill_commands_provider
+        self._plugin_commands_provider = plugin_commands_provider
         self._command_filter = command_filter
         self._skill_bundles_provider = skill_bundles_provider
         # Cached project file list for fuzzy @ completions
@@ -433,14 +459,22 @@ class SlashCommandCompleter(Completer):
         for cmd, info in self._iter_skill_commands().items():
             if cmd[1:].startswith(word):
                 yield _cmd_completion(cmd[1:], f"⚡ {info.get('description', 'Skill command')}")
+        for cmd_name, desc in self._plugin_commands().items():
+            if cmd_name.startswith(word):
+                yield _cmd_completion(cmd_name, f"🔌 {desc or 'Plugin command'}")
+
+    def _plugin_commands(self) -> Mapping[str, str]:
+        """``{name: description}``: the provider's (the classic CLI asks its gateway), else, when it
+        has none (None), this process's plugin registry."""
         try:
-            from hermes_cli.plugins import get_plugin_commands
-            for cmd_name, cmd_info in get_plugin_commands().items():
-                if cmd_name.startswith(word):
-                    yield _cmd_completion(
-                        cmd_name, f"🔌 {cmd_info.get('description', 'Plugin command')}")
-        except Exception:
-            pass
+            found = self._plugin_commands_provider() if self._plugin_commands_provider else None
+            if found is None:
+                from hermes_cli.plugins import get_plugin_commands
+                found = {name: info.get("description", "") for name, info in get_plugin_commands().items()}
+            return found
+        except Exception:  # a plugin's registry or the gateway call must never break typing
+            logging.getLogger(__name__).debug("plugin command completion unavailable", exc_info=True)
+            return {}
 
 
 class SlashCommandAutoSuggest(AutoSuggest):
@@ -467,7 +501,7 @@ class SlashCommandAutoSuggest(AutoSuggest):
         if len(parts) == 1 and not text.endswith(" "):
             # Still typing the name: prefer the SHORTEST match so /he ghosts "lp", not "artbeat".
             word = text[1:].lower()
-            for cmd in sorted(COMMANDS, key=len):
+            for cmd in sorted(COMMANDS.keys(), key=lambda c: len(c)):
                 cmd_name = cmd[1:]
                 if self._allowed(cmd) and cmd_name.startswith(word) and cmd_name != word:
                     return Suggestion(cmd_name[len(word):])
@@ -489,3 +523,13 @@ class SlashCommandAutoSuggest(AutoSuggest):
                 if sub.startswith(sub_lower) and sub != sub_lower:
                     return Suggestion(sub[len(sub_text):])
         return self._history_suggestion(buffer, document)
+
+
+def cli_slash_completer(cli):
+    """The classic CLI prompt's slash completer; on a gateway session its skills and plugin commands are
+    the gateway's (``commands.catalog``), so completing loads no plugin in the CLI process."""
+    from cli import _session_skill_commands, get_skill_bundles
+    from hermes_cli import gateway_plugin_commands
+    return SlashCommandCompleter(
+        skill_commands_provider=lambda: _session_skill_commands(cli), command_filter=cli._command_available,
+        skill_bundles_provider=lambda: get_skill_bundles(), plugin_commands_provider=lambda: gateway_plugin_commands.names(cli))

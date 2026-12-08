@@ -3,13 +3,10 @@ patchable helpers resolve through ``_ss()`` at call time so ``tools.skills_sync`
 
 import json
 import logging
-import os
-import shutil
-import stat
 from contextlib import suppress
 from datetime import datetime, timezone, UTC
 from pathlib import Path, PurePosixPath
-from typing import Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from agent.skill_utils import is_excluded_skill_path
 from utils import atomic_write_text
@@ -29,7 +26,7 @@ def _content_hash(directory: Path) -> str:
         from tools.skills_guard import content_hash
         return content_hash(directory)
     except Exception:
-        return _ss()._dir_hash(directory)
+        return _ss().dir_hash(directory)
 
 
 def _safe_rel_install_path(path: Path, base: Path) -> str:
@@ -65,32 +62,6 @@ def _ignore_runtime_cache(directory: str, names: list[str]) -> list[str]:
     """copytree callback: don't seed generated caches into managed packages."""
     root = Path(directory)
     return [name for name in names if _is_runtime_cache(root / name, root)]
-
-
-def _copy_skill_file(source: Path, destination: Path) -> None:
-    """Installed package modes must not lock an editable user-owned copy."""
-    shutil.copy2(source, destination)
-    destination.chmod(destination.stat().st_mode | stat.S_IWUSR)
-
-
-def _copy_skill_tree(source: Path, destination: Path, *, missing_only: bool = False) -> None:
-    """Create writable directories; never change existing user entries in fill mode.
-
-    Copytree's final copystat would overwrite an existing user's directory modes
-    and propagate immutable package modes. New directories instead use mkdir's
-    normal user/umask policy; copied files retain executable bits and timestamps.
-    """
-    destination.mkdir(parents=True, exist_ok=missing_only)
-    children = list(source.iterdir())
-    ignored = set(_ignore_runtime_cache(str(source), [child.name for child in children]))
-    for child in children:
-        if child.name in ignored:
-            continue
-        target = destination / child.name
-        if child.is_dir():
-            _copy_skill_tree(child, target, missing_only=missing_only)
-        elif not missing_only or not os.path.lexists(target):
-            _copy_skill_file(child, target)
 
 
 def _skill_file_list(skill_dir: Path) -> list[str]:
@@ -138,7 +109,7 @@ def _optional_skill_index() -> dict[str, tuple[str, str, Path]]:
     if optional_dir.exists():
         for skill_md, src, install_path in _iter_optional_skills(optional_dir, root_relative=True):
             value = (src.name, install_path, src)
-            index[src.name] = index[ss._read_skill_name(skill_md, src.name)] = value
+            index[src.name] = index[ss.read_skill_name(skill_md, src.name)] = value
     return index
 
 
@@ -173,14 +144,14 @@ def restore_official_optional_skill(name: str, *, restore: bool = False) -> dict
     backup_root = ss._skills_dir() / ".restore-backups" / f"official-optional-{timestamp}"
     for folder_name, install_path, src in targets if restore else []:
         dest = ss._skills_dir() / Path(*install_path.split("/"))
-        canonical_ok = dest.exists() and ss._dir_hash(dest) == ss._dir_hash(src)
+        canonical_ok = dest.exists() and ss.dir_hash(dest) == ss.dir_hash(src)
         # Active copies by frontmatter name or folder slug (the curator may have moved the skill
         # into another category); ``dest`` itself is handled below.
-        names = {folder_name, ss._read_skill_name(src / "SKILL.md", folder_name)}
+        names = {folder_name, ss.read_skill_name(src / "SKILL.md", folder_name)}
         for md in ss._iter_active_skill_mds(sort=True):
             match = md.parent
             if match != dest and match.exists() and (
-                    match.name == folder_name or ss._read_skill_name(md, match.name) in names):
+                    match.name == folder_name or ss.read_skill_name(md, match.name) in names):
                 backed_up.append(_move_to_restore_backup(match, backup_root))
         if dest.exists() and not canonical_ok:
             backed_up.append(_move_to_restore_backup(dest, backup_root))
@@ -227,10 +198,8 @@ def _backfill_optional_provenance(quiet: bool = False) -> list[str]:
     optional_dir = ss._get_optional_dir()
     if not optional_dir.exists():
         return []
-    data = _load_hub_lock()
-    if data is None:
-        data = {"version": 1, "installed": {}}
-    installed = data.setdefault("installed", {})
+    data: dict[str, Any] = _load_hub_lock() or {"version": 1, "installed": {}}
+    installed: dict[str, Any] = data.setdefault("installed", {})
     existing_paths = {entry.get("install_path") for entry in _hub_lock_entries(data)}
     backfilled: list[str] = []
     installed_dir_index: Optional[dict[str, list[Path]]] = None
@@ -245,7 +214,7 @@ def _backfill_optional_provenance(quiet: bool = False) -> list[str]:
             if (found := _relocated_dest(src.name, installed_dir_index)) is None:
                 continue
             dest, install_path = found  # still requires a byte-identical hash below
-        if install_path in existing_paths or ss._dir_hash(dest) != ss._dir_hash(src):
+        if install_path in existing_paths or ss.dir_hash(dest) != ss.dir_hash(src):
             continue
         timestamp = datetime.now(UTC).isoformat()
         installed[lock_name] = {

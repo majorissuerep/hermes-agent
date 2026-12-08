@@ -1,59 +1,33 @@
-"""Tests for tools/tool_result_storage.py -- 3-layer tool result persistence."""
+"""Tests for tools/results.py -- 3-layer tool result persistence."""
 
 import json
 import os
-from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 from unittest.mock import MagicMock, patch
 
-from hermes_security import artifacts, vault
-
-from tools.budget_config import (
+from tools.results import (
     DEFAULT_PREVIEW_SIZE_CHARS,
     BudgetConfig,
 )
-from tools.tool_result_storage import (
+from tools.results import (
     PERSISTED_OUTPUT_TAG,
     PERSISTED_OUTPUT_CLOSING_TAG,
+    STORAGE_DIR,
     _build_persisted_message,
     _pageable_text,
+    _resolve_storage_dir,
     _safe_result_filename,
+    _write_to_sandbox,
     cleanup_spillover_cache,
     enforce_turn_budget,
+    extract_persisted_path,
     generate_preview,
     get_spillover_dir,
     maybe_persist_tool_result,
 )
-
-
-@pytest.fixture(autouse=True)
-def sealed_home(tmp_path, monkeypatch):
-    home = tmp_path / ".hermes"
-    home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(vault, "_SCRYPT_N", 1024)
-    vault.init_vault(home, "synthetic result storage password")
-    vault.unlock(home, "synthetic result storage password")
-    monkeypatch.setattr("tools.tool_result_storage._spillover_pruned_homes", set())
-    yield home
-    vault.clear_vault_cache()
-
-
-class TestVerifiedArchive:
-    @pytest.mark.parametrize("complete", [False, True])
-    def test_byte_exact_recovery_is_required(self, monkeypatch, complete):
-        from tools.tool_result_storage import _write_to_spillover
-
-        content = "héllo wörld ✓" * 10
-        original = artifacts.read_bytes
-        if not complete:
-            monkeypatch.setattr(artifacts, "read_bytes", lambda *a, **kw: original(*a, **kw)[:-1])
-        path = _write_to_spillover(content, "byte-exact.txt")
-        assert (path is not None) is complete
-        assert (get_spillover_dir() / "byte-exact.txt").exists() is complete
-        if complete:
-            assert artifacts.read_text(path) == content
 
 # ── generate_preview ──────────────────────────────────────────────────
 
@@ -72,7 +46,142 @@ class TestGeneratePreview:
 
 # ── _write_to_sandbox ─────────────────────────────────────────────────
 
+class TestWriteToSandbox:
+    def test_success(self, tmp_path):
+        env = MagicMock()
+        env.execute.return_value = {"output": "", "returncode": 0}
+        remote = str(tmp_path / "shared" / "hermes-results" / "abc.txt")
+        if sys.platform != "win32":
+            # Run the real commands so the owner-only modes are observed, not
+            # pattern-matched.
+            def _bash(cmd, timeout=None, stdin_data=None, **_kw):
+                r = subprocess.run(["bash", "-c", cmd], input=stdin_data or "",
+                                   capture_output=True, text=True, timeout=timeout, check=False)
+                return {"output": r.stdout + r.stderr, "returncode": r.returncode}
+            env.execute.side_effect = _bash
+        result = _write_to_sandbox("hello world", remote, env)
+        assert result is True
+        cmd = env.execute.call_args_list[0][0][0]
+        if sys.platform != "win32":
+            # The storage dir sits under shared temp and holds tool output that
+            # can contain secrets: dir and archive are owner-only.
+            assert os.stat(os.path.dirname(remote)).st_mode & 0o777 == 0o700
+            assert os.stat(remote).st_mode & 0o777 == 0o600
+            with open(remote, encoding="utf-8") as fh:
+                assert fh.read() == "hello world"
+        # Content travels through stdin, NOT inside the command string —
+        # otherwise large content would hit Linux's 128 KB MAX_ARG_STRLEN
+        # ceiling on `bash -c <cmd>` (#22906).
+        assert "hello world" not in cmd
+        assert env.execute.call_args_list[0][1]["stdin_data"] == "hello world"
 
+    def test_large_content_via_stdin(self):
+        """Regression: 200 KB content exceeds Linux MAX_ARG_STRLEN (128 KB).
+        It must travel via stdin, never inside the command string."""
+        env = MagicMock()
+        env.execute.return_value = {"output": "", "returncode": 0}
+        big = "x" * 200_000
+        _write_to_sandbox(big, "/tmp/hermes-results/big.txt", env)
+        cmd = env.execute.call_args_list[0][0][0]
+        assert len(cmd) < 1_000  # cmd is just `mkdir -p X && cat > Y`
+        assert env.execute.call_args_list[0][1]["stdin_data"] == big
+
+    def test_path_with_spaces_is_quoted(self):
+        env = MagicMock()
+        env.execute.return_value = {"output": "", "returncode": 0}
+        remote_path = "/tmp/hermes results/abc file.txt"
+        _write_to_sandbox("content", remote_path, env)
+        cmd = env.execute.call_args_list[0][0][0]
+        assert "'/tmp/hermes results'" in cmd
+        assert "'/tmp/hermes results/abc file.txt'" in cmd
+
+    def test_shell_metacharacters_neutralized(self):
+        """Paths with shell metacharacters must be quoted to prevent injection."""
+        env = MagicMock()
+        env.execute.return_value = {"output": "", "returncode": 0}
+        malicious_path = "/tmp/hermes-results/$(whoami).txt"
+        _write_to_sandbox("content", malicious_path, env)
+        cmd = env.execute.call_args_list[0][0][0]
+        # The $() must not appear unquoted — shlex.quote wraps it
+        assert "'/tmp/hermes-results/$(whoami).txt'" in cmd
+
+    def test_semicolon_injection_neutralized(self):
+        env = MagicMock()
+        env.execute.return_value = {"output": "", "returncode": 0}
+        malicious_path = "/tmp/x; rm -rf /; echo .txt"
+        _write_to_sandbox("content", malicious_path, env)
+        cmd = env.execute.call_args_list[0][0][0]
+        # The semicolons must be inside quotes, not acting as command separators
+        assert "'/tmp/x; rm -rf /; echo .txt'" in cmd
+
+    @pytest.mark.parametrize(
+        "stdin_mode, probed, ok",
+        [
+            ("pipe", 512, False),      # short write: bytes lost
+            ("pipe", 171, False),      # pipe backends must be exact
+            ("heredoc", 171, False),   # heredoc stdin is byte-exact too; a +1 is a loss, not the old newline
+            ("host", 3, False),        # host spillover: os.stat says only 3 bytes landed
+            ("host", None, True),      # host spillover: real write, real stat
+        ],
+    )
+    def test_size_probe_decides_lossless(self, stdin_mode, probed, ok):
+        """An archive that is not byte-exact is discarded — never
+        referenced to the model (port of lobehub/lobehub#18258). Multibyte content pins the
+        comparison to UTF-8 bytes (170 here, 130 chars), on both the sandbox and host paths."""
+        import os
+
+        from tools.results import _write_to_spillover
+
+        content = "héllo wörld ✓" * 10
+        assert len(content.encode("utf-8")) == 170 != len(content)
+        if stdin_mode == "host":
+            filename = "tc_verify_host.txt"
+            real_stat = os.stat
+
+            def fake_stat(p, *a, **kw):
+                if probed is not None and str(p).endswith(filename):
+                    return type("S", (), {"st_size": probed})()
+                return real_stat(p, *a, **kw)
+
+            with patch("tools.results.os.stat", side_effect=fake_stat):
+                path = _write_to_spillover(content, filename)
+            assert (path is not None) is ok
+            assert (get_spillover_dir() / filename).exists() is ok
+            if path is not None:
+                with open(path, encoding="utf-8") as fh:
+                    assert fh.read() == content
+            return
+        env = MagicMock()
+        env._stdin_mode = stdin_mode
+        env.execute.side_effect = [
+            {"output": "", "returncode": 0},          # write
+            {"output": f"{probed}\n", "returncode": 0},  # wc -c
+            {"output": "", "returncode": 0},          # rm -f cleanup (mismatch only)
+        ]
+        assert _write_to_sandbox(content, "/tmp/hermes-results/p.txt", env) is ok
+        if not ok:
+            rm_cmd = env.execute.call_args_list[2][0][0]
+            assert rm_cmd.startswith("rm -f ") and "/tmp/hermes-results/p.txt" in rm_cmd
+        else:
+            assert env.execute.call_count == 2
+
+    def test_unprobeable_backend_is_best_effort_success(self):
+        """No wc / probe crash must not discard a likely-good archive."""
+        env = MagicMock()
+        env.execute.side_effect = [
+            {"output": "", "returncode": 0},
+            RuntimeError("exec transport gone"),
+        ]
+        assert _write_to_sandbox("data", "/tmp/hermes-results/np.txt", env) is True
+
+class TestResolveStorageDir:
+    def test_defaults_to_storage_dir_without_env(self):
+        assert _resolve_storage_dir(None) == STORAGE_DIR
+
+    def test_uses_env_temp_dir_when_available(self):
+        env = MagicMock()
+        env.get_temp_dir.return_value = "/var/host/tmp"
+        assert _resolve_storage_dir(env) == "/var/host/tmp/hermes-results"
 
 class TestSafeResultFilename:
     def test_preserves_normal_tool_call_id(self):
@@ -103,6 +212,16 @@ class TestBuildPersistedMessage:
         assert "first 100 chars..." in msg
         assert "..." in msg  # has_more indicator
 
+    def test_message_conditions_the_do_not_rerequest_promise(self):
+        """#126351: the pointer must not promise the file forever, and the recovery line
+        must never tell the model to blindly re-run the producing tool — that call may
+        have been a mutation whose effect already landed."""
+        msg = _build_persisted_message(
+            preview="preview", has_more=True, original_size=50_000,
+            file_path="/tmp/hermes-results/test123.txt")
+        assert "re-run the original tool" not in msg
+        assert "inspect the current state before retrying" in msg
+
 # ── maybe_persist_tool_result ─────────────────────────────────────────
 
 class TestMaybePersistToolResult:
@@ -132,11 +251,11 @@ class TestMaybePersistToolResult:
         assert "tc_456.txt" in result
         assert len(result) < len(content)
 
-    def test_persists_full_content_as_is(self):
-        """Content is persisted verbatim — no JSON extraction."""
+    def test_persists_unwrapped_content_via_stdin(self):
         import json
         env = MagicMock()
-        # A task backend's capabilities do not change private owner storage.
+        # Readability probe fails -> falls back to the in-sandbox write,
+        # whose size probe returns unparseable output (best-effort success).
         env.execute.side_effect = [
             {"output": "", "returncode": 1},
             {"output": "", "returncode": 0},
@@ -155,12 +274,11 @@ class TestMaybePersistToolResult:
         assert PERSISTED_OUTPUT_TAG in result
         # Content is delivered through stdin (no longer embedded in the
         # command string — see test_large_content_via_stdin for why).
-        assert artifacts.read_text(get_spillover_dir() / "tc_json.txt") == content
-        env.execute.assert_not_called()
+        assert env.execute.call_args_list[1][1]["stdin_data"].endswith("</tool-result-metadata>\n\n" + raw)
 
     def test_tool_use_id_cannot_escape_storage_dir(self):
         env = MagicMock()
-        # Caller-controlled ids must remain a single safe owner-archive filename.
+        # Readability probe fails -> in-sandbox write is the reference path.
         env.execute.side_effect = [
             {"output": "", "returncode": 1},
             {"output": "", "returncode": 0},
@@ -175,14 +293,17 @@ class TestMaybePersistToolResult:
             env=env,
             threshold=30_000,
         )
-        from tools.tool_result_storage import extract_persisted_path
-        target = extract_persisted_path(result)
-        assert target is not None
-        assert str(get_spillover_dir() / "outside_whoami_x_") in target
-        assert Path(target).parent == get_spillover_dir()
-        assert "/../" not in target and "$(whoami)" not in target and ";" not in target
-        assert artifacts.read_text(target) == content
-        env.execute.assert_not_called()
+        cmd = env.execute.call_args_list[1][0][0]
+        target = cmd.split("cat > ", 1)[1].split(" <<", 1)[0]
+
+        from tools.results import STORAGE_DIR
+
+        assert f"Full output saved to: {STORAGE_DIR}/outside_whoami_x_" in result
+        assert f"{STORAGE_DIR}/../" not in result
+        assert target.startswith(f"{STORAGE_DIR}/outside_whoami_x_")
+        assert "/../" not in target
+        assert "$(whoami)" not in target
+        assert ";" not in target
 
     def test_threshold_zero_forces_persist(self):
         env = MagicMock()
@@ -251,7 +372,7 @@ class TestPerToolThresholds:
         from tools.registry import registry
         try:
             import tools.file_tools
-            val = registry.get_max_result_size("read_file")
+            val = registry.get_max_result_size("read_file", default=0)
             # float('inf') disables the Layer 2 result-size guard.
             assert 0 < val < float("inf"), val
         except ImportError:
@@ -261,7 +382,7 @@ class TestPerToolThresholds:
         from tools.registry import registry
         try:
             import tools.file_tools
-            val = registry.get_max_result_size("search_files")
+            val = registry.get_max_result_size("search_files", default=0)
             assert 0 < val < float("inf"), val
         except ImportError:
             pytest.skip("file_tools not importable in test env")
@@ -269,6 +390,13 @@ class TestPerToolThresholds:
 # ── Host-side spillover ($HERMES_HOME/cache/spillover) ────────────────
 
 class TestSpillover:
+    @pytest.fixture(autouse=True)
+    def _isolated_home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        # Reset the once-per-process prune flag so each test is independent.
+        import tools.results as trs
+        monkeypatch.setattr(trs, "_spillover_pruned_homes", set())
+        yield
 
     def test_env_none_persists_to_spillover(self):
         """No active sandbox env (MCP-only / cron session) must persist
@@ -285,14 +413,15 @@ class TestSpillover:
         assert "could not be saved" not in result
         spill_file = get_spillover_dir() / "tc_mcp_1.txt"
         assert spill_file.exists()
-        assert artifacts.read_text(spill_file) == content
+        assert spill_file.read_text(encoding="utf-8") == content
         assert str(spill_file) in result
 
     def test_local_env_persists_to_spillover_not_sandbox(self):
         """LocalEnvironment routes host-side: no env.execute() shell-out."""
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
 
         env = MagicMock(spec=LocalEnvironment)
+        env.uses_host_filesystem = LocalEnvironment.uses_host_filesystem
         content = "y" * 60_000
         result = maybe_persist_tool_result(
             content=content,
@@ -305,8 +434,10 @@ class TestSpillover:
         assert (get_spillover_dir() / "tc_local_1.txt").exists()
         env.execute.assert_not_called()
 
-    def test_remote_env_recovers_explicit_owner_artifact_without_upload(self):
-        """Remote execution does not authorize copying private output to that backend."""
+    def test_remote_env_probe_success_references_mounted_path(self):
+        """Remote env: host-side write is canonical; when the sandbox can read
+        the mounted/synced spillover path, the reference uses it and no
+        in-sandbox copy is written."""
         env = MagicMock()  # not a LocalEnvironment
         env.execute.return_value = {"output": "", "returncode": 0}  # probe OK
         content = "z" * 60_000
@@ -320,11 +451,13 @@ class TestSpillover:
         assert PERSISTED_OUTPUT_TAG in result
         # Canonical host copy always exists now.
         assert (get_spillover_dir() / "tc_remote_1.txt").exists()
-        # No backend command or upload is needed for an explicit owner artifact.
-        env.execute.assert_not_called()
+        # Only the readability probe ran — no cat-into-sandbox call.
+        assert env.execute.call_count == 1
+        assert "test -r" in env.execute.call_args[0][0]
 
-    def test_remote_backend_without_mount_still_uses_owner_archive(self):
-        """Owner file tools recover the artifact even without a remote mount."""
+    def test_remote_env_probe_failure_falls_back_to_sandbox_write(self):
+        """Persistent containers without the spillover mount still get a
+        readable in-sandbox copy."""
         env = MagicMock()
         env.execute.side_effect = [
             {"output": "", "returncode": 1},  # probe: not readable
@@ -341,13 +474,13 @@ class TestSpillover:
             threshold=30_000,
         )
         assert PERSISTED_OUTPUT_TAG in result
-        assert str(get_spillover_dir() / "tc_remote_2.txt") in result
-        env.execute.assert_not_called()
+        assert "/tmp/hermes-results/tc_remote_2.txt" in result
+        assert env.execute.call_count == 3
         # Host canonical copy exists regardless.
         assert (get_spillover_dir() / "tc_remote_2.txt").exists()
 
     def test_spillover_write_failure_falls_back_to_inline(self, monkeypatch):
-        import tools.tool_result_storage as trs
+        import tools.results as trs
         monkeypatch.setattr(trs, "_write_to_spillover", lambda *a, **k: None)
         content = "w" * 60_000
         result = maybe_persist_tool_result(
@@ -361,14 +494,15 @@ class TestSpillover:
         assert PERSISTED_OUTPUT_TAG not in result
 
     def test_cleanup_spillover_cache_removes_old_keeps_new(self):
+        import os
         import time as _time
 
         spill_dir = get_spillover_dir()
         spill_dir.mkdir(parents=True, exist_ok=True)
         old = spill_dir / "old.txt"
         new = spill_dir / "new.txt"
-        artifacts.write_bytes(old, b"old")
-        artifacts.write_bytes(new, b"new")
+        old.write_text("old", encoding="utf-8")
+        new.write_text("new", encoding="utf-8")
         stale = _time.time() - (48 * 3600)
         os.utime(old, (stale, stale))
 
@@ -378,20 +512,92 @@ class TestSpillover:
         assert not old.exists()
         assert new.exists()
 
+    def test_gateway_housekeeping_keeps_spills_for_the_retention_window(self, monkeypatch):
+        """#126351: the hourly gateway sweep must not apply the 24h media age to spills — a
+        25h-old unreferenced spill survives, a 100-day orphan is still reclaimed."""
+        import os
+        import time as _time
+
+        import tools.results as trs
+        from gateway.run_housekeeping_disk import housekeeping_media_caches
+        spill_dir = get_spillover_dir()
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        recent, orphan = spill_dir / "recent.txt", spill_dir / "orphan.txt"
+        for path, hours in ((recent, 25), (orphan, 100 * 24)):
+            path.write_text("spill", encoding="utf-8")
+            stale = _time.time() - hours * 3600
+            os.utime(path, (stale, stale))
+
+        monkeypatch.setattr(trs, "_spillover_retention_hours", lambda: 90 * 24)
+        housekeeping_media_caches()
+
+        assert recent.exists()
+        assert not orphan.exists()
+
+    def test_retention_hours_reads_session_retention_days(self, monkeypatch):
+        import hermes_cli.config
+        import tools.results as trs
+
+        monkeypatch.setattr(
+            hermes_cli.config, "load_config_readonly",
+            lambda: {"sessions": {"retention_days": 7}})
+        assert trs._spillover_retention_hours() == 7 * 24
+
+    def test_retention_hours_defaults_and_falls_back(self, monkeypatch):
+        import hermes_cli.config
+        import tools.results as trs
+
+        monkeypatch.setattr(hermes_cli.config, "load_config_readonly", dict)
+        assert trs._spillover_retention_hours() == 90 * 24
+
+        def _boom():
+            raise RuntimeError("config unreadable")
+
+        monkeypatch.setattr(hermes_cli.config, "load_config_readonly", _boom)
+        assert trs._spillover_retention_hours() == trs.SPILLOVER_MAX_AGE_HOURS
+
+        monkeypatch.setattr(
+            hermes_cli.config, "load_config_readonly",
+            lambda: {"sessions": {"retention_days": -5}})
+        assert trs._spillover_retention_hours() == trs.SPILLOVER_MAX_AGE_HOURS
+
+        # 0 is a legal prune setting (ended sessions go at once) but open sessions survive it;
+        # a 0h spill window would delete the file the first spill just wrote.
+        monkeypatch.setattr(
+            hermes_cli.config, "load_config_readonly",
+            lambda: {"sessions": {"retention_days": 0}})
+        assert trs._spillover_retention_hours() == trs.SPILLOVER_MAX_AGE_HOURS
+
+        # YAML ``.inf`` / ``.nan`` parse as floats; int() on them raises and used to
+        # silently kill every sweep after the once-per-home flag was set.
+        monkeypatch.setattr(
+            hermes_cli.config, "load_config_readonly",
+            lambda: {"sessions": {"retention_days": float("inf")}})
+        assert trs._spillover_retention_hours() == trs.SPILLOVER_MAX_AGE_HOURS
+        monkeypatch.setattr(
+            hermes_cli.config, "load_config_readonly",
+            lambda: {"sessions": {"retention_days": float("nan")}})
+        assert trs._spillover_retention_hours() == trs.SPILLOVER_MAX_AGE_HOURS
+
     def test_cleanup_missing_dir_returns_zero(self):
         assert cleanup_spillover_cache() == 0
 
-    def test_first_spill_prunes_expired_files(self):
+    def test_first_spill_prunes_expired_files(self, monkeypatch):
         """The once-per-process prune fires on the first host-side spill."""
+        import os
         import time as _time
 
+        import tools.results as trs
         spill_dir = get_spillover_dir()
         spill_dir.mkdir(parents=True, exist_ok=True)
         old = spill_dir / "ancient.txt"
-        artifacts.write_bytes(old, b"ancient")
+        old.write_text("ancient", encoding="utf-8")
         stale = _time.time() - (48 * 3600)
         os.utime(old, (stale, stale))
 
+        # The prune default is the session retention window (>= 24h), so pin a
+        # one-day retention to prove the sweep actually fires on a 48h-old file.
+        monkeypatch.setattr(trs, "_spillover_retention_hours", lambda: 24)
         maybe_persist_tool_result(
             content="v" * 60_000,
             tool_name="tool_call",
@@ -403,6 +609,25 @@ class TestSpillover:
         assert not old.exists()
         assert (spill_dir / "tc_prune_1.txt").exists()
 
+    def test_read_file_on_pruned_archive_says_expired(self, tmp_path, monkeypatch):
+        """A pruned archive's pointer read via read_file says "expired", not a generic miss;
+        an ordinary missing file keeps the plain not-found result."""
+        monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        from tools.file_tools import read_file_tool
+        out = maybe_persist_tool_result(content="z" * 50_000, tool_name="terminal",
+                                        tool_use_id="tc_expired_1", env=None, threshold=30_000)
+        path = extract_persisted_path(out)
+        assert path
+        os.remove(path)
+
+        expired = json.loads(read_file_tool(path, task_id="t_expired_archive"))
+        plain = json.loads(read_file_tool(str(tmp_path / "nope.txt"), task_id="t_expired_archive"))
+
+        assert expired["error"].startswith("File not found:")
+        assert expired.get("expired") is True and "expired" in expired["hint"]
+        assert "expired" not in plain and "expired" not in (plain.get("hint") or "")
+
 # ── recovery hint in the persisted preview ────────────────────────────
 
 # ── MCP envelope unwrapping (#90426) ──────────────────────────────────
@@ -411,10 +636,10 @@ class TestPageableText:
     """Only the MCP handler's own envelope shape is unwrapped; every other JSON stays opaque."""
 
     def test_single_result_envelope_is_unwrapped(self):
-        assert _pageable_text(json.dumps({"result": "line one\nline two"})) == "line one\nline two"
+        assert _pageable_text(json.dumps({"result": "line one\nline two"})).content == "line one\nline two"
 
     def test_envelope_metadata_is_kept_after_the_text(self):
-        out = _pageable_text(json.dumps({"result": "text\n", "structuredContent": {"answer": 42}}))
+        out = _pageable_text(json.dumps({"result": "text\n", "structuredContent": {"answer": 42}})).content
         text, marker, tail = out.partition("\n\n<mcp-result-metadata>\n")
         assert text == "text\n"
         assert marker
@@ -434,11 +659,17 @@ class TestPageableText:
         ],
     )
     def test_unrecognized_content_is_verbatim(self, content):
-        assert _pageable_text(content) == content
+        assert _pageable_text(content).content == content
 
 class TestMcpEnvelopeSpillover:
     """An oversized MCP result spills its pageable text, not one escaped JSON line (#90426)."""
 
+    @pytest.fixture(autouse=True)
+    def _isolated_home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        import tools.results as trs
+        monkeypatch.setattr(trs, "_spillover_pruned_homes", set())
+        yield
 
     def test_envelope_spills_real_newlines(self):
         markdown = "# Research guide\n\n" + "pageable content\n" * 4_000
@@ -451,7 +682,7 @@ class TestMcpEnvelopeSpillover:
 
         assert PERSISTED_OUTPUT_TAG in result
         spill_file = get_spillover_dir() / "tc_mcp_text.txt"
-        assert artifacts.read_text(spill_file) == markdown
+        assert spill_file.read_text(encoding="utf-8") == markdown
         # read_file offset/limit is only usable if the preview is the text too.
         preview = result.split("Preview (first", 1)[1]
         assert "# Research guide" in preview
@@ -464,26 +695,89 @@ class TestMcpEnvelopeSpillover:
             content=envelope, tool_name="mcp__archive__structured", tool_use_id="tc_mcp_meta",
             env=None, threshold=30_000)
 
-        spill = artifacts.read_text(get_spillover_dir() / "tc_mcp_meta.txt")
+        spill = (get_spillover_dir() / "tc_mcp_meta.txt").read_text(encoding="utf-8")
         text, _, tail = spill.partition("\n\n<mcp-result-metadata>\n")
         assert text == markdown
         assert json.loads(tail.split("\n</mcp-result-metadata>")[0]) == {"structuredContent": {"count": 5_000}}
 
-    def test_non_envelope_json_still_verbatim(self):
-        content = json.dumps({"output": "line\n" * 8_000, "exit_code": 0})
-        maybe_persist_tool_result(
-            content=content, tool_name="terminal", tool_use_id="tc_json_verbatim",
+    def test_builtin_tool_spills_newlines_and_metadata(self):
+        output = "terminal output line\n" * 2_000
+        content = json.dumps({"output": output, "exit_code": 0, "error": None})
+        result = maybe_persist_tool_result(
+            content=content, tool_name="terminal", tool_use_id="tc_terminal_text",
             env=None, threshold=30_000)
-        assert artifacts.read_text(get_spillover_dir() / "tc_json_verbatim.txt") == content
+
+        assert PERSISTED_OUTPUT_TAG in result
+        spill = (get_spillover_dir() / "tc_terminal_text.txt").read_text(encoding="utf-8")
+        head, _, text = spill.partition("\n</tool-result-metadata>\n\n")
+        assert text == output
+        assert json.loads(head.removeprefix("<tool-result-metadata>\n")) == {
+            "error": None, "exit_code": 0, "text_field": "output"}
+        assert '"exit_code": 0' in result
+
+    def test_lists_and_dicts_follow_the_text_so_the_preview_shows_it(self):
+        body = "# Big skill\n\n" + "".join(f"Step {i}: do the thing carefully.\n" for i in range(3_000))
+        payload = {
+            "success": True,
+            "name": "big-skill",
+            "description": "Use when testing spill layout.",
+            "tags": ["Testing", "Spill"],
+            "content": body,
+            "skill_dir": "/srv/skills/testing/big-skill",
+            "linked_files": {"references": [f"references/topic-{i}.md" for i in range(60)]},
+            "usage_hint": "To view linked files, call skill_view(name, file_path).",
+            "metadata": {"hermes": {"tags": ["Testing"], "related_skills": []}},
+        }
+        result = maybe_persist_tool_result(
+            content=json.dumps(payload, ensure_ascii=False), tool_name="skill_view",
+            tool_use_id="tc_skill_layout", env=None, threshold=30_000)
+
+        preview = result.split("Preview (first", 1)[1]
+        assert body[:1_000] in preview
+        assert '"name": "big-skill"' in preview
+        spill = (get_spillover_dir() / "tc_skill_layout.txt").read_text(encoding="utf-8")
+        head, _, rest = spill.partition("\n</tool-result-metadata>\n\n")
+        text, _, tail = rest.partition("\n\n<tool-result-metadata>\n")
+        assert text == body
+        fields = {**json.loads(head.removeprefix("<tool-result-metadata>\n")),
+                  **json.loads(tail.removesuffix("\n</tool-result-metadata>\n"))}
+        assert fields.pop("text_field") == "content"
+        assert fields == {key: value for key, value in payload.items() if key != "content"}
+
+    def test_long_terminal_notes_stay_in_the_preview(self):
+        note = ("Output exceeded the capture window (head+tail shown). Full output saved to "
+                "/srv/logs/" + "build-" * 40 + "out.log — page it with read_file.")
+        content = json.dumps({"output": "build line\n" * 5_000, "exit_code": 2, "error": None,
+                              "truncation_note": note}, ensure_ascii=False)
+        result = maybe_persist_tool_result(
+            content=content, tool_name="terminal", tool_use_id="tc_terminal_note",
+            env=None, threshold=30_000)
+
+        preview = result.split("Preview (first", 1)[1]
+        assert note in preview
+        assert '"exit_code": 2' in preview
+
+    def test_unpageable_json_strings_still_verbatim(self):
+        cases = {
+            "tc_json_short": {"output": "one line", "exit_code": 0, "error": None},
+            "tc_json_nul": {"output": "abcdefghijklmnop\x00\n" * 2_000, "exit_code": 0},
+            "tc_json_minor": {"output": "line\n" * 100, "rows": list(range(2_000))},
+        }
+        for tool_use_id, payload in cases.items():
+            content = json.dumps(payload)
+            maybe_persist_tool_result(
+                content=content, tool_name="terminal", tool_use_id=tool_use_id,
+                env=None, threshold=1)
+            assert (get_spillover_dir() / f"{tool_use_id}.txt").read_text(encoding="utf-8") == content
 
     def test_structured_content_only_result_still_verbatim(self):
         content = json.dumps({"result": {"blob": "z" * 40_000}})
         maybe_persist_tool_result(
             content=content, tool_name="mcp__archive__opaque", tool_use_id="tc_mcp_opaque",
             env=None, threshold=30_000)
-        assert artifacts.read_text(get_spillover_dir() / "tc_mcp_opaque.txt") == content
+        assert (get_spillover_dir() / "tc_mcp_opaque.txt").read_text(encoding="utf-8") == content
 
-    def test_remote_context_preserves_pageable_text_without_upload(self):
+    def test_sandbox_write_carries_pageable_text(self):
         env = MagicMock()  # not a LocalEnvironment -> remote path
         env.execute.side_effect = [
             {"output": "", "returncode": 1},  # mounted-path probe: not readable
@@ -495,8 +789,7 @@ class TestMcpEnvelopeSpillover:
         maybe_persist_tool_result(
             content=json.dumps({"result": markdown}), tool_name="mcp__archive__remote",
             tool_use_id="tc_mcp_remote", env=env, threshold=30_000)
-        assert artifacts.read_text(get_spillover_dir() / "tc_mcp_remote.txt") == markdown
-        env.execute.assert_not_called()
+        assert env.execute.call_args_list[1][1]["stdin_data"] == markdown
 
     def test_turn_budget_spill_unwraps_envelope(self):
         """The aggregate layer persists under __budget_enforcement__, so a tool-name gate would
@@ -510,4 +803,52 @@ class TestMcpEnvelopeSpillover:
         enforce_turn_budget(msgs, env=None, config=BudgetConfig(turn_budget=10_000))
 
         assert PERSISTED_OUTPUT_TAG in msgs[0]["content"]
-        assert artifacts.read_text(get_spillover_dir() / "tc_budget_mcp.txt") == markdown
+        assert (get_spillover_dir() / "tc_budget_mcp.txt").read_text(encoding="utf-8") == markdown
+
+    def test_failing_build_tail_rides_the_preview(self):
+        """The reporter's test scenario on #126532: a failing build's error line sits at the
+        END of a huge output. The metadata block led the preview, but the tail still needed
+        ``read_file`` — the preview now carries a head window AND a tail window, while the
+        spillover file keeps the full output verbatim."""
+        output = "HEAD_MARKER\n" + ("filler line\n" * 4_000) + "Traceback: TAIL_ERROR_MARKER build failed\n"
+        envelope = json.dumps({"output": output, "exit_code": 2}, ensure_ascii=False)
+
+        result = maybe_persist_tool_result(
+            content=envelope, tool_name="terminal", tool_use_id="tc_term_tail",
+            env=None, threshold=30_000)
+
+        assert PERSISTED_OUTPUT_TAG in result
+        assert "HEAD_MARKER" in result
+        assert "TAIL_ERROR_MARKER" in result
+        assert "chars elided" in result
+        # The elision is preview-only: the spilled file keeps every line.
+        persisted = (get_spillover_dir() / "tc_term_tail.txt").read_text(encoding="utf-8")
+        assert "chars elided" not in persisted
+        assert persisted.count("filler line") == 4_000
+
+    def test_preview_tail_is_the_output_not_the_metadata_after_it(self):
+        output = "".join(f"cell line {i}\n" for i in range(3_000)) + "ZeroDivisionError: LAST_LINE\n"
+        content = json.dumps({"status": "error", "output": output, "exit_code": 1,
+                              "kernel": {"mode": "session", "execution_count": 3}}, ensure_ascii=False)
+        result = maybe_persist_tool_result(
+            content=content, tool_name="execute_code", tool_use_id="tc_exec_tail",
+            env=None, threshold=30_000)
+
+        preview = result.split("Preview (first", 1)[1]
+        assert "ZeroDivisionError: LAST_LINE" in preview
+        assert '"kernel"' not in preview
+        spill = (get_spillover_dir() / "tc_exec_tail.txt").read_text(encoding="utf-8")
+        assert spill.index("LAST_LINE") < spill.index('"kernel"')
+
+    def test_failed_save_preview_points_to_no_file(self, monkeypatch):
+        """The inline fallback reuses the preview, so its elision marker must not claim a saved file."""
+        import tools.results as trs
+        monkeypatch.setattr(trs, "_write_to_spillover", lambda *a, **k: None)
+        output = "HEAD\n" + ("filler line\n" * 4_000) + "error: LAST_LINE\n"
+        result = maybe_persist_tool_result(
+            content=json.dumps({"output": output, "exit_code": 2}), tool_name="terminal",
+            tool_use_id="tc_term_unsaved", env=None, threshold=30_000)
+
+        assert "could not be saved" in result
+        assert "chars elided" in result and "error: LAST_LINE" in result
+        assert "spillover" not in result

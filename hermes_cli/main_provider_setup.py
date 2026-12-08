@@ -63,11 +63,12 @@ _AUX_TASKS: list[tuple[str, str, str]] = [
     ("triage_specifier", "Triage specifier", "kanban spec fleshing"),
     ("kanban_decomposer", "Kanban decomposer", "task decomposition"),
     ("profile_describer", "Profile describer", "auto profile descriptions"),
-    ("curator", "Curator", "skill-usage review pass")]
+    ("curator", "Curator", "skill-usage review pass"),
+    ("group_router", "Group router", "who answers in auto-routed Group Chats")]
 
 # Special non-auxiliary task surfaced in the same picker: subagent delegation. Routing lives
 # under top-level `delegation.*` (NOT `auxiliary.delegation`) because delegate_task spawns full
-# child agents via tools/delegate_tool.py::_resolve_delegation_credentials(), which reads that
+# child agents via agent/subagents/config.py::_resolve_delegation_credentials(), which reads that
 # section directly. "auto" means "inherit the parent agent" and is stored as empty strings —
 # never persist the literal "auto", or it would be resolved as a provider name.
 _DELEGATION_TASK_KEY = "delegation"
@@ -163,10 +164,13 @@ def _save_aux_choice(task: str, *, provider: str, model: str = "", base_url: str
         provider = "" if provider == "auto" else provider
     else:
         entry = _ensure_dict_section(_ensure_dict_section(cfg, "auxiliary"), task)
+    from hermes_cli.config_route_guard import clear_aux_credentials_on_route_change
+    clear_aux_credentials_on_route_change(entry, provider, base_url)
     entry["provider"] = provider
     entry["model"] = model or ""
     entry["base_url"] = base_url or ""
-    entry["api_key"] = api_key or ""
+    from hermes_cli.config_secret_refs import aux_api_key_env, secret_ref_for
+    entry["api_key"] = secret_ref_for(aux_api_key_env(task), api_key or "")
     if reasoning_effort is not None and _aux_task_takes_reasoning(task):
         entry["reasoning_effort"] = reasoning_effort
     save_config(cfg)
@@ -209,6 +213,11 @@ def _reset_aux_to_auto() -> int:
         if entry.get("provider") not in {None, "", auto}:
             entry["provider"] = auto
             changed = True
+        # The reset route's key pointers must not wait in the block for the next provider pick,
+        # which would hand them to that provider (#141832). api_key is reset with the fields below.
+        for field in ("key_env", "api_key_env", "api_mode"):
+            if entry.pop(field, None):
+                changed = True
         for field in ("model", "base_url", "api_key", "reasoning_effort"):
             # Reset = the shipped default: "" everywhere except a slot that ships one (voice_chat: none).
             default = str((defaults.get(task) or {}).get(field) or "") if isinstance(defaults.get(task), dict) else ""
@@ -233,7 +242,7 @@ def _aux_config_menu() -> None:
     while True:
         cfg = load_config()
         _say("", "  Auxiliary models — side-task routing", "",
-             "  Side tasks (vision, compression, web extraction, etc.) default",
+             "  Side tasks (vision, compression, title generation, etc.) default",
              '  to your main chat model.  "auto" means "use my main model" —',
              "  Hermes only falls back to a lightweight backend (OpenRouter,",
              "  Nous Portal) if the main model is unavailable.  Override a",
@@ -371,7 +380,12 @@ def _aux_flow_custom_endpoint(task: str, task_cfg: dict) -> None:
     effort = (_prompt_aux_reasoning_effort(task, _aux_effort_word(task_cfg))
               if _aux_task_takes_reasoning(task) else None)
 
-    _save_aux_choice(task, provider="custom", model=model, base_url=url, api_key=api_key, reasoning_effort=effort)
+    try:
+        _save_aux_choice(task, provider="custom", model=model, base_url=url, api_key=api_key,
+                         reasoning_effort=effort)
+    except ValueError as exc:  # .env write-locked: the refusal names the variable, never the key
+        print(f"  ✗ {exc}")
+        return
     print(f"{display_name}: custom ({_short_url(url)})" + (f" · {model}" if model else "")
           + (f" · reasoning {effort}" if effort else ""))
 
@@ -489,75 +503,74 @@ def _custom_provider_base_url_config_value(provider_info, resolved_base_url=""):
 
 def _save_custom_provider(base_url, api_key="", model="", context_length=None, name=None, api_mode=None,
                           key_env=""):
-    """Save endpoints in the canonical provider map, retaining existing route identity.
+    """Save a custom endpoint to ``custom_providers`` in config.yaml, deduplicated by base_url (an
+    existing entry gets model / context_length / api_mode updated). *key_env* set means the caller
+    already wrote the key to ``.env``; the entry references it instead of inlining the secret. A
+    literal *api_key* for a NEW entry is written to ``.env`` under the endpoint's name and the entry
+    gets ``key_env`` (#77471); a ``${VAR}`` reference is kept as given and existing entries are
+    never migrated.
 
-    A legacy endpoint is promoted when edited; other legacy entries remain readable.
-    ``key_env`` references a key already written to .env instead of inlining it.
+    See #69449.
     """
-    from hermes_cli.config import load_config, read_raw_config, save_config
-    from hermes_cli.config_providers import _custom_provider_entry_to_provider_config
-    from hermes_cli.providers import custom_provider_slug
-
+    from hermes_cli.config import load_config, save_config
     cfg = load_config()
-    providers = _ensure_dict_section(cfg, "providers")
-    route = base_url.rstrip("/")
-    provider_key = next((key for key, entry in providers.items()
-                         if isinstance(entry, dict)
-                         and str(entry.get("api", entry.get("base_url", ""))).rstrip("/") == route), None)
-    legacy = cfg.get("custom_providers")
-    matching_legacy = [entry for entry in (legacy if isinstance(legacy, list) else [])
-                       if isinstance(entry, dict) and entry.get("base_url", "").rstrip("/") == route]
-    created = provider_key is None
-    promoted_index = None
-    if created:
-        if matching_legacy:
-            # Moving to a new config path must carry raw templates, not the
-            # expanded URLs, headers, and credentials in the runtime view.
-            raw_legacy = read_raw_config().get("custom_providers", [])
-            promoted_index = legacy.index(matching_legacy[0])
-            source = (raw_legacy[promoted_index] if isinstance(raw_legacy, list) and promoted_index < len(raw_legacy)
-                      else matching_legacy[0])
-            entry = _custom_provider_entry_to_provider_config(source)
-        else:
-            entry = {"api": base_url, "name": name or _auto_provider_name(base_url)}
-        key_base = custom_provider_slug(entry["name"]).removeprefix("custom:")
-        provider_key = key_base
-        suffix = 2
-        while provider_key in providers:
-            provider_key = f"{key_base}-{suffix}"
-            suffix += 1
-        providers[provider_key] = entry
-    else:
-        entry = providers[provider_key]
+    providers = cfg.get("custom_providers") or []
+    if not isinstance(providers, list):
+        providers = []
+    for entry in providers:
+        if not (isinstance(entry, dict) and entry.get("base_url", "").rstrip("/") == base_url.rstrip("/")):
+            continue
+        changed = False
+        if model and entry.get("model") != model:
+            entry["model"] = model
+            changed = True
+        if model and context_length:
+            _ensure_dict_section(entry, "models")[model] = {"context_length": context_length}
+            changed = True
+        if api_mode:
+            if entry.get("api_mode") != api_mode:
+                entry["api_mode"] = api_mode
+                changed = True
+        elif "api_mode" in entry:
+            entry.pop("api_mode", None)
+            changed = True
+        if key_env and (entry.get("key_env") != key_env or entry.get("api_key")):
+            entry["key_env"] = key_env
+            entry.pop("api_key", None)
+            changed = True
+        if changed:
+            cfg["custom_providers"] = providers
+            save_config(cfg)
+        return  # already saved, updated if needed
 
-    if model:
-        entry["default_model"] = model
-    if model and context_length:
-        _ensure_dict_section(_ensure_dict_section(entry, "models"), model)["context_length"] = context_length
-    entry.pop("api_mode", None)
-    if api_mode:
-        entry["transport"] = api_mode
-    else:
-        entry.pop("transport", None)
+    name = name or _auto_provider_name(base_url)
+    entry = {"name": name, "base_url": base_url}
+    if api_key and not key_env:
+        from hermes_cli.config_secret_refs import endpoint_api_key_env, secret_key_env_for
+        key_env = secret_key_env_for(endpoint_api_key_env(base_url), api_key, base_url)
     if key_env:
         entry["key_env"] = key_env
-        entry.pop("api_key", None)
-    elif api_key and created and not matching_legacy:
+    elif api_key:
         entry["api_key"] = api_key
-    if promoted_index is not None:
-        # Distinct named endpoints may intentionally share one URL.
-        cfg["custom_providers"] = [item for i, item in enumerate(legacy) if i != promoted_index]
+    if model:
+        entry["model"] = model
+    if api_mode:
+        entry["api_mode"] = api_mode
+    if model and context_length:
+        entry["models"] = {model: {"context_length": context_length}}
+
+    providers.append(entry)
+    cfg["custom_providers"] = providers
     save_config(cfg)
-    if created:
-        print(f'  💾 Saved to custom providers as "{entry["name"]}" (edit in config.yaml)')
+    print(f'  💾 Saved to custom providers as "{name}" (edit in config.yaml)')
 
 
 def _remove_custom_provider(config):
     """Let the user remove a saved custom provider from config.yaml."""
-    from hermes_cli.config import get_compatible_custom_providers, load_config, save_config
+    from hermes_cli.config import load_config, save_config
     cfg = load_config()
-    providers = get_compatible_custom_providers(cfg)
-    if not providers:
+    providers = cfg.get("custom_providers") or []
+    if not isinstance(providers, list) or not providers:
         print("No custom providers configured.")
         return
 
@@ -586,14 +599,8 @@ def _remove_custom_provider(config):
         print("No change.")
         return
 
-    removed = providers[idx]
-    if removed.get("provider_key"):
-        cfg["providers"].pop(removed["provider_key"])
-    else:
-        cfg["custom_providers"] = [entry for entry in cfg["custom_providers"]
-                                   if not (isinstance(entry, dict)
-                                           and entry.get("name") == removed["name"]
-                                           and entry.get("base_url") == removed["base_url"])]
+    removed = providers.pop(idx)
+    cfg["custom_providers"] = providers
     save_config(cfg)
     removed_name = removed.get("name", "unnamed") if isinstance(removed, dict) else str(removed)
     print(f'✅ Removed "{removed_name}" from custom providers.')
@@ -675,8 +682,8 @@ def _offer_reasoning_after_pick(model_before: str, saves_before: int) -> None:
 
 def _prompt_main_reasoning_effort(model: str, provider: str) -> None:
     """The effort step every ``hermes model`` flow shares: after a main-model pick, offer the
-    model's supported levels (Copilot publishes a per-model set; everything else gets the full
-    ladder) and persist ``agent.reasoning_effort``. Skipped when the catalog says the route has
+    model's supported levels (a profile may declare a per-model set via ``setup_reasoning_efforts``;
+    everything else gets the full ladder) and persist ``agent.reasoning_effort``. Skipped when the catalog says the route has
     no reasoning control; "Skip" leaves the current value alone."""
     from hermes_cli.config import load_config, save_config
     from hermes_cli.setup import _current_reasoning_effort, _set_reasoning_effort
@@ -696,9 +703,11 @@ def _main_model_reasoning_efforts(model: str, provider: str) -> Optional[list[st
     """Levels to offer for *model* on *provider*: None when the route has no reasoning control."""
     from hermes_constants import VALID_REASONING_EFFORTS
     slug = (provider or "").strip().lower()
-    if slug == "copilot":
-        from hermes_cli.models import github_model_reasoning_efforts
-        return github_model_reasoning_efforts(model) or None
+    from providers import get_provider_profile
+    profile = get_provider_profile(slug) if slug else None
+    declared = profile.setup_reasoning_efforts(model) if profile and profile.setup_reasoning_efforts else None
+    if declared is not None:
+        return list(declared) or None
     try:
         from agent.models_dev import get_model_capabilities
         meta = get_model_capabilities(slug, model)
@@ -961,6 +970,14 @@ def _build_provider_picker_rows(config: dict, active: str, provider_labels: dict
         else:
             slug = row["slug"]
             label = canonical_descs.get(slug, provider_labels.get(slug, slug))
+            if slug == "nous":
+                # Same free-tier rule as the gateway/TUI pickers: relabel for a guest, hide
+                # when nous.guest is off, untouched for a real account.
+                from hermes_cli.model_switch_providers import _free_tier_nous_row
+                tier_row = _free_tier_nous_row({"name": label, "models": []})
+                if tier_row is None:
+                    continue
+                label = tier_row["name"]
             _add(slug, label, [], bool(active) and slug == active)
 
     for key, provider_info in custom_provider_map.items():
@@ -969,8 +986,13 @@ def _build_provider_picker_rows(config: dict, active: str, provider_labels: dict
         _add(key, f"{provider_info['name']} ({_short_url(provider_info['base_url'])}){model_hint}", [],
              bool(active) and key == active)
 
+    from hermes_cli.model_setup_flows_local import local_models_available
+    from hermes_cli.providers import LLAMACPP_ALIASES
+    if not _cli_excluded & set(LLAMACPP_ALIASES) and local_models_available():
+        _add("llamacpp", "Local models (run open models on this machine — no account or API key)", [],
+             active == "llamacpp")
     ordered.append(("custom", "Custom endpoint (enter URL manually)", []))
-    if custom_provider_map:
+    if isinstance(config.get("custom_providers"), list) and config.get("custom_providers"):
         ordered.append(("remove-custom", "Remove a saved custom provider", []))
     ordered.append(("reasoning", "Reasoning effort for the current model...", []))
     ordered.append(("aux-config", "Configure auxiliary models...", []))

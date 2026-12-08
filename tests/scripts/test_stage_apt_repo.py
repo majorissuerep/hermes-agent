@@ -86,7 +86,13 @@ def test_two_attempts_of_one_version_use_different_pool_keys(tmp_path):
     assert keys == {"rc.1-v0.21.5", "rc.2-v0.21.5"}
 
 
-@pytest.mark.parametrize("subdir", ["../x", "v0.21.5", "rc.1-v0.21.5/x", ""])
+@pytest.mark.parametrize("subdir", [
+    "../x", "v0.21.5", "rc.1-v0.21.5/x", "",
+    # Canary-shaped near misses: a path below the tag, a short stamp, a trailing newline, the
+    # retired suffix shape.
+    "canary.20261021T064100Z-v0.21.5/x", "canary.2026-v0.21.5", "canary.20261021T064100Z-v0.21.5\n",
+    "v0.21.5+canary.20261021T064100Z",
+])
 def test_pool_subdir_rejects_non_attempt_refs(tmp_path, subdir):
     pool = tmp_path / "pool-in"
     pool.mkdir()
@@ -96,6 +102,36 @@ def test_pool_subdir_rejects_non_attempt_refs(tmp_path, subdir):
             _stage(pool, tmp_path / "repo", "hermes-stable", pool_subdir=subdir)
     else:
         assert _stage(pool, tmp_path / "repo", "hermes-stable", pool_subdir=subdir) == 3
+
+
+CANARY_CLAIM = "canary.20261021T064100Z-v0.21.5"
+
+
+def test_a_canary_claim_keys_the_canary_pool(tmp_path):
+    """A canary's claim tag is its own release tag, so it prefixes its pool like an attempt ref."""
+    pool = tmp_path / "pool-in"
+    pool.mkdir()
+    make_deb(pool / "hermes-agent_0.21.5_aarch64.deb", "hermes-agent", "0.21.5~canary.20261021T064100Z-1")
+    out = tmp_path / "repo"
+    assert _stage(pool, out, "hermes-canary", pool_subdir=CANARY_CLAIM) == 3
+    (key,) = _pool_keys(out, "hermes-canary")
+    assert key.startswith(f"pool/{CANARY_CLAIM}/")
+    assert (out / key).is_file()
+
+
+@pytest.mark.parametrize("subdir,suite", [
+    (CANARY_CLAIM, "hermes-stable"),
+    ("rc.1-v0.21.5", "hermes-canary"),
+    ("commit.20261026T180000Z-v0.21.5", "hermes-canary"),
+    ("commit.20261026T180000Z-v0.21.5", "hermes-commit"),
+])
+def test_a_claim_stages_only_its_own_suite(tmp_path, subdir, suite):
+    pool = tmp_path / "pool-in"
+    pool.mkdir()
+    make_deb(pool / "hermes-agent_0.21.5_aarch64.deb", "hermes-agent", "0.21.5-1")
+    with pytest.raises(SystemExit):
+        _stage(pool, tmp_path / "repo", suite, pool_subdir=subdir)
+    assert not list((tmp_path / "repo").rglob("*.deb"))
 
 
 def test_canary_versions_below_stable():

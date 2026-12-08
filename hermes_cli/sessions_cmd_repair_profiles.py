@@ -10,13 +10,14 @@ import sys
 from typing import Dict, List
 
 from hermes_cli.sessions_repair_profiles import (
-    Finding, default_snapshot, enumerate_stores, scan_stores,
+    Finding, default_snapshot, enumerate_stores, live_gateway_homes, scan_stores,
 )
 
 _KIND_LABELS = {
     "mislabelled": "profile_name disagrees with the row's own session key",
     "wrong_store": "rows in another profile's store",
     "legacy_main": "legacy agent:main rows inside a named profile's store",
+    "stale_receipt": "local/API receipts an older repair left on agent:main",
     "unclaimed_namespace": "rows keyed to a profile that does not exist",
     "crossed_parent": "parent_session_id crossing profile namespaces",
     "routing_stray": "routing rows outside the default store",
@@ -46,23 +47,21 @@ def _print_report(findings: list[Finding]) -> None:
 
 
 def cmd_repair_profiles(args) -> int:
-    from hermes_state.runtime_ownership import OwnershipConflict, exclusive_maintenance
-    if not getattr(args, "apply", False):
-        return _repair_profiles_owned(args)
-    stores = enumerate_stores()
-    try:
-        with exclusive_maintenance([store.home for store in stores]):
-            return _repair_profiles_owned(args)
-    except OwnershipConflict as error:
-        print(str(error), file=sys.stderr)
-        return 1
-
-
-def _repair_profiles_owned(args) -> int:
     stores = enumerate_stores()
     apply = bool(getattr(args, "apply", False))
     as_json = bool(getattr(args, "json", False))
     legacy_main = getattr(args, "legacy_main", None) or "report"
+
+    if apply:
+        # Before any store is opened for write: a writable open runs schema init, and a live
+        # gateway holds the routing index in memory and would write it back over the repair.
+        live = live_gateway_homes(stores)
+        if live:
+            names = ", ".join(f"{profile} (pid {pid})" for profile, pid in live)
+            print(f"A gateway is running for: {names}. It holds the routing index in memory and would "
+                  "write it back over this repair. Stop it (`hermes gateway stop`), then re-run --apply.",
+                  file=sys.stderr)
+            return 1
 
     plan, session = scan_stores(stores, legacy_main=legacy_main, read_only=not apply)
     try:
@@ -90,10 +89,12 @@ def _repair_profiles_owned(args) -> int:
             return 0
 
         if not getattr(args, "yes", False) and not as_json:
-            from hermes_cli.sessions_cmd import _confirm_prompt
-            if not _confirm_prompt(f"\nApply {len(repairable)} repair(s)? A snapshot of every store is taken first. [y/N] "):
-                print("Aborted — nothing was changed.")
-                return 0
+            from hermes_cli.sessions_cmd import _confirm_or_exit_code
+            refused = _confirm_or_exit_code(
+                f"\nApply {len(repairable)} repair(s)? A snapshot of every store is taken first. [y/N] ",
+                declined="Aborted — nothing was changed.")
+            if refused is not None:
+                return refused
         result = plan.apply(session, snapshot=default_snapshot)
     finally:
         session.close()

@@ -49,18 +49,18 @@ def test_tool_call_validation_accepts_dict_arguments(monkeypatch):
 
     monkeypatch.setattr("agent.process_bootstrap.OpenAI", lambda **kwargs: _FakeClient())
     monkeypatch.setattr(
-        "model_tools.get_tool_definitions",
+        "tools.schemas.get_tool_definitions",
         lambda *args, **kwargs: [{"function": {"name": "read_file"}}],
     )
     monkeypatch.setattr(
-        "model_tools.handle_function_call",
+        "tools.calls.handle_function_call",
         lambda name, args, task_id=None, **kwargs: json.dumps({"ok": True, "args": args}),
     )
 
     agent = AIAgent(
         model="test-model",
         api_key="test-key",
-        base_url="http://127.0.0.1:1/v1",
+        base_url="http://localhost:8080/v1",
         platform="cli",
         max_iterations=3,
         quiet_mode=True,

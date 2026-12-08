@@ -13,7 +13,7 @@ away — had two coupled failure modes:
    ``remaining = (deadline + (now - window_started)) - now = deadline - window_started``.
 
 The fix moves deadline exclusion to the source of the human wait
-(``tools.approval_human_wait.human_wait_window`` around the CLI prompt and the gateway
+(``approval.human_wait.human_wait_window`` around the CLI prompt and the gateway
 approval poll loop) and bounds the serialization lock acquire. A wedged
 plugin now contributes nothing to the exclusion, so the batch times out
 normally; a genuine approval wait is still excluded in full.
@@ -25,9 +25,9 @@ import time
 import pytest
 
 from agent.tool_executor import _ConcurrentToolAuthorizationGate
-from tools import approval as approval_mod
-from tools import approval_context
-from tools import approval_human_wait
+from approval import gate as approval_mod
+from approval import context as approval_context
+from approval import human_wait as approval_human_wait
 
 
 @pytest.fixture(autouse=True)
@@ -279,7 +279,7 @@ class TestApprovalPathsRecordHumanWait:
         result_holder = {}
 
         def _worker():
-            result_holder["result"] = approval_mod._await_session_decision(
+            result_holder["result"] = approval_mod._await_gateway_decision(
                 SESSION, lambda _data: notified.set(), approval_data
             )
 
@@ -291,7 +291,7 @@ class TestApprovalPathsRecordHumanWait:
             assert approval_human_wait.human_wait_seconds(SESSION) > 0.0
         finally:
             # Resolve the pending entry via the real production path.
-            approval_mod.resolve_session_approval(SESSION, "deny", resolve_all=True)
+            approval_mod.resolve_gateway_approval(SESSION, "deny", resolve_all=True)
             t.join(timeout=5)
         assert not t.is_alive()
         # Window closed once the wait resolved.

@@ -35,7 +35,8 @@ class ImageGenProvider(CatalogProviderBase):
     def capabilities(self) -> dict[str, Any]:
         """``modalities`` (``"text"`` and/or ``"image"``) and ``max_reference_images``; optionally
         ``supports_upscale`` (bool), ``creative_controls`` (names from the tool's creative-control
-        vocabulary: ``creativity``, ``intensity``, ``complexity``, ``movement``) and
+        vocabulary: ``creativity``, ``intensity``, ``complexity``, ``movement``, ``thinking``,
+        ``resolution``) and
         ``source_image_role`` (``"style"`` when image inputs set the look and are not edited). Surfaced in the
         dynamic tool schema so the model knows when ``image_url`` / ``upscale`` / each control is
         honored, and only declared controls are passed to :meth:`generate`; the text-only default
@@ -80,7 +81,7 @@ _GENERATED_IMAGE_KIND = f"{provider_media.GENERATED_SUBDIR}/images"
 
 
 def save_b64_image(b64_data: str, *, prefix: str = "image", extension: str = "png") -> Path:
-    """Retain base64 output in this profile's durable encrypted image artifacts."""
+    """Decode base64 image data into ``$HERMES_HOME/cache/generated/images/``; return the path."""
     return provider_media.save_b64(_GENERATED_IMAGE_KIND, b64_data, prefix=prefix, extension=extension)
 
 
@@ -92,7 +93,7 @@ _URL_IMAGE_CONTENT_TYPES = {
 def save_url_image(
     url: str, *, prefix: str = "image", timeout: float = 60.0, max_bytes: int = 25 * 1024 * 1024,
 ) -> Path:
-    """Download an (often ephemeral) image URL into durable encrypted artifacts. Raises on
+    """Download an (often ephemeral) image URL into ``$HERMES_HOME/cache/generated/images/``. Raises on
     network / HTTP / oversize / empty errors so callers can fall back to the bare URL."""
     return provider_media.save_url(
         _GENERATED_IMAGE_KIND, url, prefix=prefix, timeout=timeout, max_bytes=max_bytes,

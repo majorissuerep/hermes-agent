@@ -31,6 +31,25 @@ WORKTREE = Path(__file__).resolve().parents[4]
 REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 UID = os.getuid()
 
+
+def _home_resetting_profile_scripts() -> tuple[Path, ...]:
+    """Host login scripts that export HOME (Blacksmith's /etc/profile.d/blacksmith.sh puts the
+    runner user's passwd home back on every login shell). A login-shell probe in a sandbox HOME
+    would read the runner's rc files instead of the ones the installer edited."""
+    found = []
+    for script in sorted(Path("/etc/profile.d").glob("*.sh")):
+        try:
+            text = script.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        if any(line.strip().startswith("export HOME=") for line in text.splitlines()):
+            found.append(script)
+    return tuple(found)
+
+
+# (host_path, sandbox_path) masks for login-shell probes: /dev/null over each HOME-resetting script.
+LOGIN_SHELL_RO_BINDS = tuple((Path("/dev/null"), s) for s in _home_resetting_profile_scripts())
+
 _ENV_ALLOW = ("LANG", "LC_ALL", "TZ", "TERM", "SHELL", "USER", "LOGNAME", "TMPDIR", "SSL_CERT_FILE")
 _SHIMMED = ("systemctl", "launchctl", "sudo", "loginctl", "journalctl")
 
@@ -118,7 +137,6 @@ def isolated_env(
         TIRITH_ENABLED="false",
         GIT_TERMINAL_PROMPT="0",
         GIT_CONFIG_NOSYSTEM="1",
-        HERMES_ALLOW_NO_VAULT="1",  # bootstrap/update harness; vault invariants have separate encrypted-home E2E
         GIT_CONFIG_GLOBAL=str(home / ".gitconfig"),
         GIT_AUTHOR_NAME="e2e", GIT_AUTHOR_EMAIL="e2e@example.invalid",
         GIT_COMMITTER_NAME="e2e", GIT_COMMITTER_EMAIL="e2e@example.invalid",
@@ -142,12 +160,15 @@ def isolated_env(
     return env
 
 
+_RESOLVED_SOCKETS = Path("/run/systemd/resolve")
+
+
 def sandbox_argv(argv: Sequence[str], *, writable: Iterable[Path], unshare_net: bool = False,
                  ro_binds: Iterable[tuple[Path, Path]] = ()) -> list[str]:
     """Wrap ``argv`` in the bwrap sandbox (no-op when bubblewrap is unusable).
 
-    Opt-in: ``unshare_net`` gives the sandbox its own network namespace (loopback only; the
-    hostile-network suites bridge their fakes in); ``ro_binds`` are ``(host_path, sandbox_path)``
+    Opt-in: ``unshare_net`` gives the sandbox its own network namespace (loopback only, no name
+    resolution; the hostile-network suites bridge their fakes in); ``ro_binds`` are ``(host_path, sandbox_path)``
     read-only overlays (e.g. a CA bundle over the distro trust store).
     """
     if not BWRAP_OK:
@@ -171,6 +192,10 @@ def sandbox_argv(argv: Sequence[str], *, writable: Iterable[Path], unshare_net: 
         cmd += ["--ro-bind", str(src), str(dest)]
     if unshare_net:
         cmd += ["--unshare-net"]
+        if _RESOLVED_SOCKETS.is_dir():
+            # nss-resolve asks systemd-resolved over a Unix socket, which no network namespace cuts:
+            # without this mask every name still resolves inside the namespace.
+            cmd += ["--tmpfs", str(_RESOLVED_SOCKETS)]
     cmd += ["--unshare-pid", "--proc", "/proc", "--die-with-parent", "--"]
     return cmd + list(argv)
 

@@ -18,11 +18,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.delegation_context import owned_kanban_task
+from agent.prompt_cache_scope import conversation_id
 from agent.prompt_builder import (
     DEFAULT_AGENT_IDENTITY, EXECUTION_GUIDANCE_MODELS, GOOGLE_MODEL_OPERATIONAL_GUIDANCE,
     HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS, KANBAN_GUIDANCE,
     PARALLEL_TOOL_CALL_GUIDANCE, PLATFORM_HINTS, SESSION_SEARCH_GUIDANCE,
-    SKILLS_GUIDANCE, STEER_CHANNEL_NOTE, TASK_COMPLETION_GUIDANCE,
+    SKILLS_GUIDANCE, STEER_CHANNEL_NOTE, TASK_COMPLETION_GUIDANCE, TELEGRAM_RICH_MESSAGES_HINT,
     TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, drain_truncation_warnings,
 )
 from agent import prompt_builder as _pb
@@ -75,6 +76,12 @@ _TUI_EMBEDDED_PANE_CLARIFIER = (
 )
 
 
+def _tui_embedded_pane_clarifier(hint: str) -> str:
+    """Append the desktop embedded-terminal clarifier when ``HERMES_DESKTOP_TERMINAL``
+    is set (only the desktop's TUI PTY, never the chat backend). Idempotent."""
+    if not hint or _TUI_EMBEDDED_PANE_CLARIFIER in hint or not is_truthy_value(os.getenv("HERMES_DESKTOP_TERMINAL")):
+        return hint
+    return hint + _TUI_EMBEDDED_PANE_CLARIFIER
 
 
 def _plugin_session_info(agent: Any) -> dict[str, str]:
@@ -84,7 +91,12 @@ def _plugin_session_info(agent: Any) -> dict[str, str]:
     except Exception:
         cwd = ""
     info = {k: str(getattr(agent, k, None) or "") for k in ("session_id", "model", "provider", "platform")}
-    info.update(profile_name=_active_profile_name(agent, _ambient_plugin_profile_name), cwd=cwd)
+    info.update(profile_name=_active_profile_name(agent, _ambient_plugin_profile_name), cwd=cwd,
+                conversation_id=conversation_id(agent))
+    # The creating client's self-declared label ("" when none): plugin data only, never prompt text.
+    from hermes_cli.plugin_session import session_client
+    client = session_client() or {}
+    info.update(client=client.get("name", ""), client_version=client.get("version", ""))
     return info
 
 
@@ -202,7 +214,12 @@ def _session_start_like(agent: Any, now: Any) -> Any:
     session_id = getattr(agent, "session_id", None)
     db = getattr(agent, "_session_db", None)
     try:
-        root_id = db.get_conversation_root(session_id) if db is not None and isinstance(session_id, str) and session_id else None
+        root_id = None
+        if db is not None and isinstance(session_id, str) and session_id:
+            from agent.agent_init_session import agent_interface
+            store = agent_interface(agent)
+            root_id = (store.lineage.conversation_root(session_id) if store is not None
+                       else db.get_conversation_root(session_id))
     except Exception:
         root_id = None
     for candidate in (root_id, session_id):
@@ -220,17 +237,17 @@ def _agent_home(agent: Any) -> Optional[Path]:
     """The agent's OWN profile home, or None to use ambient resolution.
     A bound HERMES_HOME ContextVar override wins (the gateway multiplexes
     profiles over one shared session DB and binds the home per turn); else the
-    parent of ``_session_db.db_path`` — ground truth on threads that lost the
+    profile home of the agent's store — ground truth on threads that lost the
     ContextVar, where ambient resolution would leak the launch profile.
 
     1. Surfaces that multiplex several profiles over ONE shared session DB (the messaging gateway:
     ``gateway/run.py`` hands every agent the launch-home ``state.db`` and binds the profile home per turn
     via ``_profile_runtime_scope`` + ``copy_context``) would otherwise have the db-derived launch home STOMP
     the correctly-bound profile — inverting the leak this helper exists to fix (found by @kshitijk4poor's
-    post-merge probe on #86313). 2. Fallback: the home containing the agent's ``_session_db.db_path``
-    (``<home>/state.db``) — ground truth on threads that lost the ContextVar (ContextVars don't propagate
-    into ``threading.Thread``), where the unbound build previously fell back to the launch home and leaked
-    the default profile's skills/identity into a bot prompt.
+    post-merge probe on #86313). 2. Fallback: the profile home of the agent's storage handle, else the home
+    containing its ``_session_db.db_path`` (``<home>/state.db``) — ground truth on threads that lost the
+    ContextVar (ContextVars don't propagate into ``threading.Thread``), where the unbound build previously fell
+    back to the launch home and leaked the default profile's skills/identity into a bot prompt.
     """
     try:
         from hermes_constants import get_hermes_home_override
@@ -240,6 +257,10 @@ def _agent_home(agent: Any) -> Optional[Path]:
     except Exception:
         pass
     try:
+        from agent.agent_init_session import agent_interface
+        store = agent_interface(agent)
+        if store is not None:
+            return store.scope.profile_dir
         db_path = getattr(getattr(agent, "_session_db", None), "db_path", None)
         return Path(db_path).parent if db_path else None
     except Exception:
@@ -297,8 +318,8 @@ def _skills_prompt(agent: Any) -> str:
     categories to names-only — never hidden, every name stays visible."""
     if not any(name in agent.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
-    import model_tools
-    avail_toolsets = {model_tools.get_toolset_for_tool(tool_name) for tool_name in agent.valid_tool_names} - {None, ""}
+    from tools import schemas as tool_schemas
+    avail_toolsets = {tool_schemas.get_toolset_for_tool(tool_name) for tool_name in agent.valid_tool_names} - {None, ""}
     try:
         from agent.coding_context import coding_compact_skill_categories
         _compact_cats = coding_compact_skill_categories(platform=agent.platform, cwd=resolve_context_cwd())
@@ -335,6 +356,32 @@ def _auto_load_parts(agent: Any) -> list[str]:
     return [prompt] if prompt else []
 
 
+def _bot_mode_parts(agent: Any) -> list[str]:
+    """Bot Mode teammate protocol — only in a bot's canonical "Bot Chat" session.
+    Marks the prompt timeless (the volatile date line is dropped) since a birth
+    date pinned in a months-long session is misinformation."""
+    parts: list[str] = []
+    try:
+        from bots.roster_probe import BOT_CHAT_TITLE, epoch_line, get_bot_mode_protocol_section
+        _title = str(getattr(agent, "_session_title_hint", "") or "").strip()
+        if not _title:
+            from agent.agent_init_session import agent_interface
+            _sdb = getattr(agent, "_session_db", None)
+            _sid = getattr(agent, "session_id", None)
+            if _sdb and _sid:
+                _store = agent_interface(agent)
+                _title = str((_store.sessions.get_title(_sid) if _store is not None
+                              else _sdb.get_session_title(_sid)) or "").strip()
+        _bot_section = get_bot_mode_protocol_section(_agent_home(agent)) if _title == BOT_CHAT_TITLE else None
+        if _bot_section:
+            parts.append(_bot_section)
+            # Capability epoch lets the restore path rebuild ONCE per
+            # user-initiated capability change in an eternal session.
+            parts.append(epoch_line(_agent_home(agent)))
+            agent._bot_chat_timeless_prompt = True
+    except Exception:
+        pass
+    return parts
 
 
 def _ambient_file_safety_profile_name() -> str:
@@ -355,12 +402,8 @@ def _active_profile_line(agent: Any) -> str:
         # Without one, keep the ambient (patchable) resolution byte-identical.
         _root_str = str(get_default_hermes_root() if _agent_home_path is not None else get_hermes_home())
         return (
-            "Active Hermes profile: default. Other profiles (if any) live "
-            "under " + _root_str + "/profiles/<name>/. Each profile has its own "
-            "skills/, plugins/, cron/, and memories/ that affect a different "
-            "session than this one. Do not modify another profile's "
-            "skills/plugins/cron/memories unless the user explicitly directs "
-            "you to."
+            "Active Hermes profile: default. Other profiles live under " + _root_str + "/profiles/<name>/; "
+            "do not change their skills, plugins, cron or memories unless the user asks."
         )
     # A non-default name is only returned when the resolved home is ALREADY
     # <root>/profiles/<name>, so the profile home is the session home itself.
@@ -372,28 +415,84 @@ def _active_profile_line(agent: Any) -> str:
     # NOT get_hermes_home().
     default_root = get_default_hermes_root()
     return (
-        f"Active Hermes profile: {active_profile}. This session reads "
-        f"and writes {profile_home}/. The default "
-        f"profile's data lives at {default_root}/skills/, {default_root}/plugins/, "
-        f"{default_root}/cron/, {default_root}/memories/ — those belong to a "
-        f"different session run from a different shell. Do NOT modify "
-        f"another profile's skills/plugins/cron/memories unless the user "
-        f"explicitly directs you to."
+        f"Active Hermes profile: {active_profile}; this session reads and writes {profile_home}/. The default "
+        f"profile lives at {default_root}/; do not change another profile's skills, plugins, cron or memories "
+        f"unless the user asks."
     )
 
 
-def _default_platform_hint(platform_key: str) -> str:
-    return PLATFORM_HINTS.get(platform_key, "")
+def _default_platform_hint(platform_key: str, tool_names: Any = ()) -> str:
+    """Built-in hint, else the plugin adapter's ``platform_hint`` plus its ``platform_hint_tool_notes`` for
+    tools in *tool_names* (the session's toolset), else ``""``."""
+    hint = PLATFORM_HINTS.get(platform_key, "")
+    if not hint and platform_key:
+        try:
+            from gateway.platform_registry import platform_registry
+            _entry = platform_registry.get(platform_key)
+            if _entry is None:
+                # A prompt can be built before anything ran plugin discovery (direct builders,
+                # one-shot callers); the hint lives on the plugin's entry, so discover (idempotent).
+                from hermes_cli.plugins import discover_plugins
+                discover_plugins()
+                _entry = platform_registry.get(platform_key)
+            hint = (_entry.platform_hint if _entry is not None else None) or ""
+            _notes = [note for tool, note in ((_entry and _entry.platform_hint_tool_notes) or {}).items()
+                      if tool in (tool_names or ())]
+            if hint and _notes:
+                hint = " ".join([hint.rstrip(), *_notes])
+        except Exception:
+            pass
+    if platform_key == "telegram" and hint and _telegram_rich_messages_enabled():
+        hint = hint.rstrip() + " " + TELEGRAM_RICH_MESSAGES_HINT
+    return hint
 
 
+def _cron_delivery_hint(agent: Any) -> str:
+    """The destination channel's hint (default + its ``platform_hints`` override) for a cron agent.
+
+    A cron agent runs as platform ``cron`` but its final response lands on the job's ``deliver``
+    channel, so without this the model never learns that MEDIA: tags become Slack/Telegram
+    attachments or that tables do not render there — and a user's ``platform_hints.slack.append``
+    never reached scheduled jobs at all. The scheduler publishes the primary auto-deliver target
+    into the session ContextVar before the agent runs (same seam ``send_message`` routes by).
+    """
+    from gateway.session_context import get_session_env
+    deliver_key = get_session_env("HERMES_CRON_AUTO_DELIVER_PLATFORM", "").lower().strip()
+    if not deliver_key or deliver_key == "cron":
+        return ""
+    hint = _resolve_platform_hint(
+        agent, deliver_key, _default_platform_hint(deliver_key, getattr(agent, "valid_tool_names", ())))
+    return f"Delivery destination ({deliver_key}): {hint}" if hint else ""
 
 
 def platform_hint(agent: Any) -> str:
-    """Formatting guidance for the local terminal interface."""
+    """Built-in/plugin platform hint + Telegram rich-messages opt-in + config
+    override + desktop TUI clarifier; cron agents also carry their delivery channel's hint."""
     platform_key = (agent.platform or "").lower().strip()
-    return _resolve_platform_hint(agent, platform_key, _default_platform_hint(platform_key))
+    _effective_hint = _resolve_platform_hint(
+        agent, platform_key, _default_platform_hint(platform_key, getattr(agent, "valid_tool_names", ())))
+    if platform_key == "tui" and _effective_hint:
+        _effective_hint = _tui_embedded_pane_clarifier(_effective_hint)
+    if platform_key == "cron":
+        _delivery = _cron_delivery_hint(agent)
+        if _delivery:
+            _effective_hint = f"{_effective_hint}\n\n{_delivery}".strip()
+    return _effective_hint
 
 
+def _telegram_rich_messages_enabled() -> bool:
+    """``rich_messages`` from the Telegram ``extra`` config; same precedence the
+    adapter uses (top-level ``platforms.telegram.extra`` overrides
+    ``gateway.platforms.telegram.extra`` at the leaf). False on any read failure."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        _cfg = load_config_readonly()
+        _gw = (((_cfg.get("gateway") or {}).get("platforms") or {}).get("telegram") or {}).get("extra")
+        _top = ((_cfg.get("platforms") or {}).get("telegram") or {}).get("extra")
+        merged = {**(_gw if isinstance(_gw, dict) else {}), **(_top if isinstance(_top, dict) else {})}
+        return bool(merged.get("rich_messages"))
+    except Exception:
+        return False
 
 
 def _zone_bits(now: Any, tz: Any) -> list[str]:
@@ -421,7 +520,8 @@ def _timestamp_line(agent: Any) -> str:
     _zone_suffix = f" ({', '.join(_bits)})" if _bits else ""
     _start = _session_start_like(agent, now)
     timestamp_line = f"Conversation started: {safe_strftime(_start, '%A, %B %d, %Y')}{_zone_suffix}"
-    # Long-lived sessions can span many days and compactions. A lone
+    # Second line (maintainer design, salvaging #96224's anchor): long-lived sessions — Bot Mode
+    # forever-chats, messenger channels people never close — span many days and many compactions. A lone
     # birth date leads the model to believe it is still living in that old day. The prompt is rebuilt at
     # every compaction boundary, so stamp the rebuild day too: 'started' stays anchored and byte-stable, 'as
     # of' refreshes exactly when the cache prefix is already being invalidated (compaction), so the added
@@ -430,6 +530,8 @@ def _timestamp_line(agent: Any) -> str:
     if now.strftime("%Y%m%d") != _start.strftime("%Y%m%d"):
         timestamp_line += (f"\nToday's date (as of the last context rebuild): {safe_strftime(now, '%A, %B %d, %Y')} "
                            "— trust this over the start date for what day it is now; query tools for exact time.")
+    if getattr(agent, "_bot_chat_timeless_prompt", False):
+        timestamp_line = f"Timezone: {', '.join(_bits)}" if _bits else ""
     trailer = (("Session ID", agent.session_id if agent.pass_session_id else None), ("Model", agent.model),
                ("Provider", agent.provider), ("Platform", agent.platform))
     return timestamp_line + "".join(f"\n{label}: {value}" for label, value in trailer if value)
@@ -450,7 +552,7 @@ def _memory_parts(agent: Any) -> list[str]:
     # configuration has already gated off (#81014).
     if agent._memory_manager:
         try:
-            from agent.memory_manager import memory_provider_tools_exposed as _mem_exposed
+            from agent.memory_manager_tools import memory_provider_tools_exposed as _mem_exposed
         except Exception:
             _mem_exposed = None
         if _mem_exposed is None or _mem_exposed(agent):
@@ -485,8 +587,12 @@ def _guidance_parts(agent: Any) -> list[str]:
     parts.append(_tool_guidance_block(agent))  # None/empty entries are dropped by _join_tier
     if not agent.valid_tool_names:
         return parts
-    # Steering only lands inside tool results, so only reachable with tools.
-    parts.append(STEER_CHANNEL_NOTE)
+    # Steering only lands inside tool results, so only reachable with tools. A one-shot has nobody to
+    # steer it, and a cron agent is never in any live-session map a steer is routed through: teaching
+    # either the trusted marker only gives the model a format to imitate and then obey (#82877).
+    from agent.oneshot_footprint import agent_is_oneshot
+    if getattr(agent, "platform", None) != "cron" and not agent_is_oneshot(agent):
+        parts.append(STEER_CHANNEL_NOTE)
     # agent.tool_use_enforcement / agent.execution_guidance: "auto" (default)
     # matches the hardcoded model lists; true/false force; a list gives custom
     # model-name substrings.  Execution guidance is an independent gate so
@@ -552,7 +658,13 @@ def _session_prompt(agent: Any) -> Optional[str]:
     if db is None or not isinstance(session_id, str) or not session_id:
         return None
     try:
-        row = db.get_session(session_id)
+        from agent.agent_init_session import agent_interface
+        store = agent_interface(agent)
+        if store is not None:
+            record = store.sessions.get(session_id)
+            row = {"system_prompt": record.system_prompt} if record is not None else None
+        else:
+            row = db.get_session(session_id)
     except Exception:
         logger.debug("workspace snapshot: session row read failed (session=%s)", session_id, exc_info=True)
         return None
@@ -618,10 +730,12 @@ def _post_workspace_parts(agent: Any) -> list[str]:
     parts: list[str] = []
     if getattr(agent, "_environment_probe", True):
         try:
-            from tools.env_probe import get_environment_probe_line
+            from agent.environment_probe import get_environment_probe_line
             parts.append(get_environment_probe_line())
         except Exception:
             pass  # Probe failure must never block prompt build.
+    if getattr(agent, "_bot_mode_protocol", True):
+        parts.extend(_bot_mode_parts(agent))
     parts.append(platform_hint(agent))
     return parts
 

@@ -46,22 +46,22 @@ uv2nix 环境、覆盖包、插件依赖和开发 shell 使用同一个解释器
 
 ```bash
 # 直接运行（首次使用时构建，之后使用缓存）
-nix run github:majorissuerep/hermes-agent -- setup
-nix run github:majorissuerep/hermes-agent -- chat
+nix run github:NousResearch/hermes-agent -- setup
+nix run github:NousResearch/hermes-agent -- chat
 
 # 或持久化安装
-nix profile install github:majorissuerep/hermes-agent
+nix profile install github:NousResearch/hermes-agent
 hermes setup
 hermes chat
 ```
 
-执行 `nix profile install` 后，`hermes`、`hermes-agent` 和 `hermes-acp` 将出现在你的 PATH 中。之后的工作流与[标准安装](./installation.md)完全相同——`hermes setup` 引导你完成提供商选择，`hermes gateway install` 设置 launchd（macOS）或 systemd 用户服务，配置存放在 `~/.hermes/`。
+执行 `nix profile install` 后，`hermes` 和 `hermes-agent` 将出现在你的 PATH 中。之后的工作流与[标准安装](./installation.md)完全相同——`hermes setup` 引导你完成提供商选择，`hermes gateway install` 设置 launchd（macOS）或 systemd 用户服务，配置存放在 `~/.hermes/`。
 
 <details>
 <summary><strong>从本地克隆构建</strong></summary>
 
 ```bash
-git clone https://github.com/majorissuerep/hermes-agent.git
+git clone https://github.com/NousResearch/hermes-agent.git
 cd hermes-agent
 nix build
 ./result/bin/hermes setup
@@ -86,7 +86,7 @@ nix build
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    hermes-agent.url = "github:majorissuerep/hermes-agent";
+    hermes-agent.url = "github:NousResearch/hermes-agent";
   };
 
   outputs = { nixpkgs, hermes-agent, ... }: {
@@ -658,16 +658,16 @@ services.hermes-agent.extraPythonPackages = [
 
 ### 可选依赖组（`extraDependencyGroups`）
 
-对于已在 hermes-agent 的 `pyproject.toml` 中声明的可选 extras（例如 `honcho` 等记忆提供商），使用 `extraDependencyGroups` 在构建时将其包含到封闭的 venv 中：
+对于已在 hermes-agent 的 `pyproject.toml` 中声明、但所选包尚未附带的可选 extras，使用 `extraDependencyGroups` 在构建时将其包含到封闭的 venv 中：
 
 ```nix
-services.hermes-agent = {
-  extraDependencyGroups = [ "honcho" ];
-  settings.memory.provider = "honcho";
-};
+# 在包已附带的组之上添加 Mistral SDK
+services.hermes-agent.extraDependencyGroups = [ "mistral" ];
 ```
 
-这由 uv 与核心依赖在单次解析中完成——不需要 PYTHONPATH 补丁，没有冲突风险。可用的组与 `pyproject.toml` 中 `[project.optional-dependencies]` 的键对应（例如 `"honcho"`、`"voice"`、`"matrix"`、`"mistral"`、`"bedrock"`）。
+这由 uv 与核心依赖在单次解析中完成——不需要 PYTHONPATH 补丁，没有冲突风险。可用的组与 `pyproject.toml` 中 `[project.optional-dependencies]` 的键对应（例如 `"voice"`、`"matrix"`、`"mistral"`、`"bedrock"`）。`google-meet` extra 已不存在，请将其从 `extraDependencyGroups` 中移除；Meet 支持由目录插件 [`google-meet`](https://github.com/NousResearch/hermes-official-plugins/tree/main/google-meet) 提供，它会自行安装所需的 Python 依赖（Playwright、`websockets`）。在 Nix 上仅有插件源码并不会带来这些依赖：请通过 [`extraPlugins`](#directory-plugins-extraplugins) 添加插件，并通过 `extraPythonPackages` 添加 Playwright（`websockets` 已随 Hermes 提供），例如 `extraPythonPackages = with config.services.hermes-agent.package.python.pkgs; [ playwright ];`。
+
+`extraDependencyGroups` 和 `extraPythonPackages` 是在所选包已附带的组之上**追加**，从不替换它们。`default` 包已附带 `messaging`、`voice`、`exa` 等组，因此再写这些组不会有任何变化；`pkgs.hermes-agent.override { extraDependencyGroups = [ ... ]; }` 同理。如需更小的构建，请从更小的包开始：`package = inputs.hermes-agent.packages.${system}.minimal;`（或 `#messaging`），或使用 `.override { defaultDependencyGroups = [ ]; }` 去掉附带的组，只列出你需要的组。
 
 **何时使用哪个：**
 
@@ -696,12 +696,14 @@ services.hermes-agent = {
 
 ```nix
 {
-  inputs.hermes-agent.url = "github:majorissuerep/hermes-agent";
+  inputs.hermes-agent.url = "github:NousResearch/hermes-agent";
   outputs = { hermes-agent, nixpkgs, ... }: {
     nixpkgs.overlays = [ hermes-agent.overlays.default ];
     # 然后：
     #   pkgs.hermes-agent.override { extraPythonPackages = [...]; }
-    #   pkgs.hermes-agent.override { extraDependencyGroups = [ "honcho" ]; }
+    #   pkgs.hermes-agent.override { extraDependencyGroups = [ "mistral" ]; }
+    # 两者都是在 default 包附带的组之上追加。要去掉附带的组：
+    #   pkgs.hermes-agent.override { defaultDependencyGroups = [ ]; }
   };
 }
 ```
@@ -729,7 +731,7 @@ services.hermes-agent.settings.plugins.enabled = [
 
 该 flake 提供包含 `dev` 依赖组的可编辑 Python 环境，解释器主/次版本来自 PM 锁文件。
 `HERMES_PYTHON` 指向该解释器，不会把 Python 依赖安装到仓库内的 `.venv`。
-shell 还提供 Node.js 和运行时工具。npm hook 根据输入变更刷新 JS workspaces。
+shell 还提供 Node.js 和运行时工具。pnpm hook 根据输入变更刷新 JS workspaces。
 
 ```bash
 cd hermes-agent
@@ -746,8 +748,23 @@ hermes chat
 ```bash
 cd hermes-agent
 direnv allow    # 仅需一次
-# Nix 复用已构建的 Python 环境，npm hook 检查 JS 输入。
+# Nix 复用已构建的 Python 环境，pnpm hook 检查 JS 输入。
 ```
+
+### 更新 pnpm 锁文件
+
+flake 从一个 fixed-output pnpm store 构建所有 JavaScript 界面，其哈希保存在
+`nix/pnpm-deps-hash`。`pnpm-lock.yaml` 中新增、删除或重新解析某个包会改变这个哈希，
+在更新之前所有前端构建都会因哈希不匹配而失败。`hermes pm update --pnpm`、普通的
+`pnpm install` 和 `nix develop` 的 shell hook 只重写锁文件，不更新哈希。在仓库目录中运行：
+
+```bash
+nix run .#update-pnpm-lockfile
+```
+
+它会根据 manifest 更新 `pnpm-lock.yaml`，重新构建 `.#pnpm-deps` 以获取新哈希，写入
+`nix/pnpm-deps-hash`，并构建 `.#tui`、`.#web`、`.#webapp` 和 `.#desktop`。没有 Nix 时，
+复制 `nix` CI workflow 中 `pnpm-deps-hash` 任务输出的哈希。
 
 ### Flake 检查
 
@@ -844,7 +861,7 @@ nix build .#checks.x86_64-linux.config-roundtrip    # 合并脚本保留用户�
 | `extraPackages` | `listOf package` | `[]` | Agent 可用的额外包。添加到 hermes 用户的每用户 profile，终端命令、skills 和 cron 任务均可见 |
 | `extraPlugins` | `listOf package` | `[]` | 以符号链接方式安装到 `$HERMES_HOME/plugins/` 的目录插件包。每个包必须包含 `plugin.yaml` |
 | `extraPythonPackages` | `listOf package` | `[]` | 添加到 PYTHONPATH 用于入口点插件发现的 Python 包。使用所选包的 `python.pkgs` 构建 |
-| `extraDependencyGroups` | `listOf str` | `[]` | 包含到封闭 venv 中的 pyproject.toml 可选 extras（例如 `["honcho"]`）。由 uv 解析——无冲突 |
+| `extraDependencyGroups` | `listOf str` | `[]` | 在 `package` 已附带的组之上追加的 pyproject.toml 可选 extras（例如 `["mistral"]`）。由 uv 解析——无冲突 |
 | `restart` | `str` | `"always"` | systemd `Restart=` 策略 |
 | `restartSec` | `int` | `5` | systemd `RestartSec=` 值 |
 

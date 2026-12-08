@@ -17,13 +17,14 @@ from tools.computer_use.cua_backend_capture import _CaptureMixin
 
 
 class _StubCapture(_CaptureMixin):
-    """Capture-lane shell: enough state for ``_gws_args``, no driver, no session."""
+    """Capture-lane shell: enough state for ``_gws_args``, with an unstarted session."""
 
     def __init__(self) -> None:
         self._active_pid: Optional[int] = 607
         self._active_window_id: Optional[int] = 382
         self._session_id: Optional[str] = None
         self._last_app = ""
+        self._session = cua_backend._CuaDriverSession(cua_backend._AsyncBridge())
 
     def _resolve_capture_windows(self, mode: str, app: Optional[str], pid: Optional[int],
                                  window_id: Optional[int]) -> list[dict[str, Any]]:
@@ -67,7 +68,7 @@ class TestCappedWalkHint:
     def _summary(monkeypatch, n_elements: int, bound: int) -> str:
         from tools.computer_use import tool
         from tools.computer_use.backend import CaptureResult, UIElement
-        monkeypatch.setattr(tool, "_spill_elements_to_file", lambda cap, home: tool.Retained(path="/tmp/elements.json"))
+        monkeypatch.setattr(tool, "_spill_elements_to_file", lambda cap: "/tmp/elements.json")
         cap = CaptureResult(mode="ax", width=800, height=600, ax_max_elements=bound,
                             elements=[UIElement(index=i + 1, role="AXButton", label=f"b{i}") for i in range(n_elements)])
         return "\n".join(tool._capture_summary_lines(tool._capture_view(cap, max_elements=5)))

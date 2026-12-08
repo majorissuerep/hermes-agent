@@ -147,15 +147,18 @@ def validate_request(value: object, *, repository: str | None = None,
     _match(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", request.get("sourceVersion"), "source version")
     versions = package_versions(request.get("sequence"))
     if policy == "preview":
-        if request.get("version") != versions[0]:  # fork: windowsVersion quad removed
+        if (request.get("version"), request.get("windowsVersion")) != versions:
             raise ChannelError("Channel package version does not match sequence")
     else:
         _match(
-            r"v[0-9]+\.[0-9]+\.[0-9]+(?:\+canary\.20[0-9]{6}T[0-9]{6}Z)?",
+            # The retired v<stable>+canary.<stamp> shape stays readable for records already published.
+            r"(?:canary\.20[0-9]{6}T[0-9]{6}Z-)?v[0-9]+\.[0-9]+\.[0-9]+(?:\+canary\.20[0-9]{6}T[0-9]{6}Z)?",
             request.get("releaseTag"),
             "release tag",
         )
-        if request.get("version") != request["releaseTag"][1:]:
+        from hermes_cli.update_channel import published_release_version
+
+        if request.get("version") != published_release_version(request["releaseTag"]):
             raise ChannelError("Release package version mismatch")
         archive_ref = request.get("archiveRef")
         if archive_ref is not None:
@@ -168,8 +171,10 @@ def validate_request(value: object, *, repository: str | None = None,
                 raise ChannelError("Archive ref does not name the release version")
         # Stable uses the Store quad with revision zero; canary uses its UTC
         # yy.mmdd.hh.mmss package version.
-        # fork: the Windows version quad gate is removed with the win32 legs; the
-        # darwin packages carry the version and are receipt-verified.
+        pattern = r"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" if policy == "canary-release" else r"[0-9]+\.[0-9]+\.[0-9]+\.0"
+        quad = _match(pattern, request.get("windowsVersion"), "Windows version")
+        if any(int(part) > 65535 for part in quad.split(".")):
+            raise ChannelError("Invalid Windows version")
     validate_identity(request.get("identity"))
     values = request.get("bundleEnv")
     if not isinstance(values, dict):

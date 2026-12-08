@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 # The installers run this file directly under an isolated interpreter, which
@@ -25,10 +26,15 @@ if __name__ == "__main__":
 #: Second-phase marker: the re-executed interpreter, not the bootstrap one.
 _PREPARED = "--prepared"
 
+#: A re-run installer can meet a completion its own install's processes started (a Desktop
+#: gateway's background child relaunched onto the new tree); it waits for it, up to this long.
+INSTALLER_LOCK_WAIT_SECONDS = 30 * 60
+
 
 def complete_source_checkout(
     root: Path,
     *,
+    desktop: bool,
     assume_yes: bool,
     gateway_mode: bool = False,
     pre_update_snapshot_id: str | None = None,
@@ -36,8 +42,17 @@ def complete_source_checkout(
     completion_message: str | None = None,
     announce: str | None = None,
     followups: list[tuple[str, str]] | None = None,
+    after_dependencies=None,
+    lock_wait: float = 0.0,
 ) -> bool:
     """Publish commands, build the products, then run post-build maintenance.
+
+    ``after_dependencies`` (an update's launch-file refresh and paused-gateway restart) runs once
+    the launchers are published and the Python and Node dependencies prepared, before the long
+    product builds start (``build_update_products``).
+
+    ``lock_wait`` is how many seconds to wait for a live update holding the shared lock to
+    finish before refusing; the default refuses at once.
 
     Every step runs even when an earlier one failed; each failure is printed as ``⚠``,
     recorded on the open update receipt and appended to ``followups`` as ``(step, reason)``.
@@ -46,29 +61,59 @@ def complete_source_checkout(
     from hermes_cli.update_lock import UpdateLock, describe_holder
 
     root = Path(root)
-    # Install/update completion can build for minutes. A concurrent local launch
-    # may discover the same unfinished tail, so acquire checkout custody rather
-    # than sampling a marker. A child joins only through its inherited lock FD.
+    # This tail is the last mutating step of an install or update, and its product
+    # builds run for minutes. A gateway restarted while it runs (launchd KeepAlive,
+    # a service manager, a second `hermes` launch) reaches the same tail through
+    # venv_sync, and `hermes update` runs its own: two completions then build the
+    # same output directories concurrently and race on install-stamp.json (#123376).
+    # Claim the shared update lock so stacked completions serialize. A tail whose
+    # orchestrator already holds the lock (venv_sync's interrupted-update finish,
+    # the updater's completion child) runs under its parent's claim, exactly as
+    # `hermes update` does under the desktop handoff pid. The CHECKOUT lock is acquired, not
+    # sampled (R2): a completion from another home must not build a checkout an update owns;
+    # one inside the update's tree joins the lock it inherited.
     lock = UpdateLock(install_root=root)
-    if not lock.acquire():
+    if not _acquire_waiting(lock, lock_wait):
         raise RuntimeError(
             f"an update is still running ({describe_holder(lock.holder)}); "
             "wait for it to exit, then relaunch Hermes"
         )
     try:
         return _complete_locked(
-            root, assume_yes=assume_yes, gateway_mode=gateway_mode,
+            root, desktop=desktop, assume_yes=assume_yes, gateway_mode=gateway_mode,
             pre_update_snapshot_id=pre_update_snapshot_id,
             pre_update_version=pre_update_version,
             completion_message=completion_message, announce=announce, followups=followups,
+            after_dependencies=after_dependencies,
         )
     finally:
         lock.release()
 
 
+def _acquire_waiting(lock, wait: float) -> bool:
+    """Take *lock*, waiting up to *wait* seconds while a live update holds it.
+
+    A holder with a ``reason`` (an unwritable marker or lock file) never clears by waiting.
+    """
+    deadline = time.monotonic() + wait
+    next_notice = 0.0
+    while not lock.acquire():
+        now = time.monotonic()
+        holder = lock.holder
+        if now >= deadline or (holder is not None and holder.reason):
+            return False
+        if now >= next_notice:
+            who = f"process {holder.pid}" if holder is not None and holder.pid else "its processes"
+            print(f"→ Waiting for another Hermes update to finish ({who})...", flush=True)
+            next_notice = now + 60
+        time.sleep(min(2.0, deadline - now))
+    return True
+
+
 def _complete_locked(
     root: Path,
     *,
+    desktop: bool,
     assume_yes: bool,
     gateway_mode: bool,
     pre_update_snapshot_id: str | None,
@@ -76,6 +121,7 @@ def _complete_locked(
     completion_message: str | None,
     announce: str | None,
     followups: list[tuple[str, str]] | None = None,
+    after_dependencies=None,
 ) -> bool:
     """The completion body; callers hold the update lock already."""
     from hermes_cli.source_build import build_update_products
@@ -105,7 +151,7 @@ def _complete_locked(
             owed.append((name, reason))
 
     step("launchers", lambda: publish_launchers(root))
-    step("build", lambda: build_update_products(root))
+    step("build", lambda: build_update_products(root, desktop=desktop, after_dependencies=after_dependencies))
     if announce:
         print(announce)
     verdict: list[bool] = []
@@ -113,7 +159,7 @@ def _complete_locked(
         assume_yes=assume_yes,
         gateway_mode=gateway_mode,
         pre_update_snapshot_id=pre_update_snapshot_id,
-        had_desktop_app_before_update=False,
+        had_desktop_app_before_update=desktop,
         pre_update_version=pre_update_version,
         completion_message=completion_message,
         followups=owed,
@@ -147,6 +193,8 @@ def main(argv: list[str] | None = None) -> int:
     prepared = _PREPARED in argv
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--desktop", action="store_true",
+                        help="Also build the packaged desktop app.")
     parser.add_argument("--interactive", action="store_true",
                         help="Allow prompts; installers pass no flag and stay unattended.")
     parser.add_argument("--finish-update", action="store_true",
@@ -164,8 +212,11 @@ def main(argv: list[str] | None = None) -> int:
         from pm.environments import activate_dependencies
 
         activate_dependencies(root)
-        from hermes_cli.update_vault import adopt_keys
-        adopt_keys()
+        if _handed_key_fd():  # an encrypted home's maintenance reads its sealed state with it
+            from hermes_cli.encrypted_home_gate import unlock_for_update
+            from hermes_constants import get_hermes_home
+
+            unlock_for_update(get_hermes_home())
         if args.finish_update:
             # A source update that never reached its own completion -- a
             # pre-handoff release cannot flip during `hermes update`, so its
@@ -175,14 +226,14 @@ def main(argv: list[str] | None = None) -> int:
             # unsafe SQLite runtime is reported, but re-running the tail cannot fix it.
             owed: list[tuple[str, str]] = []
             complete_source_checkout(
-                root, assume_yes=True,
+                root, desktop=args.desktop, assume_yes=True,
                 completion_message=None, announce="\n✓ Code updated!", followups=owed,
             )
             ok = not owed
         else:
             ok = complete_source_checkout(
-                root, assume_yes=not args.interactive,
-                completion_message="✓ Install complete!",
+                root, desktop=args.desktop, assume_yes=not args.interactive,
+                completion_message="✓ Install complete!", lock_wait=INSTALLER_LOCK_WAIT_SECONDS,
             )
         return 0 if ok else 1
 
@@ -191,15 +242,25 @@ def main(argv: list[str] | None = None) -> int:
     # This interpreter is a bootstrap one: the work happens in the re-exec, so
     # every flag that decides WHICH tail runs has to survive into it. Losing
     # --finish-update here silently reports an update as an install.
-    passthrough = ["--finish-update"] if args.finish_update else []
+    passthrough = (["--desktop"] if args.desktop else []) + \
+                  (["--finish-update"] if args.finish_update else [])
     command = _bootstrap_command(root, passthrough)
-    from hermes_cli.update_vault import child_vault
     from hermes_cli.update_lock import checkout_lock_fds
 
-    env = activation_environment(root)
-    with child_vault(env) as vault_kwargs:
-        vault_kwargs["pass_fds"] = tuple(dict.fromkeys((*vault_kwargs.get("pass_fds", ()), *checkout_lock_fds(root))))
-        return subprocess.call(command, cwd=root, env=env, **vault_kwargs)
+    # Called inside an update tree (venv_sync's interrupted-update finish), the prepared child
+    # keeps the checkout lock this bootstrap inherited.
+    fds = (*checkout_lock_fds(root), *_handed_key_fd())
+    return subprocess.call(command, cwd=root, env=activation_environment(root),
+                           **({"pass_fds": fds} if fds else {}))
+
+
+def _handed_key_fd() -> tuple[int, ...]:
+    """The encrypted home's key a launch handed this bootstrap (``hermes_security.handoff``): it goes on,
+    unread, to the prepared interpreter, whose maintenance opens the home with it."""
+    import os
+
+    value = os.environ.get("HERMES_VAULT_KEY_FD", "")  # health: allow HX002 -- hermes_security.handoff's variable, read without importing it
+    return (int(value),) if value.isdigit() else ()
 
 
 if __name__ == "__main__":

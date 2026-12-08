@@ -16,7 +16,7 @@ import pytest
 
 from hermes_cli import anon_auth
 from hermes_cli.auth import _load_auth_store, resolve_provider
-from tests.hermes_cli.anon_portal import PORTAL, WELCOME, claimed_trial, install_portal, make_jwt as _jwt
+from tests.hermes_cli.anon_portal import PORTAL, WELCOME, claimed_trial, install_portal, make_jwt as _jwt, off_local_desktop
 
 
 @pytest.fixture
@@ -88,10 +88,9 @@ class TestIdentityLifecycle:
         with pytest.raises(anon_auth.AuthError):
             resolve_provider("auto")
 
-    def test_a_claimed_trial_carries_existing_entitlement_to_headless(self, portal, monkeypatch):
+    def test_a_claimed_trial_carries_inference_on_every_surface(self, portal, monkeypatch):
         claimed_trial(monkeypatch)
-        assert resolve_provider("auto") == "nous"
-        monkeypatch.setattr(anon_auth, "on_local_terminal_runtime", lambda: False)
+        off_local_desktop(monkeypatch)     # a CLI shell beside the desktop
         assert anon_auth.free_inference_active() is True
         assert resolve_provider("auto") == "nous"
 
@@ -148,8 +147,8 @@ class TestResolverIsUnchanged:
     def test_guest_is_last_resort_and_explicit_key_wins(self, portal, monkeypatch):
         claimed_trial(monkeypatch)
         assert resolve_provider("auto") == "nous"
-        monkeypatch.setenv("AI_GATEWAY_API_KEY", "sk-or-test")
-        assert resolve_provider("auto") == "ai-gateway"
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+        assert resolve_provider("auto") == "openrouter"
 
     def test_runtime_routes_to_welcome_host(self, portal, monkeypatch):
         claimed_trial(monkeypatch)
@@ -327,8 +326,8 @@ class TestBootstrapNeverCreates:
 
     def test_bootstrap_on_a_fresh_machine_mints_nothing(self, portal, monkeypatch):
         monkeypatch.setattr("agent.bedrock_adapter.has_aws_credentials", lambda *_a, **_kw: False)
-        from tests.hermes_cli.anon_portal import as_local_terminal_runtime
-        as_local_terminal_runtime(monkeypatch)              # the trial is claimable here; boot still never claims it
+        from tests.hermes_cli.anon_portal import as_local_desktop_backend
+        as_local_desktop_backend(monkeypatch)              # the trial is claimable here; boot still never claims it
         record = self._fresh().run_bootstrap(announce=False)
         assert record.has_identity is False and record.free_tier_account is False
         assert portal.calls == [], "boot never reaches the portal"
@@ -345,11 +344,11 @@ class TestBootstrapNeverCreates:
 
     def test_own_key_keeps_inference_and_a_connector_guest_stays_off_active_provider(self, portal, monkeypatch):
         anon_auth.ensure_portal_identity(explicit=True)
-        monkeypatch.setenv("AI_GATEWAY_API_KEY", "sk-or-own-key")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-own-key")
         record = self._fresh().run_bootstrap(announce=False)
         assert record.other_providers is True and record.has_identity is True
         assert record.free_tier_account is False, "a connector guest does not carry inference"
-        assert record.inference_provider == "ai-gateway"
+        assert record.inference_provider == "openrouter"
         assert _load_auth_store().get("active_provider") != "nous"
         assert portal.minted == 1
 
@@ -375,12 +374,44 @@ class TestIdentityOfRecordIsTheSharedStore:
         from hermes_cli.auth_nous import _write_shared_nous_state
         _write_shared_nous_state({"access_token": _jwt(client_id="hermes-cli", account_tier="free"),
                                   "refresh_token": "rt-sibling", "expires_at": "2030-01-01T00:00:00+00:00",
-                                  "auth_method": "oauth_device_code"})
+                                  "auth_method": "oauth_device_code"}, renewal=False)
         state = anon_auth.ensure_portal_identity(explicit=True)
         assert not anon_auth.is_guest_state(state)
         assert state["refresh_token"] == "rt-sibling"
         assert _load_auth_store()["providers"]["nous"]["refresh_token"] == "rt-sibling"
         assert _shared_store(tmp_path)["refresh_token"] == "rt-sibling", "the profile must never overwrite the shared account"
+
+    def test_shared_guest_never_replaces_a_profile_account(self, portal, tmp_path):
+        from hermes_cli.auth_nous import _write_shared_nous_state, persist_nous_credentials
+        persist_nous_credentials({"access_token": _jwt(client_id="hermes-cli", account_tier="free"),
+                                  "refresh_token": "rt-account", "expires_at": "2030-01-01T00:00:00+00:00",
+                                  "auth_method": "oauth_device_code"})
+        # A sibling's guest lands in the store afterwards (a mint, or this profile's own shared write
+        # having failed); the account's refreshes are then only kept beside it.
+        _write_shared_nous_state({"auth_method": anon_auth.ANON_AUTH_METHOD, "anon_token": "anon_sibling",
+                                  "account_tier": "anonymous"}, renewal=False)
+        before_minted = portal.minted
+        state = anon_auth.ensure_portal_identity(explicit=True)
+        assert not anon_auth.is_guest_state(state)
+        assert state["refresh_token"] == "rt-account"
+        assert _load_auth_store()["providers"]["nous"]["refresh_token"] == "rt-account"
+        assert portal.minted == before_minted, "must not mint over a profile account"
+
+    def test_shared_guest_never_replaces_an_account_awaiting_relogin(self, portal, tmp_path):
+        from hermes_cli.auth import _auth_store_lock, _save_auth_store
+        from hermes_cli.auth_nous import _write_shared_nous_state
+        _write_shared_nous_state({"auth_method": anon_auth.ANON_AUTH_METHOD, "anon_token": "anon_sibling",
+                                  "account_tier": "anonymous"}, renewal=False)
+        with _auth_store_lock():
+            store = _load_auth_store()
+            store.setdefault("providers", {})["nous"] = {
+                "auth_method": "oauth_device_code", "portal_base_url": PORTAL,
+                "last_auth_error": {"relogin_required": True, "code": "nous_refresh_failed", "provider": "nous"}}
+            _save_auth_store(store)
+        state = anon_auth.ensure_portal_identity(explicit=True)
+        assert state["auth_method"] == "oauth_device_code"
+        assert state["last_auth_error"]["relogin_required"] is True, "the re-login prompt must survive"
+        assert not anon_auth.is_guest_state(_load_auth_store()["providers"]["nous"])
 
     def test_mint_persists_before_any_exchange_and_first_use_exchanges_once(self, portal, monkeypatch):
         first = claimed_trial(monkeypatch)
@@ -396,7 +427,8 @@ class TestIdentityOfRecordIsTheSharedStore:
         anon_auth.ensure_portal_identity(explicit=True)
         from hermes_cli.auth_nous import _write_shared_nous_state
         _write_shared_nous_state({"access_token": _jwt(client_id="hermes-cli"), "refresh_token": "rt-sibling",
-                                  "expires_at": "2030-01-01T00:00:00+00:00", "auth_method": "oauth_device_code"})
+                                  "expires_at": "2030-01-01T00:00:00+00:00", "auth_method": "oauth_device_code"},
+                                 renewal=False)
         anon_auth.clear_dead_guest("test")
         assert "nous" not in _load_auth_store().get("providers", {})
         assert _shared_store(tmp_path)["refresh_token"] == "rt-sibling"

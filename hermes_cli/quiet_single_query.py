@@ -158,7 +158,7 @@ def run_reported_turn(argv: list, *, env: MutableMapping[str, str], report_path:
 @contextlib.contextmanager
 def bind_quiet_session_key(session_id: str):
     """Bind the approval/session key to *this* quiet session for the enclosing ``with`` block."""
-    from tools.approval_context import reset_current_session_key, set_current_session_key
+    from approval.context import reset_current_session_key, set_current_session_key
 
     token = set_current_session_key(session_id or "default")
     try:
@@ -170,7 +170,7 @@ def bind_quiet_session_key(session_id: str):
 def _diagnostic_only_wake_muted(events) -> bool:
     """True when every drained event is an automatic diagnostic AND the CLI policy suppresses them."""
     from agent.notification_presentation import diagnostic_process_event
-    from agent.warning_notifications import warning_notifications_enabled
+    from gateway.warning_notifications import warning_notifications_enabled
 
     if not events or not all(diagnostic_process_event(e) for e in events if isinstance(e, dict)):
         return False
@@ -184,7 +184,7 @@ def quiet_notify_linger_seconds() -> float:
     pass, so a stuck ``notify_on_complete`` child cannot stack round-after-round waits on top of the
     finalize re-wait (pre-fix worst case: 8 rounds x 600s + 600s).
     """
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     return ProcessRegistry._oneshot_completion_wait_seconds()
 
@@ -205,8 +205,8 @@ def continue_quiet_notify_completions(
     texts run, the loop stops (the finalize linger still covers it once, bounded, via the
     budget handshake below).
     """
-    from tools.process_registry import process_registry
-    from tools.async_delegation import claim_event_delivery, complete_event_delivery
+    from terminal_backends.process_registry import process_registry
+    from agent.subagents.background import claim_event_delivery, complete_event_delivery
 
     last: Any = None
     key = session_id or ""

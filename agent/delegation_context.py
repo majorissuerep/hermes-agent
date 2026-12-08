@@ -32,7 +32,7 @@ def delegated_child_context(session_id: str | None = None) -> Iterator[None]:
     construction calls ``set_current_session_id``)."""
     token = _DELEGATED_CHILD_CONTEXT.set(True)
     try:
-        from agent.session_context import scoped_current_session_id  # lazy: it calls is_delegated_child_context()
+        from gateway.session_context import scoped_current_session_id  # lazy: it calls is_delegated_child_context()
 
         with scoped_current_session_id(session_id):
             yield
@@ -133,6 +133,9 @@ def scrub_kanban_env(env: Mapping[str, str] | MutableMapping[str, str]) -> dict[
     onto its scratch root and unfence the real one).
     """
     cleaned = {k: v for k, v in env.items() if k not in KANBAN_ENV_KEYS}
+    # Only the gateway mints ``kanban`` sessions: a descendant ``hermes chat`` sending it is refused.
+    if cleaned.get("HERMES_SESSION_SOURCE") == "kanban":
+        del cleaned["HERMES_SESSION_SOURCE"]
     inherited = str(env.get(DELEGATED_CHILD_ENV_MARKER) or "")
     cleaned[DELEGATED_CHILD_ENV_MARKER] = inherited if inherited and inherited != "1" else _fenced_kanban_root()
     return cleaned

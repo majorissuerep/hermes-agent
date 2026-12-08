@@ -25,13 +25,16 @@ def hermes_home(tmp_path, monkeypatch):
         "2026-04-12 17:00:02 WARNING agent: high token usage\n"
     )
     (logs_dir / "errors.log").write_text(
-        "2026-04-12 17:00:05 ERROR agent.provider: connection lost\n"
+        "2026-04-12 17:00:05 ERROR gateway.run: connection lost\n"
     )
-    (logs_dir / "mcp-stderr.log").write_text(
-        "2026-04-12 17:00:10 INFO agent.provider: started\n"
+    (logs_dir / "gateway.log").write_text(
+        "2026-04-12 17:00:10 INFO gateway.run: started\n"
     )
-    (logs_dir / "update.log").write_text(
-        "2026-04-12 17:00:15 INFO hermes_cli.update: build complete\n"
+    (logs_dir / "gui.log").write_text(
+        "2026-04-12 17:00:12 INFO hermes_cli.web_server: dashboard request\n"
+    )
+    (logs_dir / "desktop.log").write_text(
+        "2026-04-12 17:00:15 INFO desktop: backend spawned\n"
     )
 
     return home
@@ -88,7 +91,7 @@ class TestCaptureLogSnapshot:
         from hermes_cli import debug
 
         monkeypatch.setattr(debug, "_resolve_log_path", lambda _name: log_path)
-        log_path.write_text("", encoding="utf-8")
+        log_path.write_text("")
 
         snap = debug._capture_log_snapshot("agent", tail_lines=10)
         assert snap.path == log_path
@@ -117,7 +120,12 @@ class TestCaptureLogSnapshot:
 
 
 class TestMissingLogNote:
-    """Native missing, present and empty logs remain distinguishable."""
+    """A missing log explains itself when the writer isn't this backend.
+
+    `hermes debug share` runs on the backend, so a desktop connected to a
+    remote/docker/SSH backend can never contribute desktop.log. Reporting a
+    bare absence sends triage after a client-side bug it cannot see.
+    """
 
     def test_backend_written_log_reports_plain_absence(self, hermes_home):
         from hermes_cli.debug import _capture_log_snapshot
@@ -128,33 +136,43 @@ class TestMissingLogNote:
         assert snap.full_text is None
         assert snap.tail_text == "(file not found)"
 
-
-    def test_present_update_log_is_captured_normally(self, hermes_home):
-        """A local backend still reads update.log — the note is only for a miss."""
+    def test_client_written_log_names_its_writer_and_path(self, hermes_home):
         from hermes_cli.debug import _capture_log_snapshot
 
-        snap = _capture_log_snapshot("update", tail_lines=10)
-        assert "build complete" in snap.tail_text
-        assert "file not found" not in snap.tail_text
+        (hermes_home / "logs" / "desktop.log").unlink()
 
-    def test_empty_update_log_is_empty_not_absent(self, hermes_home):
+        snap = _capture_log_snapshot("desktop", tail_lines=10)
+        assert snap.full_text is None
+        assert "not on this host" in snap.tail_text
+        # The reader needs the path to collect by hand on the client machine.
+        assert str(hermes_home / "logs" / "desktop.log") in snap.tail_text
+
+    def test_present_client_log_is_captured_normally(self, hermes_home):
+        """A local backend still reads desktop.log — the note is only for a miss."""
+        from hermes_cli.debug import _capture_log_snapshot
+
+        snap = _capture_log_snapshot("desktop", tail_lines=10)
+        assert "backend spawned" in snap.tail_text
+        assert "not on this host" not in snap.tail_text
+
+    def test_empty_client_log_is_empty_not_absent(self, hermes_home):
         """An empty file means the app ran and logged nothing — a different fact."""
         from hermes_cli.debug import _capture_log_snapshot
 
-        (hermes_home / "logs" / "update.log").write_text("", encoding="utf-8")
+        (hermes_home / "logs" / "desktop.log").write_text("")
 
-        snap = _capture_log_snapshot("update", tail_lines=10)
+        snap = _capture_log_snapshot("desktop", tail_lines=10)
         assert snap.tail_text == "(file empty)"
 
-    def test_report_carries_missing_update_note(self, hermes_home):
+    def test_report_carries_the_note_for_a_remote_backend(self, hermes_home):
         """The uploaded report — what people paste into support — must explain it."""
         from hermes_cli.debug import collect_debug_report
 
-        (hermes_home / "logs" / "update.log").unlink()
+        (hermes_home / "logs" / "desktop.log").unlink()
 
         report = collect_debug_report(log_lines=10, dump_text="dump\n")
-        assert "--- update.log" in report
-        assert "file not found" in report
+        assert "--- desktop.log" in report
+        assert "not on this host" in report
 
 
 
@@ -189,8 +207,8 @@ class TestCaptureLogSnapshotRedaction:
         (logs_dir / "agent.log").write_text(
             f"2026-04-12 17:00:00 INFO config: api_key={_REDACT_FIXTURE_TOKEN} loaded\n"
         )
-        (logs_dir / "errors.log").write_text("", encoding="utf-8")
-        (logs_dir / "mcp-stderr.log").write_text("", encoding="utf-8")
+        (logs_dir / "errors.log").write_text("")
+        (logs_dir / "gateway.log").write_text("")
         return home
 
     def test_default_redacts_tail_and_full_text(self, hermes_home_with_secret):
@@ -245,7 +263,7 @@ class TestCaptureLogSnapshotRedaction:
 
         log_path = hermes_home_with_secret / "logs" / "agent.log"
         log_path.write_text(
-            "2026-04-12 17:00:00 INFO agent.provider: "
+            "2026-04-12 17:00:00 INFO gateway.run: "
             "inbound message: platform=bluebubbles "
             "user=person@example.com chat=iMessage;-;person@example.com msg='hello'\n"
         )
@@ -319,54 +337,28 @@ class TestRunDebugShare:
 
 
 
-    def test_share_uploads_report_and_three_native_full_logs(self, hermes_home, capsys):
-        """Successful share uploads report + agent.log + mcp-stderr.log + update.log + update.log."""
+    def test_share_uploads_one_summary_paste(self, hermes_home, capsys):
+        """The public share is a single allowlisted summary paste; no full-log pastes (#46006)."""
         from hermes_cli.debug import run_debug_share
 
-        args = MagicMock()
-        args.lines = 50
-        args.expire = 7
-        args.local = False
-        args.nous = False
-
-        call_count = [0]
+        args = MagicMock(lines=50, expire=7, local=False, nous=False, no_redact=False)
         uploaded_content = []
-        def _mock_upload(content, expiry_days=7):
-            call_count[0] += 1
-            uploaded_content.append(content)
-            return f"https://paste.rs/paste{call_count[0]}"
 
-        with patch("hermes_cli.dump.run_dump") as mock_dump, \
-             patch("hermes_cli.debug.upload_to_pastebin",
-                    side_effect=_mock_upload):
-            mock_dump.side_effect = lambda a: print("--- hermes dump ---\nversion: test\n--- end dump ---")
+        def _mock_upload(content, expiry_days=7):
+            uploaded_content.append(content)
+            return f"https://paste.rs/paste{len(uploaded_content)}"
+
+        with patch("hermes_cli.debug.upload_to_pastebin", side_effect=_mock_upload):
             run_debug_share(args)
 
         out = capsys.readouterr().out
-        # Report plus the three native full-log sinks.
-        assert call_count[0] == 4
-        assert "paste.rs/paste1" in out  # Report
-        assert "paste.rs/paste2" in out  # agent.log
-        assert "paste.rs/paste3" in out  # mcp-stderr.log
-        assert "paste.rs/paste4" in out  # update.log
-        assert "Report" in out
-        assert "agent.log" in out
-        assert "mcp-stderr.log" in out
-        assert "update.log" in out
-        assert "update.log" in out
-
-        # Each log paste should start with the dump header
-        agent_paste = uploaded_content[1]
-        assert "--- hermes dump ---" in agent_paste
-        assert "--- full agent.log ---" in agent_paste
-        gateway_paste = uploaded_content[2]
-        assert "--- hermes dump ---" in gateway_paste
-        assert "--- full mcp-stderr.log ---" in gateway_paste
-        gui_paste = uploaded_content[3]
-        assert "--- hermes dump ---" in gui_paste
-        assert "--- full update.log ---" in gui_paste
-
-
+        assert len(uploaded_content) == 1
+        assert "paste.rs/paste1" in out and "Report" in out
+        assert "hermes debug share --nous" in out  # where full logs go instead
+        summary = uploaded_content[0]
+        assert "--- hermes debug summary ---" in summary
+        assert "session started" not in summary and "connection lost" not in summary
+        assert "gateway.run" in summary  # the ERROR's logger name is counted
 
 
 # ---------------------------------------------------------------------------
@@ -389,9 +381,9 @@ class TestRunDebugShareRedaction:
         (logs_dir / "agent.log").write_text(
             f"2026-04-12 17:00:00 INFO config: api_key={_REDACT_FIXTURE_TOKEN} loaded\n"
         )
-        (logs_dir / "errors.log").write_text("", encoding="utf-8")
-        (logs_dir / "mcp-stderr.log").write_text(
-            f"2026-04-12 17:00:01 INFO agent.provider: token {_REDACT_FIXTURE_TOKEN}\n"
+        (logs_dir / "errors.log").write_text("")
+        (logs_dir / "gateway.log").write_text(
+            f"2026-04-12 17:00:01 INFO gateway.run: token {_REDACT_FIXTURE_TOKEN}\n"
         )
         return home
 
@@ -419,8 +411,8 @@ class TestRunDebugShareRedaction:
              patch("hermes_cli.debug.upload_to_pastebin", side_effect=fake_upload):
             run_debug_share(args)
 
-        # At least the report plus one full log paste reached the upload path.
-        assert len(captured) >= 2
+        # Only the allowlisted summary reaches the public paste (#46006).
+        assert len(captured) == 1
         for content in captured:
             assert _REDACT_FIXTURE_TOKEN not in content, (
                 "raw token leaked into upload-bound content"
@@ -497,7 +489,7 @@ class TestRunDebugShareRedaction:
                    side_effect=lambda content, expiry_days=1: uploaded.append(content) or "https://paste.rs/x"):
             run_debug_share(args)  # what actually reaches the paste service
 
-        assert any("backup-model" in text for text in uploaded)  # the dump really reached the sink
+        assert any("fallback_providers" in text for text in uploaded)  # the summary reached the sink
         assert not [text for text in uploaded if secret in text]  # checked first: the sink alone catches a leak
 
         texts = [_capture_dump(redact=False),  # `hermes dump` stdout, as printed
@@ -557,68 +549,54 @@ class TestRunDebugShareRedaction:
             assert secret not in safe
             assert secret in raw
 
-    def test_default_share_includes_redaction_banner(
+    def test_public_paste_carries_the_summary_banner(
         self, hermes_home_with_secret, capsys
     ):
-        """Each upload-bound paste carries the visible redaction banner."""
+        """The public paste says what it is: an allowlisted summary, full logs via --nous."""
         from hermes_cli.debug import run_debug_share
 
-        args = MagicMock()
-        args.lines = 50
-        args.expire = 7
-        args.local = False
-        args.nous = False
-        args.no_redact = False
-
+        args = MagicMock(lines=50, expire=7, local=False, nous=False, no_redact=False)
         captured: list[str] = []
 
         def fake_upload(content, expiry_days=7):
             captured.append(content)
             return f"https://paste.rs/{len(captured)}"
 
-        with patch("hermes_cli.dump.run_dump"), \
-             patch("hermes_cli.debug._sweep_expired_pastes", return_value=(0, 0)), \
+        with patch("hermes_cli.debug._sweep_expired_pastes", return_value=(0, 0)), \
              patch("hermes_cli.debug.upload_to_pastebin", side_effect=fake_upload):
             run_debug_share(args)
 
-        for content in captured:
-            assert "redacted at upload time" in content, (
-                "redaction banner missing from upload-bound content"
-            )
+        assert len(captured) == 1
+        assert "PUBLIC SUMMARY" in captured[0] and "--nous" in captured[0]
 
-    def test_no_redact_flag_disables_redaction_and_banner(
-        self, hermes_home_with_secret, capsys
+    def test_no_redact_flag_disables_redaction_and_banner_in_the_private_bundle(
+        self, hermes_home_with_secret
     ):
-        """--no-redact preserves original log content and omits the banner."""
+        """--no-redact leaves the --nous/--local bundle raw and drops its banner; the default
+        bundle is redacted and bannered."""
+        from hermes_cli.debug import collect_share_bundle
+
+        with patch("hermes_cli.dump.run_dump"):
+            raw = collect_share_bundle(log_lines=50, redact=False)
+            safe = collect_share_bundle(log_lines=50, redact=True)
+
+        assert _REDACT_FIXTURE_TOKEN in raw["agent.log"]
+        assert not [c for c in raw.values() if "redacted at upload time" in c]
+        assert not [c for c in safe.values() if _REDACT_FIXTURE_TOKEN in c]
+        assert all("redacted at upload time" in c for c in safe.values())
+
+    def test_no_redact_flag_cannot_put_logs_on_the_public_paste(self, hermes_home_with_secret):
         from hermes_cli.debug import run_debug_share
 
-        args = MagicMock()
-        args.lines = 50
-        args.expire = 7
-        args.local = False
-        args.nous = False
-        args.no_redact = True
-
         captured: list[str] = []
-
-        def fake_upload(content, expiry_days=7):
-            captured.append(content)
-            return f"https://paste.rs/{len(captured)}"
-
-        with patch("hermes_cli.dump.run_dump"), \
-             patch("hermes_cli.debug._sweep_expired_pastes", return_value=(0, 0)), \
-             patch("hermes_cli.debug.upload_to_pastebin", side_effect=fake_upload):
+        args = MagicMock(lines=50, expire=7, local=False, nous=False, no_redact=True)
+        with patch("hermes_cli.debug._sweep_expired_pastes", return_value=(0, 0)), \
+             patch("hermes_cli.debug.upload_to_pastebin",
+                   side_effect=lambda c, expiry_days=7: captured.append(c) or "https://paste.rs/x"):
             run_debug_share(args)
 
-        # The agent.log paste should now contain the raw token.
-        assert any(_REDACT_FIXTURE_TOKEN in c for c in captured), (
-            "expected raw token in --no-redact upload"
-        )
-        # No banner anywhere when redaction is disabled.
-        for content in captured:
-            assert "redacted at upload time" not in content, (
-                "banner present with --no-redact"
-            )
+        assert len(captured) == 1
+        assert _REDACT_FIXTURE_TOKEN not in captured[0]
 
 
 # ---------------------------------------------------------------------------
@@ -690,7 +668,7 @@ class TestScheduleAutoDelete:
         pending_path = _pending_file()
         assert pending_path.exists()
 
-        entries = json.loads(pending_path.read_text(encoding="utf-8"))
+        entries = json.loads(pending_path.read_text())
         assert len(entries) == 2
         urls = {e["url"] for e in entries}
         assert urls == {"https://paste.rs/abc", "https://paste.rs/def"}
@@ -790,6 +768,34 @@ class TestSweepExpiredPastes:
         assert remaining == 1
         assert len(_load_pending()) == 1
 
+    def test_share_scheduled_during_sweep_deletes_is_kept(self, hermes_home):
+        """A paste scheduled while the sweep waits on network DELETEs must survive its save."""
+        import threading
+        import time
+
+        from hermes_cli.debug import _load_pending, _save_pending, _schedule_auto_delete, _sweep_expired_pastes
+
+        _save_pending([{"url": "https://paste.rs/old", "expire_at": time.time() - 100}])
+        in_delete = threading.Event()
+        share_done = threading.Event()
+
+        def blocking_delete(url):
+            in_delete.set()
+            assert share_done.wait(10)
+            return True
+
+        result = []
+        with patch("hermes_cli.debug.delete_paste", side_effect=blocking_delete):
+            sweeper = threading.Thread(target=lambda: result.append(_sweep_expired_pastes()))
+            sweeper.start()
+            assert in_delete.wait(10)
+            _schedule_auto_delete(["https://paste.rs/new"])
+            share_done.set()
+            sweeper.join(10)
+
+        assert result == [(1, 1)]
+        assert [e["url"] for e in _load_pending()] == ["https://paste.rs/new"]
+
 
 
 
@@ -835,26 +841,13 @@ class TestBuildDebugShare:
         joined = "\n".join(uploaded)
         assert secret not in joined, "secret leaked into upload payload"
 
-    def test_optional_log_failure_is_collected_not_raised(self, hermes_home):
+    def test_summary_upload_failure_raises_for_the_caller(self, hermes_home):
         from hermes_cli.debug import build_debug_share
 
-        count = [0]
-
-        def _upload(content, expiry_days=7):
-            count[0] += 1
-            # First call (the required Report) succeeds; a later one fails.
-            if count[0] == 2:
-                raise RuntimeError("paste service hiccup")
-            return f"https://paste.rs/p{count[0]}"
-
-        with patch("hermes_cli.dump.run_dump"), patch(
-            "hermes_cli.debug.upload_to_pastebin", side_effect=_upload
-        ), patch("hermes_cli.debug._schedule_auto_delete"):
-            result = build_debug_share(log_lines=50, redact=True)
-
-        assert "Report" in result.urls
-        assert len(result.failures) == 1
-        assert "paste service hiccup" in result.failures[0]
+        with patch("hermes_cli.debug.upload_to_pastebin", side_effect=RuntimeError("down")), \
+                patch("hermes_cli.debug._schedule_auto_delete"), \
+                pytest.raises(RuntimeError):
+            build_debug_share(log_lines=50, redact=True)
 
 
 # ---------------------------------------------------------------------------
@@ -880,44 +873,6 @@ class TestCollectShareBundle:
         # With redaction it must be scrubbed everywhere.
         assert secret not in "\n".join(redacted.values())
 
-    def test_redaction_scrubs_dump_and_logged_url_credentials(self, hermes_home):
-        from hermes_cli.debug import collect_share_bundle
-
-        fallback_key = "fixture-fallback-key"
-        fallback_token = "fallback-url-token-0123456789"
-        aws_signature = "aws-signature-secret-0123456789"
-        alias_signature = "fixture-alias-signature"
-        log_token = "log-url-token-0123456789"
-        log_password = "proxy-password-0123456789"
-        (hermes_home / "config.yaml").write_text(
-            "fallback_providers:\n"
-            "  - provider: custom\n"
-            "    model: backup-model\n"
-            f'    base_url: "https://backup.example/v1?token={fallback_token}'
-            f'&X-Amz-Signature={aws_signature}&%78_amz_signature={alias_signature}"\n'
-            f"    api_key: {fallback_key}\n",
-            encoding="utf-8",
-        )
-        (hermes_home / "logs" / "agent.log").write_text(
-            "2026-09-29 01:00:00 INFO agent: fetch "
-            f"https://files.example.com/export.csv?token={log_token}&page=2\n"
-            f"2026-09-29 01:00:01 INFO agent: proxy "
-            f"http://alice:{log_password}@proxy.example:8080\n",
-            encoding="utf-8",
-        )
-
-        bundle = collect_share_bundle(log_lines=20, redact=True)
-        content = "\n".join(bundle.values())
-
-        assert "backup-model" in content
-        assert all(secret not in content for secret in (
-            fallback_key, fallback_token, aws_signature, alias_signature, log_token, log_password,
-        ))
-        assert "?token=***" in content
-        assert "%78_amz_signature=***" in content
-        assert "proxy.example:8080" in content
-        assert "alice" not in content
-
     def test_redaction_masks_url_credentials(self, hermes_home):
         """Log-time redaction leaves ``?token=`` and ``user:pass@`` in URLs for tool flows;
         the upload must not carry them."""
@@ -939,6 +894,26 @@ class TestCollectShareBundle:
         # complete userinfo field while preserving the host and port.
         assert "export.csv?token=***&page=2" in bundle
         assert "***:***@10.0.0.5:3128" in bundle
+
+    def test_redaction_masks_credentials_pasted_into_a_chat(self, hermes_home):
+        """#64351: the gateway logs an inbound preview; a pasted OAuth client secret or access
+        token has no secret-named key beside it once the preview cuts the JSON."""
+        from hermes_cli.debug import collect_share_bundle
+
+        client_secret = "GOCSPX-" + "k1fQ7zP2mX9vLk4nRt8wYb1cDf6"
+        access_token = "ya29." + "a0AfH6SMBq7zP2mX9vLk4nRt8wYb1cDf6gHj3sA0"
+        (hermes_home / "logs" / "gateway.log").write_text(
+            "2026-07-14 11:00:00 INFO gateway.run: inbound message: platform=telegram user=u chat=1 "
+            f"msg='client_secret\":\"{client_secret}\",\"redirect_uris\":[' reply_to_id=None\n"
+            "2026-07-14 11:00:01 INFO gateway.run: inbound message: platform=telegram user=u chat=1 "
+            f"msg='my token is {access_token}' reply_to_id=None\n"
+        )
+        with patch("hermes_cli.dump.run_dump"):
+            bundle = "\n".join(collect_share_bundle(log_lines=50, redact=True).values())
+
+        assert "inbound message: platform=telegram" in bundle
+        assert client_secret not in bundle
+        assert access_token not in bundle
 
 
 
@@ -1058,17 +1033,60 @@ class TestDebugSlashCommand:
             self._handler()(cmd_original)
         return captured
 
-    def test_bare_debug_defaults_to_paste(self):
-        c = self._captured("/debug")
+    @pytest.mark.parametrize("cmd", ["/debug", "/debug nous", "/debug NOUS please",
+                                     "/debug do not upload", "/debug nous no upload"])
+    def test_without_upload_word_prints_notice_and_uploads_nothing(self, cmd, capsys):
+        """The privacy notice must precede any upload: no ``upload`` word, no network (#94876)."""
+        with patch("hermes_cli.debug.upload_to_pastebin") as paste, \
+             patch("hermes_cli.diagnostics_upload.share_to_nous") as nous, \
+             patch("hermes_cli.debug.collect_share_bundle") as collect:
+            self._handler()(cmd)
+        paste.assert_not_called()
+        nous.assert_not_called()
+        collect.assert_not_called()
+        out = capsys.readouterr().out
+        assert "⚠️" in out and "upload" in out
+
+    def test_debug_upload_is_the_consent(self):
+        c = self._captured("/debug upload")
         assert c["nous"] is False and c["local"] is False
-        # The slash command IS the consent action → skip the [y/N] prompt
+        # The explicit `upload` word IS the consent → skip the [y/N] prompt
         # (input() would hang inside prompt_toolkit's event loop).
         assert c["yes"] is True
 
+    def test_debug_upload_dpaste_fallback_matches_one_day_consent(self, capsys):
+        """A classic slash upload must not outlive the 1-day fallback disclosed before consent."""
+        from hermes_cli.debug import run_debug_slash
+
+        expiry_days = []
+
+        def _fake_dpaste(_content, expiry_days=1):
+            requested_days.append(expiry_days)
+            return "https://dpaste.com/TEST"
+
+        requested_days = expiry_days
+        with patch("hermes_cli.debug._best_effort_sweep_expired_pastes"), \
+             patch("hermes_cli.debug.collect_share_bundle",
+                   return_value={"report": "redacted summary"}), \
+             patch("hermes_cli.debug._upload_paste_rs",
+                   side_effect=OSError("paste.rs offline")), \
+             patch("hermes_cli.debug._upload_dpaste_com",
+                   side_effect=_fake_dpaste), \
+             patch("hermes_cli.debug._schedule_auto_delete"):
+            run_debug_slash("/debug upload")
+
+        output = capsys.readouterr().out
+        assert "default: 1 day" in output
+        assert expiry_days == [1]
+        assert "stay public for 1 day(s)" in output
 
     def test_word_parsing_is_case_insensitive(self):
-        c = self._captured("/debug NOUS")
-        assert c["nous"] is True
+        c = self._captured("/debug NOUS Upload")
+        assert c["nous"] is True and c["yes"] is True
+
+    def test_local_needs_no_upload_word(self):
+        c = self._captured("/debug local")
+        assert c["local"] is True and c["nous"] is False
 
 
 
@@ -1123,3 +1141,4 @@ class TestShareConsentGate:
 
         mock_upload.assert_not_called()
         assert "Aborted" not in capsys.readouterr().out
+

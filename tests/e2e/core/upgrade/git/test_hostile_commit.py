@@ -20,8 +20,6 @@ real git failure, and then judges the next real launch from the files the update
   code itself) aside and died before its replacement landed. The next launch must still restore.
 * ``syntax_error_target``: a release whose startup module does not compile is refused BEFORE
   HEAD moves (no fast-forward in the reflog), not merely rolled back afterwards.
-* ``origin_only_update``: an existing upstream remote must not silently replace the fork's release;
-  the origin update still completes its entire tail.
 * ``kill_mid_zip_swap_over_leftover_backup``: the only copy of an entry is a leftover
   ``*.hermes-update-old`` the swap heals before swapping; a kill mid-swap must never delete both.
 * ``kill_during_branch_switch_without_local_branch``: the parked checkout has no local ``main``
@@ -112,7 +110,7 @@ def _launch(sb, marker: str) -> subprocess.CompletedProcess:
 
 
 def _update(sb) -> subprocess.CompletedProcess:
-    return P.run_env(sb, [*_RETRY_PREFIX, sb.hermes, "update", "--yes", "--branch", "main"],
+    return P.run_env(sb, [*_RETRY_PREFIX, sb.hermes, "update", "--yes", "--branch", "main", "--no-gateway-restart"],
                      sb.env, timeout=P.UPDATE_TIMEOUT)
 
 
@@ -269,36 +267,6 @@ def test_kill_mid_zip_swap_with_hermes_cli_moved_aside_reaches_recovery(world):
     assert not _artifacts(sb) and _head(sb) == pre and not _tracked_dirty(sb), (
         f"left {_artifacts(sb)[:5]} / tracked changes {_tracked_dirty(sb)!r}\n" + I.describe(launch))
     P.ok(_update(sb), "the update after the restored swap failed")
-
-
-def test_origin_only_update_does_not_adopt_existing_upstream(world):
-    """An operator's existing upstream remote is not authorization to adopt its commits."""
-    sb, root = world["sb"], world["root"]
-    first = _release(world, {"zzz_e2e_fork/mod.py": "V = 1\n"})
-    P.ok(_update(sb), "harness: plain update to the first release failed")
-    assert _head(sb) == first and _stamp_commit(sb) == first
-    moved = _release(world, {"e2e_fork_origin.py": "B = 1\n"})
-    upstream = root / "upstream.git"
-    I.git("clone", "-q", "--bare", "--shared", str(world["origin"]), str(upstream), cwd=root)
-    up = I.publish_commit(upstream, root, "upstream: touches the locked dir", {"zzz_e2e_fork/mod.py": "V = 2\n"})
-    I.git("remote", "add", "upstream", str(upstream), cwd=sb.checkout)
-    flag = sb.checkout / ".git" / "e2e-upstream-touched"
-    _hostile_git(world, 'case " $* " in *" remote get-url origin "*) echo https://github.com/e2e-fork/hermes-agent.git; '
-                        'exit 0;; esac\n'
-                        f'case " $* " in *" fetch upstream "*|*" merge --ff-only "*"{up} "*) '
-                        f'touch "{flag}"; exit 97;; esac')
-    try:
-        updated = _update(sb)
-    finally:
-        _hostile_git(world, "")
-    P.ok(updated, "origin-only update failed")
-    assert not flag.exists(), I.describe(updated)
-    assert _head(sb) == moved and not _tracked_dirty(sb), I.describe(updated)
-    assert (sb.checkout / "zzz_e2e_fork/mod.py").read_text() == "V = 1\n"
-    launch = _launch(sb, "first launch after an origin-only update")
-    P.ok(launch, "origin-only release could not launch")
-    assert _stamp_commit(sb) == moved and not P.pending_marker(sb).exists(), (
-        "the origin update did not finish its tail\n" + P.diagnostics(sb, updated, launch))
 
 
 def test_kill_mid_zip_swap_over_leftover_backup_keeps_the_entry(world):

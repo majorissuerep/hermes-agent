@@ -160,12 +160,12 @@ def _run_turn(monkeypatch, *, projected, iterations):
         "agent.process_bootstrap.OpenAI",
         lambda **_kw: _FakeAgentProviderClient(projected, iterations),
     )
-    monkeypatch.setattr("model_tools.get_tool_definitions", lambda *a, **k: [])
+    monkeypatch.setattr("tools.schemas.get_tool_definitions", lambda *a, **k: [])
 
     agent = AIAgent(
         model="test-model",
         api_key="test-key",
-        base_url="http://127.0.0.1:1/v1",
+        base_url="http://localhost:8080/v1",
         platform="cli",
         max_iterations=3,
         quiet_mode=True,

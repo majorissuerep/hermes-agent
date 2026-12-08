@@ -37,8 +37,7 @@ def _now_ms() -> int:
 class StreamJsonEmitter:
     """Agent-callback sink that writes JSONL events to stdout and flushes each line."""
 
-    def __init__(self, model: str = "", session_id: str = "", output=None):
-        self._output = output if output is not None else sys.stdout
+    def __init__(self, model: str = "", session_id: str = ""):
         self._session_id = session_id
         self._start = time.time()
         self._tool_started: dict[str, float] = {}
@@ -97,13 +96,16 @@ class StreamJsonEmitter:
                    "duration_ms": int((time.time() - self._start) * 1000)}
         if data.get("error"):
             payload["error"] = str(data["error"])
+        if data.get("replay_gap"):
+            # The viewer fell behind and re-attached: ``text`` events stopped there; ``text`` is the whole reply.
+            payload["replay_gap"] = True
         self._emit(payload)
         print(f"\nsession_id: {session_id or self._session_id}", file=sys.stderr)  # same stderr contract as -Q
         return exit_code
 
     def _emit(self, obj: dict) -> None:
         try:
-            self._output.write(json.dumps({**obj, "timestamp": _now_ms()}, ensure_ascii=False) + "\n")
-            self._output.flush()
+            sys.stdout.write(json.dumps({**obj, "timestamp": _now_ms()}, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
         except (BrokenPipeError, OSError):
             pass  # consumer closed the pipe — nothing left to report to

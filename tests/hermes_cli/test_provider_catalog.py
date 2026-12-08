@@ -19,7 +19,7 @@ def test_profileless_providers_still_present():
     profile to include a provider.
     """
     by = provider_catalog_by_slug()
-    for slug in ("openai-api", "xai-oauth"):
+    for slug in ("openai-api", "tencent-tokenplan", "xai-oauth"):
         assert slug in by, f"{slug} dropped from catalog (profile-less provider)"
         assert by[slug].label, f"{slug} has empty label despite canonical fallback"
         assert by[slug].description, f"{slug} has empty description despite fallback"

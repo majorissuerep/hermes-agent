@@ -8,6 +8,7 @@ gateway, sessions, …) is built by ``hermes_cli/subcommands/<group>.py`` and wi
 import argparse
 import difflib
 import re
+import sys
 from functools import lru_cache
 
 # `--profile` / `-p` is consumed by ``main._apply_profile_override`` before argparse runs
@@ -21,8 +22,7 @@ PRE_ARGPARSE_INHERITED_FLAGS: list[tuple[str, bool]] = [("--profile", True), ("-
 # snapshot lacks AND derivation regresses.
 _VALUE_FLAGS_FALLBACK: frozenset[str] = frozenset({
     "-z", "--oneshot", "-m", "--model", "--provider", "--reasoning", "-t", "--toolsets",
-    "--max-turns", "--run-budget", "--base-url", "--api-key",
-    "-r", "--resume", "-s", "--skills", "--usage-file", "--in",
+    "-r", "--resume", "-s", "--skills", "--usage-file", "--in", "--cpu-profile",
 })
 _OPTIONAL_VALUE_FLAGS_FALLBACK: frozenset[str] = frozenset({"-c", "--continue"})
 
@@ -92,7 +92,8 @@ _EPILOGUE = """
 Examples:
     hermes                        Start interactive chat
     hermes chat -q "Hello"        Single query mode
-    hermes --tui                  Launch the terminal UI (the default)
+    hermes --tui                  Launch the modern TUI (or set display.interface: tui)
+    hermes --cli                  Force the classic REPL (overrides display.interface: tui)
     hermes -c                     Resume the most recent session
     hermes -c "my project"        Resume a session by name (latest in lineage)
     hermes --resume <session_id>  Resume a specific session by ID
@@ -110,11 +111,17 @@ Examples:
     hermes fallback [list]        Show fallback provider chain
     hermes fallback add           Add a fallback provider (same picker as `hermes model`)
     hermes fallback remove        Remove a fallback provider from the chain
+    hermes fallback check [--live]  Check each fallback entry can be used (exit 1 if not)
     hermes config                 View configuration
     hermes config edit            Edit config in $EDITOR
     hermes config set model gpt-4 Set a config value
+    hermes gateway                Run messaging gateway
+    hermes gateway install        Install gateway background service
+    hermes gateway start          Start the installed gateway service
+    hermes gateway stop           Stop the gateway service
+    hermes gateway status         Show gateway status
     hermes -p <profile> <cmd>     Run any command against a named profile's
-                                  home (also --profile) — e.g. hermes -p coder sessions list
+                                  home (also --profile) — e.g. hermes -p coder gateway stop
     hermes -s hermes-agent-dev,github-auth
     hermes -w                     Start in isolated git worktree
     hermes sessions list          List past sessions
@@ -124,41 +131,21 @@ Examples:
     hermes logs -f                Follow agent.log in real time
     hermes logs errors            View errors.log
     hermes logs --since 1h        Lines from the last hour
+    hermes debug share             Upload debug report for support
     hermes console                Open the safe Hermes command console
     hermes update                 Update to latest version
+    hermes dashboard              Start web UI dashboard (port 9119)
+    hermes dashboard --stop       Stop running dashboard processes
+    hermes dashboard --status     List running dashboard processes
 
 For more help on a command:
     hermes <command> --help
 """
 
 
-def _add_run_budget_flags(parser, *, default=None) -> None:
-    """The native finite entrypoints share explicit turn and wall-clock ceilings."""
-    add = parser.add_argument
-    add("--max-turns", type=int, default=default, metavar="N",
-        help="Maximum tool-calling iterations per conversation turn (default: 500, or agent.max_turns in config)")
-    add("--run-budget", type=float, default=default, metavar="SECONDS", dest="run_budget", help=(
-        "Optional wall-clock budget in seconds for each conversation run. "
-        "At 80%% elapsed the agent gets a one-time wrap-up notice, and "
-        "implicit provider stale timeouts are capped to the remaining "
-        "budget so one hung call can't consume the run. Unset = off. "
-        "Also configurable as agent.run_budget_seconds in config.yaml. "
-        "Intended for one-shot/eval invocations with a hard ceiling."))
-
-
-def _add_endpoint_flags(parser, *, default=None) -> None:
-    """Finite entry forms share explicit, invocation-only endpoint authority."""
-    parser.add_argument("--base-url", dest="base_url", default=default, metavar="URL",
-        help="OpenAI-compatible endpoint for --provider custom (e.g. http://127.0.0.1:8000/v1).")
-    parser.add_argument("--api-key", dest="api_key", default=default, metavar="KEY",
-        help="API key for this launch only; not persisted.")
-
-
 def _add_top_level_flags(parser: argparse.ArgumentParser) -> None:
     """Top-level (pre-subcommand) flags; ``-m/--provider`` pair with ``-z`` without ``chat``."""
     add, inherited = parser.add_argument, _inherited_flag
-    _add_run_budget_flags(parser)
-    _add_endpoint_flags(parser)
     add("--version", "-V", action="store_true", help="Show version and exit")
     add("-z", "--oneshot", metavar="PROMPT", default=None, help=(
         "One-shot mode: send a single prompt and print ONLY the final "
@@ -171,13 +158,17 @@ def _add_top_level_flags(parser: argparse.ArgumentParser) -> None:
         "(estimated cost, token counts, model, api_calls) to PATH. "
         "The report is written even when the run fails, so pipelines "
         "can always account for spend. No effect outside -z/--oneshot."))
+    add("--cpu-profile", metavar="PATH", default=None, help=(
+        "Profile this process with cProfile and write PATH (pstats) plus PATH.txt (top functions) "
+        "on exit. A relative PATH goes under the profile's logs/profiles/. Adds overhead for as "
+        "long as the process runs; under --tui it profiles the launcher, not the agent backend."))
     # --model / --provider are accepted at the top level so they can pair with -z without the
     # `chat` subcommand; if neither -z nor a subcommand consumes them, they fall through as None.
     inherited(parser, "-m", "--model", default=None, help=(
         "Model override for this invocation (e.g. anthropic/claude-sonnet-4.6). "
         "Applies to -z/--oneshot and --tui. Also settable via HERMES_INFERENCE_MODEL env var."))
     inherited(parser, "--provider", default=None, help=(
-        "Provider override for this invocation (e.g. litellm, anthropic). "
+        "Provider override for this invocation (e.g. openrouter, anthropic). "
         "Applies to -z/--oneshot and --tui. The persistent provider lives in config.yaml "
         "under model.provider — use `hermes setup` or edit the file to change it."))
     inherited(parser, "--reasoning", default=None, metavar="LEVEL", help=(
@@ -221,9 +212,11 @@ def _add_top_level_flags(parser: argparse.ArgumentParser) -> None:
     inherited(parser, "--safe-mode", action="store_true", default=False,
               help="Troubleshooting mode: disable ALL customizations — user config, AGENTS.md/memory injection, plugins, and MCP servers (implies --ignore-user-config and --ignore-rules)")
     inherited(parser, "--tui", action="store_true", default=False,
-              help="Launch the terminal UI (the default)")
+              help="Launch the modern TUI instead of the classic REPL")
     inherited(parser, "--native", "--tui-native", dest="tui_native", action="store_true", default=False,
               help="With --tui: use native terminal scrollback and disable mouse tracking")
+    inherited(parser, "--cli", action="store_true", default=False,
+              help="Force the classic prompt_toolkit REPL (overrides display.interface=tui)")
     inherited(parser, "--dev", dest="tui_dev", action="store_true", default=False,
               help="With --tui: run TypeScript sources via tsx (skip dist build)")
 
@@ -253,8 +246,7 @@ def _build_chat_parser(subparsers) -> argparse.ArgumentParser:
         "interpreted, so quotes, $(...), and backticks are preserved "
         "verbatim. Mutually exclusive with -q."))
     # Distinct dest: the top-level `-z/--oneshot PROMPT` is value-taking and its dispatch sites do
-    # `if args.oneshot: _run_and_exit_oneshot(args.oneshot)` — a shared boolean dest would be
-    # passed as the prompt.
+    # read `args.oneshot` as the prompt — a shared boolean dest would be passed as the prompt.
     add("--oneshot", dest="oneshot_exit", action="store_true", default=False, help=(
         "With -q/--query-file: answer the query and exit (legacy "
         "single-query behavior) instead of seeding an interactive "
@@ -273,7 +265,12 @@ def _build_chat_parser(subparsers) -> argparse.ArgumentParser:
     # too; runtime resolution (resolve_runtime_provider) validates, same as the top-level flag.
     inherited(chat_parser, "--provider", default=SUPPRESS,
               help="Inference provider (default: auto). Built-in or a user-defined name from `providers:` in config.yaml.")
-    _add_endpoint_flags(chat_parser, default=SUPPRESS)
+    # Explicit endpoint launches (custom provider, --safe-mode isolation) are frozen into the
+    # session policy by the gateway; the key lives only in the authority's memory, never on disk.
+    add("--base-url", dest="base_url", default=SUPPRESS, metavar="URL",
+        help="OpenAI-compatible endpoint for --provider custom (e.g. http://127.0.0.1:8000/v1).")
+    add("--api-key", dest="api_key", default=SUPPRESS, metavar="KEY",
+        help="API key for this launch only; not persisted.")
     add("-v", "--verbose", action="store_true", default=SUPPRESS, help="Verbose output")
     add("-Q", "--quiet", action="store_true",
         help="Quiet mode for programmatic use: suppress banner, spinner, and tool previews. Only output the final response and session info.")
@@ -303,7 +300,15 @@ def _build_chat_parser(subparsers) -> argparse.ArgumentParser:
         "hooks_auto_accept: in config.yaml)."))
     inherited(chat_parser, "--checkpoints", action="store_true", default=SUPPRESS,
               help="Enable filesystem checkpoints before destructive file operations (use /rollback to restore)")
-    _add_run_budget_flags(chat_parser, default=SUPPRESS)
+    add("--max-turns", type=int, default=None, metavar="N",
+        help="Maximum tool-calling iterations per conversation turn (default: unlimited, or agent.max_turns in config)")
+    add("--run-budget", type=float, default=None, metavar="SECONDS", dest="run_budget", help=(
+        "Optional wall-clock budget in seconds for each conversation run. "
+        "At 80%% elapsed the agent gets a one-time wrap-up notice, and "
+        "implicit provider stale timeouts are capped to the remaining "
+        "budget so one hung call can't consume the run. Unset = off. "
+        "Also configurable as agent.run_budget_seconds in config.yaml. "
+        "Intended for one-shot/eval invocations with a hard ceiling."))
     inherited(chat_parser, "--yolo", action="store_true", default=SUPPRESS,
               help="Bypass all dangerous command approval prompts (use at your own risk)")
     inherited(chat_parser, "--pass-session-id", action="store_true", default=SUPPRESS,
@@ -317,9 +322,11 @@ def _build_chat_parser(subparsers) -> argparse.ArgumentParser:
     add("--source", default=None,
         help="Session source tag for filtering (default: cli). Use 'tool' for third-party integrations that should not appear in user session lists.")
     inherited(chat_parser, "--tui", action="store_true", default=SUPPRESS,
-              help="Launch the terminal UI (the default)")
+              help="Launch the modern TUI instead of the classic REPL")
     inherited(chat_parser, "--native", "--tui-native", dest="tui_native", action="store_true", default=SUPPRESS,
               help="Use native terminal scrollback and disable mouse tracking")
+    inherited(chat_parser, "--cli", action="store_true", default=SUPPRESS,
+              help="Force the classic prompt_toolkit REPL (overrides display.interface=tui)")
     inherited(chat_parser, "--dev", dest="tui_dev", action="store_true", default=SUPPRESS,
               help="With --tui: run TypeScript sources via tsx (skip dist build)")
     return chat_parser
@@ -341,7 +348,7 @@ def _plugin_command_install_hint(prog: str, value: str):
 
 
 def _moved_command_hint(prog: str, value: str) -> str:
-    """``hermes auth spotify`` / ``hermes spotify`` after Spotify left core: where the command went."""
+    """Where a command that left core went (``hermes auth spotify``, ``hermes mcp serve``, ...)."""
     from hermes_cli.left_core_migration import moved_command_hint
     return moved_command_hint(prog, value)
 
@@ -390,3 +397,130 @@ def build_top_level_parser():
     # every subcommand name; ``hermes --help`` still lists each command with its help row.
     subparsers = parser.add_subparsers(dest="command", help="Command to run", metavar="<command>")
     return parser, subparsers, _build_chat_parser(subparsers)
+
+
+def _inside_mcp_add_args(argv: list, index: int) -> bool:
+    """True once argv reaches `hermes mcp add ... --args <command argv>`.
+
+    ``mcp add --args`` is command-argv passthrough. Flags after that point
+    belong to the child MCP command (for example Docker MCP Toolkit's
+    ``--profile``), not to Hermes' own profile selector.
+    """
+    try:
+        mcp_index = argv.index("mcp", 0, index)
+        argv.index("add", mcp_index + 1, index)
+    except ValueError:
+        return False
+    return True
+
+
+def _looks_like_hermes_invocation() -> bool:
+    """False when ``sys.argv`` belongs to a test runner rather than a ``hermes`` run.
+
+    pytest's own ``-p no:xdist`` reaches ``scan_profile_flag`` through ``sys.argv`` at import
+    time; it must stay a silent skip, while a real ``hermes -p 'Work Bot'`` must fail loudly.
+    """
+    return "pytest" not in (sys.argv[0] or "")
+
+
+def _exit_invalid_profile_name(value: str) -> None:
+    from hermes_cli.profiles import _invalid_profile_name_error
+
+    print(f"Error: {_invalid_profile_name_error(value)}", file=sys.stderr)
+    print("Run `hermes profile list` to see your profiles.", file=sys.stderr)
+    sys.exit(2)
+
+
+def _looks_like_option_value(value: str) -> bool:
+    """A ``-p`` value that clearly belongs to some other tool (pytest's ``-p no:xdist``, a
+    third-party ``-p --flag``), never a mistyped profile name."""
+    return value.startswith("-") or ":" in value
+
+
+def scan_profile_flag(argv: list) -> tuple:
+    """Find -p/--profile/--profile= in argv -> (name, tokens_consumed, index).
+
+    Historically the flag worked even after the subcommand (`hermes chat -p
+    coder`), so scan broadly; stop at ``--`` and at the `mcp add --args`
+    passthrough region. The value is normalised (strip + casefold, matching
+    ``profiles.normalize_profile_name``) before validation so ``-p Work`` selects
+    ``work``. A value that cannot be a profile name is rejected so
+    resolve_profile_env never sys.exits on it; the rejection is explained (exit 2)
+    only when the flag comes BEFORE the first subcommand token under a real
+    ``hermes`` run — after a subcommand, ``-p`` may belong to that subcommand or a
+    plugin (`hermes kanban ... -p 8080`), and option-looking values (``no:xdist``,
+    ``--flag``) are always a silent skip.
+    """
+    from hermes_constants import PROFILE_ID_RE
+
+    value_flags, optional_value_flags = top_level_value_flag_sets()
+    i = 0
+    saw_subcommand = False
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--" or (arg == "--args" and _inside_mcp_add_args(argv, i)):
+            break
+        if arg in {"--profile", "-p"} and i + 1 < len(argv):
+            raw = argv[i + 1]
+            value = raw.strip().casefold()
+            if PROFILE_ID_RE.match(value):
+                return value, 2, i
+            if not saw_subcommand and not _looks_like_option_value(raw) and _looks_like_hermes_invocation():
+                _exit_invalid_profile_name(raw)
+            break
+        if arg.startswith("--profile="):
+            return arg.split("=", 1)[1].strip().casefold(), 1, i
+        takes_value = "=" not in arg and i + 1 < len(argv) and (
+            arg in value_flags
+            or (arg in optional_value_flags and not argv[i + 1].startswith("-"))
+        )
+        if not takes_value and not arg.startswith("-"):
+            saw_subcommand = True
+        i += 2 if takes_value else 1
+    return None, 0, None
+
+
+def scan_profile_flag_quietly(argv: list) -> tuple | None:
+    """``scan_profile_flag`` for callers that only inspect a command line (the container boot
+    reconciler): None where the CLI would reject the ``-p`` value and exit, never printing or exiting."""
+    import contextlib
+    import io
+
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return scan_profile_flag(argv)
+    except SystemExit:
+        return None
+
+
+def gateway_run_no_supervise(argv) -> bool:
+    """True when the CLI would parse ``argv`` (no program name) as ``gateway run --no-supervise``.
+
+    The one decision for "this command is a foreground, unsupervised gateway run", shared by the
+    early profile pre-parse (``main._s6_supervised_gateway_run``) and the container boot
+    reconciler so both agree: the real parsers decide, so accepted abbreviations
+    (``--no-supervis``) and flag placement count exactly as they do when the command runs.
+    """
+    import contextlib
+    import io
+
+    from hermes_cli.subcommands.gateway import build_gateway_parser
+
+    args = list(argv)
+    scanned = scan_profile_flag_quietly(args)
+    if scanned is None:  # the CLI rejects this -p value and runs nothing
+        return False
+    _, consumed, index = scanned
+    if index is not None:  # stripped before argparse, as main._apply_profile_override does
+        args = args[:index] + args[index + consumed:]
+
+    parser, subparsers, _ = build_top_level_parser()
+    build_gateway_parser(subparsers, cmd_gateway=None, cmd_proxy=None, cmd_gateway_enroll=None)
+    sink = io.StringIO()
+    try:  # an invalid command (or --help) exits without running a gateway
+        with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+            parsed = parser.parse_args(args)
+    except SystemExit:
+        return False
+    return (parsed.command == "gateway" and getattr(parsed, "gateway_command", None) == "run"
+            and bool(getattr(parsed, "no_supervise", False)))

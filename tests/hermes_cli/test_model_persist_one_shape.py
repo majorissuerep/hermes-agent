@@ -58,19 +58,25 @@ def _via_cli(home):
     mixin._commit_model_switch(stub, _RESULT, persist_global=True)
 
 
+def _via_gateway(home):
+    from gateway.slash_commands_model import _persist_model_switch_to_config
+    asyncio.run(_persist_model_switch_to_config(_RESULT, home / "config.yaml"))
 
 
 def _via_tui(home):
-    from tui_runtime import server
+    from tui_gateway import server
     session = {"agent": None}
     server._apply_model_switch(
         "sid", session, "claude-haiku --provider anthropic --global", confirm_expensive_model=True)
 
 
+def _via_dashboard(home):
+    from hermes_cli.web_server_config import _apply_model_assignment_sync
+    _apply_model_assignment_sync("main", "anthropic", "claude-haiku", "", "")
 
 
-@pytest.mark.parametrize("surface", [_via_cli, _via_tui],
-                         ids=["internal-dispatch", "tui"])
+@pytest.mark.parametrize("surface", [_via_cli, _via_gateway, _via_tui, _via_dashboard],
+                         ids=["cli", "gateway", "tui", "dashboard"])
 def test_every_persist_surface_writes_the_same_model_block(seeded_home, monkeypatch, surface):
     monkeypatch.setattr("hermes_cli.model_switch.switch_model", lambda **_kw: _RESULT)
     monkeypatch.setattr("cli.HermesCLI._persist_model_switch_to_session", lambda *a, **k: None)
@@ -156,15 +162,27 @@ def test_provider_switch_drops_the_key_env_pointer_but_a_same_route_repick_keeps
     assert block["key_env"] == "HERMES_CUSTOM_LMSTUDIO_API_KEY"
 
 
-def test_native_selection_persists_to_the_profile_config_it_was_given(tmp_path, monkeypatch):
+def test_gateway_persists_to_the_profile_config_it_was_given(tmp_path, monkeypatch):
     """Multiplexed gateway: the write lands in the routed profile's config.yaml, never the
     process-level HERMES_HOME."""
-    from hermes_cli.model_switch import persist_model_selection
+    from gateway.slash_commands_model import _persist_model_switch_to_config
     process_home, profile_home = tmp_path / "default", tmp_path / "profiles" / "named"
     for home in (process_home, profile_home):
         home.mkdir(parents=True)
         (home / "config.yaml").write_text("model:\n  default: old\n  provider: openai-codex\n")
     monkeypatch.setenv("HERMES_HOME", str(process_home))
-    persist_model_selection(_RESULT, profile_home / "config.yaml")
+    asyncio.run(_persist_model_switch_to_config(_RESULT, profile_home / "config.yaml"))
     assert _model_block(profile_home)["default"] == "claude-haiku"
     assert _model_block(process_home)["default"] == "old"
+
+
+def test_cli_global_switch_under_ignore_user_config_holds_for_the_session_only(seeded_home, monkeypatch):
+    printed, switched = [], []
+    monkeypatch.setattr("cli.HermesCLI._persist_model_switch_to_session", lambda _cli, result: switched.append(result))
+    monkeypatch.setattr("hermes_cli.cli_model_switch_mixin._print_switch_summary", lambda *a, **k: None)
+    monkeypatch.setattr("cli._cprint", printed.append, raising=False)
+    monkeypatch.setenv("HERMES_IGNORE_USER_CONFIG", "1")
+    _via_cli(seeded_home)
+    assert any("--ignore-user-config" in line for line in printed)
+    assert switched == [_RESULT]
+    assert (seeded_home / "config.yaml").read_text(encoding="utf-8") == _SEED

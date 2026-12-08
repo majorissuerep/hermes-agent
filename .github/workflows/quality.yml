@@ -1,166 +1,216 @@
 name: Qualified public mirror
 
+# The one gate of the public mirror. Its aggregate job, `All required checks pass (v2)`, is the
+# status check that protects `main`: a commit reaches `main` only after this workflow succeeded on
+# that exact SHA (pushed to `mirror/qualification` first). See README.md beside this file.
+#
+# GitHub-hosted runners only, no secrets, read-only token. Upstream objects (the code-health base
+# and the default-package release tags the acceptance specs install) are fetched into the
+# runner's clone only; nothing here pushes.
+
 on:
   push:
     branches: [mirror/qualification]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      test_profile:
-        description: Focused integration checks by default; broad native coverage is opt-in.
-        type: choice
-        options: [focused, full]
-        default: focused
-      build_payloads:
-        description: Build complete native terminal assets after qualification; does not publish a release.
-        type: boolean
-        default: false
-      source_commit:
-        description: Exact commit SHA of the dispatched ref; required when building payloads.
-        type: string
-        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: qualified-mirror-${{ github.sha }}
+  group: qualified-mirror-${{ github.event_name }}-${{ github.sha }}
   cancel-in-progress: false
 
+env:
+  UPSTREAM_URL: https://github.com/NousResearch/hermes-agent.git
+  # The upstream commit this fork is built on: the code-health ratchet judges the fork's own
+  # changes against it. Move it with every merge from upstream.
+  UPSTREAM_BASE: 37034c9e2285761f406b32dda91737d3c8f75592
+  HERMES_TEST_FILE_RETRIES: '0'
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  native:
-    name: Native qualification (${{ matrix.os }})
+  lint:
+    name: Lint (scripts/check)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the upstream code-health base
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --no-write-fetch-head "$UPSTREAM_URL" "$UPSTREAM_BASE"
+          git merge-base --is-ancestor "$UPSTREAM_BASE" HEAD || {
+            echo "::error::HEAD does not descend from the upstream base $UPSTREAM_BASE; update UPSTREAM_BASE"
+            exit 1
+          }
+
+      - uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          packages: ripgrep
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
+          test-environment: 'true'
+
+      - name: Every blocking lint check against the upstream base
+        run: python scripts/check --base "$UPSTREAM_BASE"
+
+      # The blocking guards of upstream's repo-guards.yml that scripts/check does not run.
+      - name: Reject committed PR infographics and unlisted retired updater shims
+        if: ${{ !cancelled() }}
+        run: |
+          python scripts/ci/check_infographic_images.py
+          python scripts/ci/check_retired_shims_manifest.py
+
+      - name: Require uv.lock to match pyproject.toml
+        if: ${{ !cancelled() }}
+        run: python scripts/ci/verify_uv_lock.py
+
+      - name: Scan the fork's changes since the upstream base for supply-chain risks
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          export _HERMES_PR_BASE_SHA="$UPSTREAM_BASE" _HERMES_PR_HEAD_SHA="$(git rev-parse HEAD)"
+          status=0
+          for scan in patterns dependency-bounds; do
+            found="$RUNNER_TEMP/supply-chain-$scan.out"
+            GITHUB_OUTPUT="$found" python scripts/ci/scan_supply_chain.py "$scan"
+            if grep -qx 'found=true' "$found"; then
+              echo "::error::supply-chain scan '$scan' found risks in the fork's changes"
+              status=1
+            fi
+          done
+          cat "$RUNNER_TEMP"/supply-chain-findings.md "$RUNNER_TEMP"/supply-chain-unbounded.txt 2>/dev/null || true
+          exit "$status"
+
+      - name: Check the checkout is clean
+        uses: ./.github/actions/check-clean-worktree
+
+  acceptance:
+    name: Acceptance and security (${{ matrix.os }})
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    env:
-      HERMES_TEST_FILE_RETRIES: '0'
-      HERMES_CI_TEST_PROFILE: ${{ inputs.test_profile || 'focused' }}
-      HERMES_TEST_IMAGE_REF: debian:13-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
+          # The specs export default-package releases by tag and find the release this fork last
+          # merged with `git describe`, which needs the history.
           fetch-depth: 0
-      - name: Bind requested payload build to this qualified source
-        if: github.event_name == 'workflow_dispatch' && inputs.build_payloads
+          persist-credentials: false
+
+      - name: Fetch the default-package release tags from upstream
+        # The mirror's own v* tags are old fork releases, not default-package releases, so they are
+        # dropped from this clone and replaced by exactly the upstream releases the specs install,
+        # each checked against the commit it was qualified with: the latest release (v1.0.0), the
+        # one this fork last merged (v0.23.6), and the first to stamp settings version 52 (v0.22.6).
         env:
-          REQUESTED_SOURCE: ${{ inputs.source_commit }}
+          RELEASES: |
+            v1.0.0 2e0157dd930767521e3f9ed1a7f61a7b59a0576d
+            v0.23.6 a6d60eda2aa6d0bf59189a79647ca8e35600a141
+            v0.22.6 f0d94882e89ab8d4098b5bb2f166adfb9ee0a0ab
         run: |
-          python3 - <<'PY'
-          import os, re
-          source = os.environ["REQUESTED_SOURCE"]
-          assert re.fullmatch(r"[0-9a-f]{40}", source), "supply the exact source SHA"
-          assert source == os.environ["GITHUB_SHA"], "dispatch the same source ref as source_commit"
-          PY
+          set -euo pipefail
+          git for-each-ref --format='delete %(refname)' refs/tags | git update-ref --stdin
+          refspecs=()
+          while read -r tag _; do
+            if [ -n "$tag" ]; then refspecs+=("+refs/tags/$tag:refs/tags/$tag"); fi
+          done <<< "$RELEASES"
+          git fetch --no-tags --no-write-fetch-head "$UPSTREAM_URL" "${refspecs[@]}"
+          while read -r tag commit; do
+            [ -n "$tag" ] || continue
+            actual=$(git rev-parse "refs/tags/$tag^{commit}")
+            [ "$actual" = "$commit" ] || { echo "::error::upstream $tag is $actual, expected $commit"; exit 1; }
+          done <<< "$RELEASES"
+          echo "latest release: $(git for-each-ref --sort=-creatordate --count=1 --format='%(refname:short)' 'refs/tags/v[0-9]*')"
+          echo "merged release: $(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD)"
+
       - uses: ./.github/actions/setup-pm
-        id: pm
         with:
           toolchain: all
           packages: ripgrep
-          extras: '["all", "anthropic", "mistral", "fal", "modal", "daytona", "parallel-web"]'
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
           test-environment: 'true'
-      - name: Build the real terminal UI
-        run: npm ci --workspace ui-tui --ignore-scripts --no-audit --no-fund && npm run build --workspace ui-tui
-      - name: Prepare native Linux prerequisites
-        if: runner.os == 'Linux'
-        env:
-          HERMES_TEST_SSHD_IMAGE: ${{ env.HERMES_TEST_IMAGE_REF }}
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends apparmor-utils bubblewrap
-          if [ "$HERMES_CI_TEST_PROFILE" = full ]; then
-            scripts/ci/start_test_sshd.sh "$RUNNER_TEMP/hermes-test-sshd"
-          fi
-      - name: Native terminal, platform and lifecycle protocols
-        env:
-          HERMES_TEST_DOCKER_IMAGE: ${{ env.HERMES_TEST_IMAGE_REF }}
-          UV_CACHE_DIR: ${{ steps.pm.outputs.uv-cache-path }}
-        run: python -m scripts.ci.native_checks
-      - name: Lint the application Dockerfile
-        if: runner.os == 'Linux'
-        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
-        with:
-          dockerfile: Dockerfile
-          config: .hadolint.yaml
-          failure-threshold: warning
-      - name: Lint the terminal sandbox Dockerfile
-        if: runner.os == 'Linux'
-        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
-        with:
-          dockerfile: docker/sandbox-terminal.Dockerfile
-          config: .hadolint.yaml
-          failure-threshold: warning
-      - name: Check container shell scripts
-        if: runner.os == 'Linux'
-        uses: ludeeus/action-shellcheck@00cae500b08a931fb5698e11e79bfbd38e612a38 # v2.0.0
-        env:
-          SHELLCHECK_OPTS: --severity=error
-        with:
-          scandir: ./docker
 
-  payload:
-    name: Build terminal payload (${{ matrix.os }})
-    needs: [native]
-    if: github.event_name == 'workflow_dispatch' && inputs.build_payloads && needs.native.result == 'success'
+      - name: Build the terminal UI the specs type into
+        uses: ./.github/actions/retry
+        with:
+          command: pnpm install --frozen-lockfile --filter "{./ui-tui}..." --ignore-scripts && pnpm --dir ui-tui run build
+
+      - name: Acceptance specs and the encryption core
+        # Scenarios marked `qualification` need podman and stay skipped here (tests/acceptance/conftest.py).
+        run: scripts/run_tests.sh tests/acceptance tests/hermes_security --file-retries 0 --file-timeout 900
+
+      - name: Check the checkout is clean
+        uses: ./.github/actions/check-clean-worktree
+
+  units:
+    name: Unit lanes (${{ matrix.slice }}/6)
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
+        slice: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
-          fetch-depth: 0
+          persist-credentials: false
+
       - uses: ./.github/actions/setup-pm
-        id: pm
         with:
           toolchain: all
-      - name: Compile and stage the complete terminal product
-        env:
-          UV_CACHE_DIR: ${{ steps.pm.outputs.uv-cache-path }}
+          packages: ripgrep
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
+          test-environment: 'true'
+
+      - name: Require a WAL-capable SQLite
+        # The state.db suites skip on a WAL-reset-vulnerable SQLite; fail instead of reporting
+        # green over zero coverage.
         run: |
-          set -euo pipefail
-          node scripts/build/node-deps.mjs --source "$GITHUB_WORKSPACE" --workspace ui-tui --workspace apps/shared
-          node scripts/build/tui.mjs --source "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/release-tui"
-          python scripts/bundles/stage.py --ref "$GITHUB_SHA" --tui "$RUNNER_TEMP/release-tui" --out "$RUNNER_TEMP/release-payload" --cache "$UV_CACHE_DIR"
-      - name: Check the packaged launcher and record source provenance
+          "$HERMES_PYTHON" -c "import sqlite3, hermes_agent.compat as compat; compat.install(); import sqlite_support as w; print('sqlite', sqlite3.sqlite_version); assert not w.is_sqlite_wal_reset_vulnerable()"
+
+      - name: Unit tests of the areas the fork changed
+        # The runner partitions the files by committed weights, so every slice agrees on the
+        # split without a planning job.
         env:
-          PAYLOAD_TARGET: ${{ steps.pm.outputs.target }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/payload-smoke-home"
-          HOME="$RUNNER_TEMP/payload-smoke-home" HERMES_HOME="$RUNNER_TEMP/payload-smoke-home/profile" HERMES_RUNTIME_DIR="$RUNNER_TEMP/release-payload/tools" "$RUNNER_TEMP/release-payload/bin/hermes" --version
-          python scripts/bundles/release.py --payload "$RUNNER_TEMP/release-payload" --out "$RUNNER_TEMP/release-assets" --commit "$GITHUB_SHA" --target "$PAYLOAD_TARGET"
-      - name: Upload build assets for independent lifecycle acceptance
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: terminal-payload-${{ steps.pm.outputs.target }}-${{ github.sha }}
-          path: ${{ runner.temp }}/release-assets/*
-          if-no-files-found: error
-          retention-days: 14
-          compression-level: 0
+          SLICE: ${{ matrix.slice }}/6
+        run: scripts/run_tests.sh tests/hermes_cli tests/agent tests/tools tests/pm tests/ci --slice "$SLICE" --file-retries 0
+
+      - name: Check the checkout is clean
+        uses: ./.github/actions/check-clean-worktree
 
   required:
     name: All required checks pass (v2)
-    needs: [native, payload]
+    needs: [lint, acceptance, units]
     if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 5
     steps:
-      - name: Require every selected consumer to succeed
+      - name: Require every job to succeed
+        # A failed, cancelled or skipped job (or matrix leg) fails this check.
         env:
           RESULTS: ${{ toJSON(needs) }}
-          BUILD_PAYLOADS: ${{ github.event_name == 'workflow_dispatch' && inputs.build_payloads && 'true' || 'false' }}
         run: |
           python3 - <<'PY'
           import json, os
-          results = json.loads(os.environ['RESULTS'])
-          selected = os.environ["BUILD_PAYLOADS"] == "true"
-          assert set(results) == {"native", "payload"}, results
-          assert results["native"]["result"] == "success", results
-          assert results["payload"]["result"] == ("success" if selected else "skipped"), results
+          results = {name: need["result"] for name, need in json.loads(os.environ["RESULTS"]).items()}
+          print(json.dumps(results, indent=2))
+          expected = {"lint", "acceptance", "units"}
+          if set(results) != expected:
+              raise SystemExit(f"::error::needs {sorted(results)} != {sorted(expected)}")
+          failed = sorted(name for name, result in results.items() if result != "success")
+          if failed:
+              raise SystemExit(f"::error::not successful: {', '.join(failed)}")
           PY

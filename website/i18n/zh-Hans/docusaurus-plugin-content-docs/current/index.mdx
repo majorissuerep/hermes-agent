@@ -11,10 +11,6 @@ import Link from "@docusaurus/Link";
 
 # Hermes Agent
 
-:::warning 非官方 fork
-本文档属于由 [@majorissuerep](https://github.com/majorissuerep) 维护的 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) 非官方 fork。下方命令安装本 fork 的 `main` 分支；Nous Research 未对本 fork 提供支持或背书。fork 的问题请提交到[本仓库](https://github.com/majorissuerep/hermes-agent/issues)。
-:::
-
 由 [Nous Research](https://nousresearch.com) 构建的自我改进 AI 智能体。唯一内置学习循环的智能体——它从经验中创建技能，在使用过程中持续改进，主动提示自身持久化知识，并在会话间不断深化对你的建模。
 
 <div
@@ -40,7 +36,7 @@ import Link from "@docusaurus/Link";
     快速开始 →
   </Link>
   <a
-    href="https://github.com/majorissuerep/hermes-agent"
+    href="https://github.com/NousResearch/hermes-agent"
     style={{
       display: "inline-block",
       padding: "0.6rem 1.2rem",
@@ -53,9 +49,21 @@ import Link from "@docusaurus/Link";
   </a>
 </div>
 
-安装后运行 `hermes secure-vault status`。若尚无 vault，请先在终端中执行 `hermes secure-vault migrate`，再进行设置或聊天。详情见[加密状态初始化](./getting-started/installation.md#initialize-encrypted-state)。已有上游安装请阅读[迁移说明](./getting-started/installation.md#switch-existing-installation)。上游 Desktop 下载提供的是上游版本；本 fork 完成 CLI 和 vault 设置后可运行 `hermes desktop`。
+## 安装
 
-请参阅完整的 **[安装指南](./getting-started/installation.md)**，了解安装程序的具体操作与按用户、root 的目录布局。本 fork 仅支持 Linux、macOS 和 WSL 相关说明。
+**Linux / macOS / WSL2**
+
+```bash
+curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash
+```
+
+**Windows（原生，PowerShell）** — _早期测试版，[详情 →](./user-guide/windows-native.md)_
+
+```powershell
+iex (irm https://hermes-agent.nousresearch.com/install.ps1)
+```
+
+请参阅完整的 **[安装指南](./getting-started/installation.md)**，了解安装程序的具体操作、按用户与 root 的目录布局以及 Windows 相关说明。
 
 ## Hermes Agent 是什么？
 
@@ -65,7 +73,7 @@ import Link from "@docusaurus/Link";
 
 |                                                                       |                                                                    |
 | --------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| 🚀 **[安装](./getting-started/installation.md)**                          | 在 Linux、macOS 或 WSL2 上 60 秒完成安装 |
+| 🚀 **[安装](./getting-started/installation.md)**                          | 在 Linux、macOS、WSL2 或原生 Windows（早期测试版）上 60 秒完成安装 |
 | 📖 **[快速入门教程](./getting-started/quickstart.md)**                    | 第一次对话及值得尝试的核心功能                                     |
 | 🗺️ **[学习路径](./getting-started/learning-path.md)**                     | 根据你的经验水平找到合适的文档                                     |
 | ⚙️ **[配置](./user-guide/configuration.md)**                              | 配置文件、提供商、模型及选项                                       |
@@ -101,7 +109,7 @@ import Link from "@docusaurus/Link";
 
 本文档的机器可读入口：
 
-- **[`/llms.txt`](/llms.txt)** — 每个文档页面的精选索引，附简短描述。约 17 KB，可安全加载到 LLM 上下文中。
-- **[`/llms-full.txt`](/llms-full.txt)** — 所有文档页面拼接为单一 markdown 文件，支持一次性摄取。约 1.8 MB。
+- **[`/llms.txt`](pathname:///docs/llms.txt)** — 每个文档页面的精选索引，附简短描述。约 17 KB，可安全加载到 LLM 上下文中。
+- **[`/llms-full.txt`](pathname:///docs/llms-full.txt)** — 所有文档页面拼接为单一 markdown 文件，支持一次性摄取。约 1.8 MB。
 
 两个文件同样可通过 `/docs/llms.txt` 和 `/docs/llms-full.txt` 访问。每次部署时全新生成。

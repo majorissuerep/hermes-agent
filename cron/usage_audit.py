@@ -1,23 +1,24 @@
-"""Append usage records in the same protected format as canonical migration."""
+"""``cron/usage_audit.jsonl``: one line per job fire (tokens, outcome, error text).
+
+The error text can quote what the job was asked or answered, so an encrypted home keeps each
+line as a sealed record (``hermes_security.frames``) instead of plain JSON lines.
+"""
+
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-from hermes_security import frames, io
 
+def append_usage_audit(path: Path, record: dict) -> None:
+    """Append *record* as one JSON line (raises ``VaultLockedError`` in a home this process cannot unlock)."""
+    from hermes_security.io import open_record_stream
 
-def append_record(path: Path, record: dict) -> None:
-    """Seal each record in vaulted homes; retain pre-migration JSONL compatibility.
-
-    Migration frames each legacy line with purpose ``transcript``. New records
-    use that same format, with JSON carrying its own complete record boundary.
-    An existing vaulted plaintext/corrupt stream is refused by the frame writer;
-    explicit secure-vault repair owns backfill, never this best-effort logger.
-    """
-    payload = json.dumps(record, ensure_ascii=False).encode("utf-8")
-    if io._home_for(path) is not None:
-        frames.append(path, payload, purpose="transcript")
-    else:
-        with open(path, "ab") as stream:
-            stream.write(payload + b"\n")
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    stream = open_record_stream(path, purpose="log")
+    if stream is None:
+        with open(path, "a", encoding="utf-8") as plain:
+            plain.write(line)
+        return
+    with stream:
+        stream.write(line)

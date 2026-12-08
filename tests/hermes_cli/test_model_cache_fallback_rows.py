@@ -34,15 +34,15 @@ STATIC = ["gpt-5.4", "gpt-4o", "claude-sonnet-4.6"]
 def test_fallback_does_not_overwrite_the_same_credentials_live_row():
     # 2h-old live row (past the 1h TTL, inside the SWR window) + a live fetch that degrades to the
     # curated list: the account's real catalog must survive, in the cache AND in the return value.
-    cache = {"ai-gateway": _row(LIVE, age_seconds=7200)}
+    cache = {"deepinfra": _row(LIVE, age_seconds=7200)}
     with patch.object(mod, "_load_provider_models_cache", return_value=cache), \
          patch.object(mod, "_credential_fingerprint", return_value="fp"), \
          patch.object(mod, "_save_provider_models_cache") as save, \
          patch.object(mod, "provider_model_ids", return_value=mod.CuratedFallbackModels(STATIC)):
-        out = mod.cached_provider_model_ids("ai-gateway", force_refresh=True)
+        out = mod.cached_provider_model_ids("deepinfra", force_refresh=True)
 
     assert out == LIVE
-    assert cache["ai-gateway"]["models"] == LIVE
+    assert cache["deepinfra"]["models"] == LIVE
     save.assert_not_called()
 
 
@@ -54,22 +54,22 @@ def test_fallback_row_is_recorded_as_fallback_and_never_served_stale():
          patch.object(mod, "_credential_fingerprint", return_value="fp"), \
          patch.object(mod, "_save_provider_models_cache"), \
          patch.object(mod, "provider_model_ids", return_value=mod.CuratedFallbackModels(STATIC)):
-        assert mod.cached_provider_model_ids("ai-gateway") == STATIC
-    assert cache["ai-gateway"]["fallback"] is True
+        assert mod.cached_provider_model_ids("deepinfra") == STATIC
+    assert cache["deepinfra"]["fallback"] is True
 
     # Same row, now past the fallback TTL: the live fetch runs instead of the stale-serve path,
     # and a real catalog replaces the fallback row.
-    cache["ai-gateway"]["at"] = time.time() - mod._PROVIDER_MODELS_FALLBACK_TTL - 1
+    cache["deepinfra"]["at"] = time.time() - mod._PROVIDER_MODELS_FALLBACK_TTL - 1
     with patch.object(mod, "_load_provider_models_cache", return_value=cache), \
          patch.object(mod, "_credential_fingerprint", return_value="fp"), \
          patch.object(mod, "_save_provider_models_cache"), \
          patch.object(mod, "_spawn_swr_refresh") as spawn, \
          patch.object(mod, "provider_model_ids", return_value=list(LIVE)) as live:
-        assert mod.cached_provider_model_ids("ai-gateway") == LIVE
+        assert mod.cached_provider_model_ids("deepinfra") == LIVE
     live.assert_called_once()
     spawn.assert_not_called()
-    assert cache["ai-gateway"]["models"] == LIVE
-    assert "fallback" not in cache["ai-gateway"]
+    assert cache["deepinfra"]["models"] == LIVE
+    assert "fallback" not in cache["deepinfra"]
 
 
 def test_codex_cold_fallback_retries_after_short_ttl(monkeypatch, tmp_path):

@@ -25,9 +25,10 @@ from pathlib import Path
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
 from hermes_cli._subprocess_compat import windows_hide_flags
+from hermes_cli._startup_fast import project_root_str
 
 if TYPE_CHECKING:
-    from cron.scheduler import _CancelEventLike
+    from cron.cancellation import _CancelEventLike
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("cron.scheduler")
@@ -80,6 +81,31 @@ def _get_script_timeout() -> int:
         "cron script timeout",
     )
     return _sched._DEFAULT_SCRIPT_TIMEOUT if resolved is None else resolved
+
+
+_DEFAULT_MEDIA_SEND_TIMEOUT = 300
+
+
+def _get_media_send_timeout() -> int:
+    """Per-attachment media-send timeout: HERMES_CRON_MEDIA_SEND_TIMEOUT env, then
+    ``cron.media_send_timeout_seconds``, then 300s (long TTS audio can exceed a 30s window)."""
+    resolved = _timeout_from_env_or_config(
+        "HERMES_CRON_MEDIA_SEND_TIMEOUT", "media_send_timeout_seconds", _positive_int,
+        "cron media-send timeout")
+    return _DEFAULT_MEDIA_SEND_TIMEOUT if resolved is None else resolved
+
+
+def _media_scaled_timeout(base: float, media_files) -> float:
+    """``base`` widened for the on-disk ``(path, is_voice)`` attachments the way the gateway's own
+    upload deadline grows (``gateway.platforms.helpers.scaled_upload_deadline``): a platform answers
+    an upload only once the file arrived, so a fixed cap reported a delivered file as failed."""
+    from gateway.platforms.helpers import media_upload_seconds, scaled_upload_deadline
+    return scaled_upload_deadline(base, media_upload_seconds(path for path, _voice in media_files or ()))
+
+
+def _media_send_timeout_for(media_path) -> float:
+    """``_get_media_send_timeout()`` for one attachment, widened by its upload time."""
+    return _media_scaled_timeout(_get_media_send_timeout(), [(media_path, False)])
 
 
 def _get_session_db_timeout() -> float:
@@ -138,7 +164,7 @@ def _posix_cron_script_argv(script: Path) -> tuple[list[str], dict[str, str]]:
     from hermes_cli._launchers import resolve_store_python
     from pm.environments import project_python
 
-    repo = Path(__file__).resolve().parents[1]
+    repo = Path(project_root_str())
     if resolve_store_python(repo) is None:
         return [sys.executable, str(script)], {}
     # project_python, not committed_venv as on Windows: a pre-PM venv selected before the first
@@ -155,7 +181,8 @@ def _windows_cron_python_invocation(python_exe: str) -> tuple[str, dict[str, str
     """Hidden, output-capable Python invocation for Windows cron scripts. ``pythonw.exe`` loses
     captured output; uv venv launchers can re-exec the base console python and flash a window
     even with CREATE_NO_WINDOW, so run the base python directly with venv paths overlaid in env."""
-    return python_exe, {}
+    if sys.platform != "win32":
+        return python_exe, {}
 
     interpreter = _sched.Path(python_exe)
     venv_dir = interpreter.parent.parent
@@ -169,7 +196,7 @@ def _windows_cron_python_invocation(python_exe: str) -> tuple[str, dict[str, str
     from hermes_cli._launchers import resolve_store_python
     from pm.environments import committed_venv, site_packages as dependency_site
 
-    repo = Path(__file__).resolve().parents[1]
+    repo = Path(project_root_str())
     managed_python = resolve_store_python(repo)
     if managed_python is not None:
         # Only the committed generation may overlay the store Python: ``selected_venv``
@@ -190,7 +217,7 @@ def _windows_cron_python_invocation(python_exe: str) -> tuple[str, dict[str, str
             interpreter = base_python
             env_overlay["VIRTUAL_ENV"] = str(venv_dir)
             pythonpath_entries = [
-                str(_sched.Path(__file__).resolve().parents[1]), str(site_packages)]
+                project_root_str(), str(site_packages)]
             existing_pythonpath = os.environ.get("PYTHONPATH", "")
             if existing_pythonpath:
                 pythonpath_entries.append(existing_pythonpath)
@@ -203,7 +230,15 @@ def _terminate_cron_script_process(proc: subprocess.Popen) -> None:
     """Best-effort hard stop of a cron script and every child it spawned."""
     if proc.poll() is not None:
         return
-    _terminate_process_group(proc)
+    if sys.platform != "win32":
+        _terminate_process_group(proc)
+    else:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=10,
+                creationflags=windows_hide_flags(), check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
     try:
         proc.wait(timeout=1.0)
     except subprocess.TimeoutExpired:
@@ -309,7 +344,7 @@ def _resolve_script_path(script_path: str) -> tuple[Optional[Path], Optional[str
 
     # Reject NUL eagerly: on Windows Path ops raise ValueError *after* expanduser so the try below
     # would not catch it. str() first so the guard itself cannot raise on a non-str script_path.
-    # Same ingestion contract as cron.script_paths._expand_candidate_path: a NUL-bearing value can never
+    # Same ingestion contract as cron.lifecycle_guard._expand_candidate_path: a NUL-bearing value can never
     # name a real script, and on Windows the Path operations raise ValueError *after* expanduser (expanduser
     # never expands "~user" there, so the try below never fires) — reject eagerly so both platforms fail
     # cleanly instead of crashing the scheduler. str() first so the guard itself can never raise TypeError
@@ -352,7 +387,7 @@ def _resolve_cron_interpreter(interpreter: str) -> tuple[Optional[str], Optional
     Python: the lifecycle guard classifies ``.py`` scripts as Python and skips its shell reference
     walk, so ``interpreter=/bin/bash`` would run an unscanned ``.py`` body as shell. ``pythonw``
     is refused because it discards captured output (an agent job would go silently quiet)."""
-    from cron.script_paths import _INTERPRETER_IMAGE_RE
+    from cron.lifecycle_guard import _INTERPRETER_IMAGE_RE
 
     raw = interpreter.strip()
     try:
@@ -399,8 +434,9 @@ def _script_argv(
         # exist to run Hermes' own dependency venv and would shadow the user's packages.
         python_exe, err = _resolve_cron_interpreter(interpreter)
         return ([python_exe, str(path)] if python_exe else None), {}, err
-    argv, env_overlay = _posix_cron_script_argv(path)
-    return argv, env_overlay, None
+    if sys.platform != "win32":
+        argv, env_overlay = _posix_cron_script_argv(path)
+        return argv, env_overlay, None
     python_exe, env_overlay = _windows_cron_python_invocation(sys.executable)
     if env_overlay:
         return _windows_cron_bootstrap_argv(python_exe, env_overlay, str(path)), env_overlay, None
@@ -422,100 +458,112 @@ def _run_job_script(
     instead of the scripts-dir parent. See #69396. interpreter: the job's optional Python for
     ``.py`` scripts (#8714).
     """
+    from tools.context import host_feature_refusal
+    if refusal := host_feature_refusal("cron_scripts", "A cron script"):
+        return False, refusal
     path, err = _resolve_script_path(script_path)
     if path is None:
-        return False, err
+        return False, err or "invalid script path"
     script_timeout = _get_script_timeout()
     try:
-        from cron.scheduler_script_materialize import script_execution_path
-        with script_execution_path(path, _sched._get_hermes_home() / "scripts") as execution_path:
-            argv, env_overlay, err = _script_argv(execution_path, interpreter)
-            if argv is None:
-                return False, err
-            from tools.environments.local import build_subprocess_env
-            # Lossy decode only: keep the platform-default (locale) encoding — gating ``encoding=``
-            # to win32 was deliberate (#66566: unconditional UTF-8 leaked into POSIX) — but
-            # ``errors=`` must not stay 'strict': one stray non-UTF-8 byte in the script's stdout
-            # or stderr raises UnicodeDecodeError in communicate() and fails the whole run,
-            # discarding the output (#105582; the Windows branch decodes lossily per #45099).
-            popen_kwargs: dict[str, Any] = {
-                "start_new_session": True,
-                "errors": "replace",
-            }
-            # The process env is the LAUNCH profile's. For a job owned by a routed profile, drop that
-            # profile's .env residue from the base first (no-op for the launch profile's own jobs), then
-            # overlay the routed profile's own scope (which never enters os.environ under multiplex
-            # semantics) before the sanitizer, which also overlays the names the owning profile declares
-            # in terminal.env_passthrough from that scope (#114209). The factory snapshots the process
-            # env itself — no raw copy at the spawn site (test_subprocess_env_guard).
-            env = build_subprocess_env(strip_launch_profile=True)
-            env.update(env_overlay)
-            # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
-            # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
-            # parent (back-compat). NEVER mutate the Python process cwd — that would leak into concurrent
-            # gateway sessions (#69396).
-            proc = subprocess.Popen(
-                argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                cwd=workdir or str(execution_path.parent), env=env, **popen_kwargs)
-            deadline = time.monotonic() + script_timeout
-            while True:
-                # Tree-kill on cancel AND timeout: killpg misses setsid grandchildren (watchdogs,
-                # backgrounded shell jobs); kill_process_tree snapshots descendants BEFORE signalling.
-                if cancel_event is not None and cancel_event.is_set():
-                    _terminate_cron_script_tree(proc)
-                    _drain_script_pipes(proc)
-                    return False, "Script cancelled because cron fire ownership was lost"
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    _terminate_cron_script_tree(proc)
-                    _drain_script_pipes(proc)
-                    # Phase 4a (#85125): a script timeout must leave ZERO living descendants. killpg only
-                    # reaches the script's own process group — a grandchild that called setsid (backgrounded
-                    # shell jobs, watchdogs) escapes it and keeps running after the job reports failure (#71148
-                    # / #59549). agent.deadline.kill_process_tree snapshots the descendant set via psutil BEFORE
-                    # signalling, so own-session grandchildren are reached too — the unified deadline layer's
-                    # tree-kill (#85147, d6a5cb9725).
-                    return False, f"Script timed out after {script_timeout}s: {path}"
-                try:
-                    stdout_raw, stderr_raw = proc.communicate(timeout=min(0.1, remaining))
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
-
-            stdout = (stdout_raw or "").strip()
-            stderr = (stderr_raw or "").strip()
-
-            # Redact secrets before ANY return path.
+        argv, env_overlay, err = _script_argv(path, interpreter)
+        if argv is None:
+            return False, err or "invalid script command"
+        from terminal_backends.local import build_subprocess_env
+        # Lossy decode only: keep the platform-default (locale) encoding — gating ``encoding=``
+        # to win32 was deliberate (#66566: unconditional UTF-8 leaked into POSIX) — but
+        # ``errors=`` must not stay 'strict': one stray non-UTF-8 byte in the script's stdout
+        # or stderr raises UnicodeDecodeError in communicate() and fails the whole run,
+        # discarding the output (#105582; the Windows branch decodes lossily per #45099).
+        popen_kwargs: dict[str, Any] = {
+            # detached-spawn: ok — awaited; cancel and timeout tree-kill the group
+            "start_new_session": True,
+            "errors": "replace",
+        }
+        if sys.platform == "win32":
+            popen_kwargs = {
+                "creationflags": windows_hide_flags()
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                # Lossy UTF-8 decode — locale-mismatched bytes from the STT command must not raise in the
+                # reader threads on non-UTF-8 Windows (#45099).
+                # Lossy UTF-8 decode — locale-mismatched bytes from the TTS command must not raise in the
+                # reader threads on non-UTF-8 Windows (#45099).
+                "encoding": "utf-8",
+                "errors": "replace"}
+        # The process env is the LAUNCH profile's. For a job owned by a routed profile, drop that
+        # profile's .env residue from the base first (no-op for the launch profile's own jobs), then
+        # overlay the routed profile's own scope (which never enters os.environ under multiplex
+        # semantics) before the sanitizer, which also overlays the names the owning profile declares
+        # in terminal.env_passthrough from that scope (#114209). The factory snapshots the process
+        # env itself — no raw copy at the spawn site (test_subprocess_env_guard).
+        env = build_subprocess_env(strip_launch_profile=True)
+        env.update(env_overlay)
+        # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
+        # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
+        # parent (back-compat). NEVER mutate the Python process cwd — that would leak into concurrent
+        # gateway sessions (#69396).
+        proc = subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            cwd=workdir or str(path.parent), env=env, **popen_kwargs)
+        deadline = time.monotonic() + script_timeout
+        while True:
+            # Tree-kill on cancel AND timeout: killpg misses setsid grandchildren (watchdogs,
+            # backgrounded shell jobs); kill_process_tree snapshots descendants BEFORE signalling.
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_cron_script_tree(proc)
+                _drain_script_pipes(proc)
+                from cron.cancellation import cancel_reason
+                return False, f"Script cancelled: {cancel_reason(cancel_event)}"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_cron_script_tree(proc)
+                _drain_script_pipes(proc)
+                # Phase 4a (#85125): a script timeout must leave ZERO living descendants. killpg only
+                # reaches the script's own process group — a grandchild that called setsid (backgrounded
+                # shell jobs, watchdogs) escapes it and keeps running after the job reports failure (#71148
+                # / #59549). agent.deadline.kill_process_tree snapshots the descendant set via psutil BEFORE
+                # signalling, so own-session grandchildren are reached too — the unified deadline layer's
+                # tree-kill (#85147, d6a5cb9725).
+                return False, f"Script timed out after {script_timeout}s: {path}"
             try:
-                from agent.redact import redact_sensitive_text
-                stdout = redact_sensitive_text(stdout)
-                stderr = redact_sensitive_text(stderr)
-            except Exception as e:
-                logger.warning("Failed to redact sensitive text from output: %s", e)
-                stdout = stderr = "[REDACTED - redaction failed]"
+                stdout_raw, stderr_raw = proc.communicate(timeout=min(0.1, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
 
-            if proc.returncode != 0:
-                parts = [f"Script exited with code {proc.returncode}"]
-                if stderr:
-                    parts.append(f"stderr:\n{stderr}")
-                if stdout:
-                    parts.append(f"stdout:\n{stdout}")
-                return False, "\n".join(parts)
-            return True, stdout
+        stdout = (stdout_raw or "").strip()
+        stderr = (stderr_raw or "").strip()
+
+        # Redact secrets before ANY return path.
+        try:
+            from agent.redact import redact_sensitive_text
+            stdout = redact_sensitive_text(stdout)
+            stderr = redact_sensitive_text(stderr)
+        except Exception as e:
+            logger.warning("Failed to redact sensitive text from output: %s", e)
+            stdout = stderr = "[REDACTED - redaction failed]"
+
+        if proc.returncode != 0:
+            parts = [f"Script exited with code {proc.returncode}"]
+            if stderr:
+                parts.append(f"stderr:\n{stderr}")
+            if stdout:
+                parts.append(f"stdout:\n{stdout}")
+            return False, "\n".join(parts)
+        return True, stdout
     except Exception as exc:
         return False, f"Script execution failed: {exc}"
 
 
 def _start_heartbeat_thread(loop_fn, name: str, fail_log) -> Optional[threading.Thread]:
     """Start ``loop_fn`` on a daemon thread inside a copy of the current context (multiplexed
-    profile ContextVars). On failure calls ``fail_log()`` inside the except (traceback intact) and
-    returns None."""
+    profile ContextVars). On failure calls ``fail_log(exc)`` and returns None."""
     thread = threading.Thread(
         target=contextvars.copy_context().run, args=(loop_fn,), name=name, daemon=True)
     try:
         thread.start()
-    except Exception:
-        fail_log()
+    except Exception as exc:  # health: allow BLE001 -- RuntimeError or MemoryError: no heartbeat, so the caller must not run; fail_log logs the traceback
+        fail_log(exc)
         return None
     return thread
 
@@ -550,8 +598,8 @@ def _run_job_script_with_claim_heartbeat(
 
     heartbeat_thread = _start_heartbeat_thread(
         _heartbeat_loop, "cron-script-claim-heartbeat",
-        lambda: logger.debug(
-            "Job '%s': could not start script run_claim heartbeat", job_id, exc_info=True),
+        lambda exc: logger.debug(
+            "Job '%s': could not start script run_claim heartbeat", job_id, exc_info=exc),
     )
     if heartbeat_thread is None:
         return run()

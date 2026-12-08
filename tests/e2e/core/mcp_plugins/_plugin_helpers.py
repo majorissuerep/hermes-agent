@@ -1,5 +1,5 @@
 """Plugin-side helpers for the MCP + plugin suite: portable (Agent Plugins v1) packages on disk,
-and a ``tui_runtime`` stdio host (the Ink TUI's backend) driven over JSON-RPC in an ``E2EHome``."""
+and a ``tui_gateway`` stdio host (the Ink TUI's backend) driven over JSON-RPC in an ``E2EHome``."""
 
 from __future__ import annotations
 
@@ -11,12 +11,11 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from tests.e2e.core.mcp_plugins._helpers import FIXTURE_SERVER, TURN_TIMEOUT, E2EHome, tagged_pids
-from tests.e2e.core.mcp_plugins._native_process import READY_TIMEOUT, RpcClient, StreamCapture
-from tests.e2e.core.mcp_plugins._native_process import terminate
-from tests.e2e.vault_home import spawn_unlocked
+from tests.e2e.core.parity._drive_rpc import READY_TIMEOUT, RpcClient, StreamCapture
+from tests.e2e.core.parity._helpers import terminate
 
 PLUGIN_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
 MCP_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
@@ -71,11 +70,35 @@ class TuiHost:
         out = (ev.get("payload") or {}).get("text")
         return out if isinstance(out, str) else json.dumps(out)
 
+    def turn_with_approvals(
+        self,
+        sid: str,
+        text: str,
+        decide: Callable[[dict[str, Any]], str],
+        timeout: float = TURN_TIMEOUT,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Submit one prompt, answer server→client ``approval`` requests via ``decide``, and wait for completion."""
+        approvals: list[dict[str, Any]] = []
+
+        def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
+            if msg.get("method") != "approval":
+                return None
+            approvals.append(msg)
+            return {"choice": decide(msg)}
+
+        prev = self.rpc.on_server_request
+        self.rpc.on_server_request = handle_request
+        try:
+            reply = self.turn(sid, text, timeout=timeout)
+        finally:
+            self.rpc.on_server_request = prev
+        return reply, approvals
+
 
 @contextlib.contextmanager
 def tui_host(eh: E2EHome, env: dict[str, str] | None = None) -> Iterator[TuiHost]:
-    """``python -m tui_runtime`` exactly as the Ink TUI spawns it, in the fake home."""
-    proc = spawn_unlocked([sys.executable, "-m", "tui_runtime"], cwd=eh.project, env=eh.env(env),
+    """``python -m tui_gateway.entry`` exactly as the Ink TUI spawns it, in the fake home."""
+    proc = subprocess.Popen([sys.executable, "-m", "tui_gateway.entry"], cwd=eh.project, env=eh.env(env),
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, bufsize=1)
     cap = StreamCapture().start(proc)
@@ -87,10 +110,7 @@ def tui_host(eh: E2EHome, env: dict[str, str] | None = None) -> Iterator[TuiHost
 
     try:
         rpc = RpcClient(send, cap.stdout_lines)
-        try:
-            rpc.wait_event("runtime.ready", timeout=READY_TIMEOUT)
-        except AssertionError as exc:
-            raise AssertionError(f"Local runtime failed startup (rc={proc.poll()}): {cap.stderr[-2000:]}") from exc
+        rpc.wait_event("gateway.ready", timeout=READY_TIMEOUT)
         yield TuiHost(proc, cap, rpc)
     finally:
         if proc.poll() is None:

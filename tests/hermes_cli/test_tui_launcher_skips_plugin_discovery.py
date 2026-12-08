@@ -1,10 +1,10 @@
 
 """Regression test: the TUI launcher must not spend time on plugin discovery.
 
-`hermes --tui` just spawns a Node process; the spawned tui_runtime backend
+`hermes --tui` just spawns a Node process; the spawned tui_gateway backend
 performs its own plugin discovery. Running discover_plugins() in the
 launcher added ~0.5s to every `hermes --tui` startup for work the backend
-then redoes. Native headless queries still discover plugins.
+then redoes. Plain chat must still discover plugins.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ def _install_discover_spy(monkeypatch):
     # The plain-chat path also arms MCP discovery. Its config probe imports
     # ``hermes_cli.plugins`` (replaced by the stub above), fails, and falls
     # back to "assume configured", which spawned a REAL ``cli-mcp-discovery``
-    # daemon thread that was still importing ``tools.mcp_tool`` when pytest
+    # daemon thread that was still importing ``tools.mcp.client`` when pytest
     # exited. A daemon thread inside a C-extension import at interpreter
     # finalization dies via pthread_exit → glibc "FATAL: exception not
     # rethrown" → SIGABRT. Plugin discovery is the only subject here.
@@ -64,11 +64,18 @@ def test_plugin_discovery_skipped_for_tui_launch(monkeypatch):
     main_mod._prepare_agent_startup(_args(tui=True))
     assert calls == [], (
         "Plugin discovery must not run in the TUI launcher: the spawned "
-        "tui_runtime backend discovers plugins itself."
+        "tui_gateway backend discovers plugins itself."
     )
 
 
-def test_plugin_discovery_runs_for_native_headless_query(monkeypatch):
+def test_plain_chat_leaves_plugin_discovery_to_the_gateway(monkeypatch):
+    # Its turns, plugin commands and pre_command run in the gateway, which loads the plugins (PLG-7).
     calls = _install_discover_spy(monkeypatch)
-    main_mod._prepare_agent_startup(_args(command="chat", query="bounded task"))
+    main_mod._prepare_agent_startup(_args(tui=False, command="chat"))
+    assert calls == []
+
+
+def test_plugin_discovery_runs_for_an_in_process_agent_command(monkeypatch):
+    calls = _install_discover_spy(monkeypatch)
+    main_mod._prepare_agent_startup(_args(tui=False, command="rl"))
     assert calls == ["discover"]

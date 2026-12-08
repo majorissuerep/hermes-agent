@@ -1,7 +1,7 @@
 """C4 compaction atomicity: kill -9 a real child process mid-compaction, then prove state.db is intact
 and the session is resumable.
 
-A seeded session is built in-process on a real SessionDB; then a CHILD process (real AIAgent against the
+A seeded session is built in-process on a real store; then a CHILD process (real AIAgent against the
 same state.db and the same fake provider) runs ``/compress``. The parent SIGKILLs it at two points:
 
 * ``summarizer`` — while the summary request is in flight (lease held, nothing written yet);
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -25,8 +26,6 @@ import time
 from pathlib import Path
 
 import pytest
-from hermes_security import sqlite
-from tests.e2e.vault_home import connect_state, spawn_unlocked
 
 from tests.e2e.core.compaction._helpers import (
     GOOD_SUMMARY_TOKEN,
@@ -45,43 +44,45 @@ HIGH_THRESHOLD = 60_000
 KILL_DEADLINE_SECONDS = 120.0
 
 CHILD = r'''
-from hermes_security.handoff import adopt_inherited_key
-assert adopt_inherited_key()
 import os, sys, time
 from pathlib import Path
 repo, db_path, session_id, base_url, point, sentinel = sys.argv[1:7]
 sys.path.insert(0, repo)
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import compaction_write_seam
+from tests.fixtures.storage_read import conversation
 
 if point == "commit":
     # Park inside archive_and_compact's write transaction (after archive + inserts, before COMMIT).
     in_commit = {"on": False}
-    orig_aac = SessionDB.archive_and_compact
-    orig_insert = SessionDB._insert_message_rows
+    module, compact_name, insert_name = compaction_write_seam()
+    orig_compact = getattr(module, compact_name)
+    orig_insert = getattr(module, insert_name)
 
-    def aac(self, *a, **k):
+    def compact(*a, **k):
         in_commit["on"] = True
-        return orig_aac(self, *a, **k)
+        return orig_compact(*a, **k)
 
-    def insert(self, conn, *a, **k):
-        out = orig_insert(self, conn, *a, **k)
+    def insert(holder, conn, *a, **k):
+        out = orig_insert(holder, conn, *a, **k)
         if in_commit["on"]:
             with open(sentinel, "w") as fh:
                 fh.write(str(os.getpid()))
             time.sleep(3600)
         return out
 
-    SessionDB.archive_and_compact = aac
-    SessionDB._insert_message_rows = insert
+    setattr(module, compact_name, compact)
+    setattr(module, insert_name, insert)
 
 from run_agent import AIAgent
 from agent.conversation_compression_manual import compress_now, parse_compress_args
 
-db = SessionDB(db_path=Path(db_path))
+db = open_persistence(profile_scope(home=Path(db_path).parent))
 agent = AIAgent(provider="custom", base_url=base_url, api_key="sk-fake-e2e", model="fake-model",
-                session_db=db, session_id=session_id, quiet_mode=True, enabled_toolsets=["file"],
+                persistence=db, session_id=session_id, quiet_mode=True, enabled_toolsets=["file"],
                 skip_context_files=True, skip_memory=True)
-history = db.get_messages_as_conversation(session_id)
+with open_persistence(profile_scope(home=Path(db_path).parent)) as store:
+    history = conversation(store, session_id)
 result = compress_now(agent, history, parse_compress_args(""))
 print("CHILD-FINISHED", result.status, flush=True)
 '''
@@ -110,7 +111,7 @@ def _poll(pred, deadline: float, what: str, child: subprocess.Popen) -> None:
 
 
 def _integrity(db_path: Path) -> str:
-    conn = sqlite.connect(db_path, timeout=30)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         return conn.execute("PRAGMA integrity_check").fetchone()[0]
     finally:
@@ -141,7 +142,7 @@ def test_kill9_mid_compaction_leaves_state_consistent_and_resumable(make_scenari
     sentinel = tmp_path / "in-commit"
     script = tmp_path / "child.py"
     script.write_text(CHILD, encoding="utf-8")
-    child = spawn_unlocked(
+    child = subprocess.Popen(
         [sys.executable, str(script), str(REPO), str(sc.db_path), sc.session_id, server.base_url, point, str(sentinel)],
         env=_child_env(home), cwd=str(tmp_path), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
@@ -163,7 +164,7 @@ def test_kill9_mid_compaction_leaves_state_consistent_and_resumable(make_scenari
     assert rows_after == rows_before, (
         f"kill -9 at {point} left a partial compaction: {len(rows_before)} rows before, {len(rows_after)} after; "
         f"live {len(active_rows(rows_before))} -> {len(active_rows(rows_after))}")
-    conn = connect_state(sc.db_path)
+    conn = sqlite3.connect(f"file:{sc.db_path}?mode=ro", uri=True)
     try:
         count = conn.execute("SELECT message_count FROM sessions WHERE id = ?", (sc.session_id,)).fetchone()[0]
     finally:
@@ -171,7 +172,7 @@ def test_kill9_mid_compaction_leaves_state_consistent_and_resumable(make_scenari
     assert count == len(active_rows(rows_after)), "session message_count disagrees with the live rows"
 
     # Resumable: a fresh agent reclaims the dead holder's lease, compacts, and continues.
-    from tui_runtime.server import _compress_session_history
+    from tui_gateway.server import _compress_session_history
 
     sc.install()
     sc.resume_from_db()

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from hermes_security.io import read_text
 from hermes_time import now as _hermes_now
 from typing import Optional
 
@@ -77,6 +78,16 @@ _PROMPT_FRAME_RE = re.compile(
     rf"(?m)^{re.escape(_PROMPT_FRAME)}(\d+)\n{re.escape(_PROMPT_HEADING)}")
 _RESPONSE_FRAME_RE = re.compile(
     rf"(?m)^{re.escape(_RESPONSE_FRAME)}(\d+)\n{re.escape(_RESPONSE_HEADING)}")
+
+
+def _job_doc_header(job_name: str, job_id: str, now_iso: str, mode: str) -> str:
+    """Common markdown header for the short-circuit run docs (no_agent / monitor)."""
+    return (
+        f"# Cron Job: {job_name}\n\n"
+        f"**Job ID:** {job_id}\n"
+        f"**Run Time:** {now_iso}\n"
+        f"**Mode:** {mode}\n"
+    )
 
 
 def _archive_answer(archive: str) -> str | None:
@@ -146,7 +157,7 @@ def _inject_context_from(job: dict, prompt: str) -> tuple[str, bool]:
             logger.warning(
                 "context_from: skipping invalid job_id %r for job_id=%r name=%r%s",
                 source_job_id, job.get("id"), job.get("name"),
-                "",
+                _delivery._cron_job_origin_log_suffix(job),
             )
             continue
         try:
@@ -156,8 +167,7 @@ def _inject_context_from(job: dict, prompt: str) -> tuple[str, bool]:
             )
             latest_output = ""
             for output_file in output_files:
-                from hermes_security.io import read_text
-                candidate = read_text(output_file, purpose="state", encoding="utf-8-sig") or ""
+                candidate = read_text(output_file, encoding="utf-8-sig")  # decrypted in an encrypted home
                 # Only the run header describes suppression; script/agent payloads can
                 # quote these markers. Keep error documents useful for recovery context.
                 header = candidate.split("\n---\n", 1)[0].split("\n## Prompt", 1)[0]
@@ -281,10 +291,27 @@ _CRON_HINT = (
 )
 
 
+def _run_time_line(job: Optional[dict] = None) -> str:
+    """This fire's wall-clock time in the job's pinned zone, else the configured one. The system
+    prompt is date-only (byte-stable for caching), so without it a 07:00 brief can't tell itself
+    from a 19:00 retry. Kept outside ``_CRON_HINT`` and after it: the hint stays byte-stable, and
+    cron sessions are fresh per fire. A pinned job reads its schedule in its own zone, so its run
+    time is stated there too (a 09:00 New York job is not told 06:00 from a Los Angeles profile)."""
+    from cron.jobs_time import zone_for_job
+    from hermes_time import safe_strftime
+    now = _hermes_now()
+    pinned = zone_for_job(job or {})
+    if pinned is not None:
+        now = now.astimezone(pinned)
+    offset = now.strftime("%z")
+    zone = f" (UTC{offset[:3]}:{offset[3:]})" if offset else ""
+    return f"[CURRENT RUN TIME: {safe_strftime(now, '%A, %Y-%m-%d %H:%M %Z').strip()}{zone}]\n\n"
+
+
 def _build_job_prompt(
     job: dict, prerun_script: Optional[tuple] = None, extra_prompt: Optional[str] = None,
     runtime_data_prompt: Optional[str] = None,
-) -> str:
+) -> Optional[str]:
     """Build the effective prompt for a cron job, optionally loading skills first.
     ``prerun_script``: cached ``(success, stdout)`` from a script the caller already ran (wake-gate
     check) — skips re-execution. ``extra_prompt``: user-authored per-run ``## Run Context`` for this
@@ -334,7 +361,7 @@ def _build_job_prompt(
         prompt = f"{notepad_section}{prompt}"
         has_injected_data = True
 
-    prompt = _CRON_HINT + prompt
+    prompt = _CRON_HINT + _run_time_line(job) + prompt
     skill_names = _job_skill_names(job)
     if not skill_names:
         return _scan_assembled_cron_prompt(
@@ -380,7 +407,7 @@ def _scan_assembled_cron_prompt(
     payload bypassed every gate. See #3968.
     """
     from tools.cronjob_tools import _scan_cron_prompt
-    from tools.cronjob_prompt_scan import _scan_cron_skill_assembled
+    from cron.prompt_scan import _scan_cron_skill_assembled
     if has_skills or has_injected_data:
         # The cleaned (sanitized) prompt is what actually runs.
         assembled, scan_error = _scan_cron_skill_assembled(assembled)

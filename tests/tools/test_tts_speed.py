@@ -60,7 +60,7 @@ class TestOpenaiTtsSpeed:
         mock_cls = MagicMock(return_value=mock_client)
 
         with patch("tools.tts_tool._import_openai_client", return_value=mock_cls), \
-             patch("tools.tts_tool_openai._resolve_openai_audio_client_config",
+             patch("speech.synthesis.openai_compatible._resolve_openai_audio_client_config",
                    return_value=("test-key", None, False)):
             from tools.tts_tool import _generate_openai_tts
             _generate_openai_tts("Hello", str(tmp_path / "out.mp3"), tts_config)
@@ -93,7 +93,7 @@ class TestOpenaiTtsLangCode:
         mock_cls = MagicMock(return_value=mock_client)
 
         with patch("tools.tts_tool._import_openai_client", return_value=mock_cls), \
-             patch("tools.tts_tool_openai._resolve_openai_audio_client_config",
+             patch("speech.synthesis.openai_compatible._resolve_openai_audio_client_config",
                    return_value=("test-key", None, False)):
             from tools.tts_tool import _generate_openai_tts
             _generate_openai_tts("Hola", str(tmp_path / "out.mp3"), tts_config)
@@ -234,14 +234,14 @@ class TestToolLevelSpeed:
         mock_cls = MagicMock(return_value=mock_client)
 
         with patch("tools.tts_tool._import_openai_client", return_value=mock_cls), \
-             patch("tools.tts_tool_openai._resolve_openai_audio_client_config",
+             patch("speech.synthesis.openai_compatible._resolve_openai_audio_client_config",
                    return_value=("test-key", None, False)), \
              patch("tools.tts_tool._load_tts_config", return_value={"provider": "openai", "openai": {}}), \
              patch("tools.tts_tool._get_provider", return_value="openai"), \
              patch("tools.tts_tool._resolve_command_provider_config", return_value=None), \
              patch("tools.tts_tool._resolve_max_text_length", return_value=4096), \
              patch("tools.tts_tool._generate_openai_tts") as mock_gen, \
-             patch("agent.session_context.get_session_env", return_value=""):
+             patch("gateway.session_context.get_session_env", return_value=""):
             from tools.tts_tool import text_to_speech_tool
             text_to_speech_tool("Hello", str(tmp_path / "out.mp3"), speed=0.7)
 
@@ -259,7 +259,7 @@ class TestToolLevelSpeed:
              patch("tools.tts_tool._resolve_command_provider_config", return_value=None), \
              patch("tools.tts_tool._resolve_max_text_length", return_value=4096), \
              patch("tools.tts_tool._generate_openai_tts") as mock_gen, \
-             patch("agent.session_context.get_session_env", return_value=""):
+             patch("gateway.session_context.get_session_env", return_value=""):
             from tools.tts_tool import text_to_speech_tool
             text_to_speech_tool("Hello", str(tmp_path / "out.mp3"), speed=10.0)
 
@@ -276,7 +276,7 @@ class TestToolLevelSpeed:
              patch("tools.tts_tool._resolve_command_provider_config", return_value=None), \
              patch("tools.tts_tool._resolve_max_text_length", return_value=4096), \
              patch("tools.tts_tool._generate_openai_tts") as mock_gen, \
-             patch("agent.session_context.get_session_env", return_value=""):
+             patch("gateway.session_context.get_session_env", return_value=""):
             from tools.tts_tool import text_to_speech_tool
             text_to_speech_tool("Hello", str(tmp_path / "out.mp3"), speed=None)
 

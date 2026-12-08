@@ -34,7 +34,6 @@ describe('voice.submit_mode live composer rendering', () => {
             },
             session: {
               STARTUP_RESUME_ID: '',
-              hasSessionSelection: () => false,
               colsRef: ref(80),
               newSession: vi.fn(),
               resetSession: vi.fn(),
@@ -75,9 +74,9 @@ describe('voice.submit_mode live composer rendering', () => {
 
     const instance = renderSync(<Harness />, {
       patchConsole: false,
-      stderr: stderr as NodeJS.WriteStream,
-      stdin: stdin as NodeJS.ReadStream,
-      stdout: stdout as NodeJS.WriteStream
+      stderr: stderr as unknown as NodeJS.WriteStream,
+      stdin: stdin as unknown as NodeJS.ReadStream,
+      stdout: stdout as unknown as NodeJS.WriteStream
     })
 
     try {

@@ -28,12 +28,28 @@ def build_profile_parser(subparsers, *, cmd_profile: Callable) -> None:
         "--clone-from", metavar="SOURCE",
         help="Source profile to clone from; implies --clone unless --clone-all is set")
     profile_create.add_argument(
+        "--clone-channels", action="store_true",
+        help="Also copy the source's messaging channels (bot tokens, allowlists, platform sections). "
+             "Two profiles holding one bot token collide; refused when the source is served by a live "
+             "multiplexed gateway.")
+    profile_create.add_argument(
         "--sync-imports", action="store_true",
         help="With --clone/--clone-from: also carry over the `hermes import-agent` sync manifest so "
              "the new profile stays registered against the same Claude Code / Codex trees "
              "(`hermes -p <name> import-agent --sync`). Never syncs config from the source profile.")
     profile_create.add_argument(
         "--no-alias", action="store_true", help="Skip wrapper script creation")
+    profile_create.add_argument(
+        "--isolated-auth", action="store_true",
+        help="Copy the logins (auth.json) once instead of sharing the default profile's, like unticking "
+             "\"Share keys & accounts\" on the Desktop bot page. Single-use OAuth logins are left out of the "
+             "copy and still read from the default profile. From a named profile its logins are always copied "
+             "this way.")
+    profile_create.add_argument(
+        "--no-credentials", action="store_true",
+        help="Copy no API keys, logins or model from the launch profile (run `<name> setup` afterwards; "
+             "not with --clone*, which copies the source's keys). "
+             "The default profile's logins stay readable for any provider the new profile has not signed in to.")
     profile_create.add_argument(
         "--no-skills", action="store_true",
         help="Create an empty profile with no bundled skills (opts out of `hermes update` skill sync)",

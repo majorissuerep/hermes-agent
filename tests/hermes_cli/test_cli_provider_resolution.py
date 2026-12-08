@@ -2,11 +2,13 @@ import importlib
 import sys
 import types
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
 from hermes_cli.auth import AuthError
 from hermes_cli import main as hermes_main
+import hermes_cli.main_provider_setup as hermes_cli_main_provider_setup
 from hermes_cli import model_switch
 
 
@@ -183,6 +185,7 @@ def test_explicit_model_wins_over_provider_default_model(monkeypatch):
     assert shell.model == "explicit-id"
 
 
+
 @pytest.mark.parametrize(
     ("explicit_base_url", "expected_base_url"),
     [
@@ -202,8 +205,8 @@ def test_startup_alias_base_url_reaches_runtime_resolution(
         "model",
         {
             "default": "fallback-model",
-            "provider": "ai-gateway",
-            "base_url": "https://ai-gateway.vercel.sh/v1",
+            "provider": "openrouter",
+            "base_url": "https://openrouter.ai/api/v1",
         },
     )
     monkeypatch.setattr(
@@ -259,6 +262,8 @@ def test_provider_flag_logs_when_custom_default_model_cannot_resolve(monkeypatch
     )
 
 
+
+
 def test_runtime_resolution_failure_is_not_sticky(monkeypatch):
     cli = _import_cli()
     calls = {"count": 0}
@@ -268,9 +273,9 @@ def test_runtime_resolution_failure_is_not_sticky(monkeypatch):
         if calls["count"] == 1:
             raise RuntimeError("temporary auth failure")
         return {
-            "provider": "ai-gateway",
+            "provider": "openrouter",
             "api_mode": "chat_completions",
-            "base_url": "https://ai-gateway.vercel.sh/v1",
+            "base_url": "https://openrouter.ai/api/v1",
             "api_key": "test-key",
             "source": "env/config",
         }
@@ -281,7 +286,8 @@ def test_runtime_resolution_failure_is_not_sticky(monkeypatch):
 
     monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", _runtime_resolve)
     monkeypatch.setattr("hermes_cli.runtime_provider.format_runtime_provider_error", lambda exc: str(exc))
-    monkeypatch.setattr("run_agent.AIAgent", _DummyAgent)
+    monkeypatch.setattr("hermes_cli.gateway_agent.GatewayAgent", _DummyAgent)
+    monkeypatch.setattr("hermes_cli.gateway_session_store.session_store", lambda: None)  # no live gateway
 
     shell = cli.HermesCLI(model="gpt-5", compact=True, max_turns=1)
 
@@ -316,6 +322,8 @@ def test_ensure_runtime_credentials_passes_cli_model_as_target_model(monkeypatch
     assert seen["target_model"] == "mimo-v2.5"
 
 
+
+
 def test_fallback_runtime_resolves_the_fallback_entry_model(monkeypatch, tmp_path):
     """The auth-fallback rung must resolve credentials for the ENTRY's model, exactly like the
     primary path does for `-m`: a `*-free` config default must not decide the api_mode/base_url
@@ -326,18 +334,18 @@ def test_fallback_runtime_resolves_the_fallback_entry_model(monkeypatch, tmp_pat
     home = tmp_path / "hermes"
     home.mkdir()
     (home / "config.yaml").write_text(
-        "model:\n  default: claude-sonnet-4\n  provider: anthropic\n  base_url: https://api.anthropic.com\n")
+        "model:\n  default: mimo-v2.5-free\n  provider: opencode\n  base_url: https://opencode.ai/zen/v1\n")
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setenv("ZAI_API_KEY", "sk-test-go")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "sk-test-go")
     monkeypatch.setattr("cli._cprint", lambda *a, **k: None, raising=False)
 
     shell = CLIAgentSetupMixin.__new__(CLIAgentSetupMixin)
-    shell._fallback_model = [{"provider": "zai", "model": "glm-5"}]
-    runtime = shell._resolve_fallback_runtime(AuthError("no key", provider="anthropic", code="missing_api_key"))
+    shell._fallback_model = [{"provider": "opencode-go", "model": "mimo-v2.5"}]
+    runtime = shell._resolve_fallback_runtime(AuthError("no key", provider="opencode-zen", code="missing_api_key"))
 
     assert runtime is not None
-    assert shell.model == "glm-5"
-    assert runtime["base_url"] == "https://api.z.ai/api/paas/v4"
+    assert shell.model == "mimo-v2.5"
+    assert runtime["base_url"] == "https://opencode.ai/zen/go/v1"
 
 
 def _quota_auth_error():
@@ -421,6 +429,88 @@ def test_ensure_runtime_credentials_records_quota_vs_bad_key(monkeypatch, tmp_pa
     assert bad_shell._credentials_rate_limited is False
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+def test_model_flow_nous_does_not_restore_stale_custom_api_key(tmp_path, monkeypatch):
+    import hermes_yaml as yaml
+
+    config_home = tmp_path / "hermes"
+    config_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(config_home))
+
+    config_path = config_home / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "model": {
+                    "provider": "custom",
+                    "default": "glm-5.2",
+                    "base_url": "https://api.neuralwatt.com/v1",
+                    "api_key": "${NEURALWATT_API_KEY}",
+                    "api_mode": "chat_completions",
+                }
+            },
+            sort_keys=False,
+        )
+    )
+
+    stale_config = yaml.safe_load(config_path.read_text()) or {}
+    selected_model = "deepseek/deepseek-v4-flash"
+
+    monkeypatch.setattr(
+        "hermes_cli.auth.get_provider_auth_state",
+        lambda provider: {
+            "access_token": "nous-token",
+            "portal_base_url": "https://portal.example.com",
+        },
+    )
+    monkeypatch.setattr(
+        "hermes_cli.auth.resolve_nous_runtime_credentials",
+        lambda *args, **kwargs: {
+            "base_url": "https://inference-api.nousresearch.com/v1",
+            "api_key": "nous-key",
+        },
+    )
+    monkeypatch.setattr(
+        "hermes_cli.models.get_curated_nous_model_ids",
+        lambda: [selected_model],
+    )
+    monkeypatch.setattr("hermes_cli.models_pricing.get_pricing_for_provider", lambda provider: {})
+    monkeypatch.setattr("hermes_cli.models.check_nous_free_tier", lambda **kwargs: False)
+    monkeypatch.setattr(
+        "hermes_cli.models.union_with_portal_paid_recommendations",
+        lambda model_ids, pricing, portal_url: (model_ids, pricing),
+    )
+    monkeypatch.setattr(
+        "hermes_cli.auth._prompt_model_selection",
+        lambda *args, **kwargs: selected_model,
+    )
+    monkeypatch.setattr(
+        "hermes_cli.nous_subscription.prompt_enable_tool_gateway",
+        lambda config: None,
+    )
+
+    hermes_main._model_flow_nous(stale_config, current_model="glm-5.2")
+
+    config = yaml.safe_load(config_path.read_text()) or {}
+    model = config.get("model")
+    assert model["provider"] == "nous"
+    assert model["default"] == selected_model
+    assert model["base_url"] == "https://inference-api.nousresearch.com/v1"
+    assert "api_key" not in model
+    assert "api_mode" not in model
+
+
 def _seed_stale_custom_model(tmp_path, monkeypatch):
     import hermes_yaml as yaml
 
@@ -445,6 +535,12 @@ def _seed_stale_custom_model(tmp_path, monkeypatch):
     )
     (config_home / ".env").write_text("")
     return config_path
+
+
+
+
+
+
 
 
 def test_codex_provider_uses_config_model(monkeypatch):
@@ -540,6 +636,14 @@ def test_custom_entry_model_swap_re_resolves_reasoning(monkeypatch):
     assert shell._ensure_runtime_credentials() is True
     assert shell.model == "real-model"
     assert shell.reasoning_config["effort"] == "high"
+
+
+
+
+
+
+
+
 
 
 def test_model_flow_custom_saves_verified_v1_base_url(monkeypatch):
@@ -645,9 +749,67 @@ def test_model_flow_custom_persists_selected_api_mode(monkeypatch):
     assert saved_env[key_env] == "test-key"
 
 
+def test_cmd_model_forwards_nous_login_tls_options(monkeypatch):
+    monkeypatch.setattr(hermes_main, "_require_tty", lambda *a: None)
+    monkeypatch.setattr(
+        "hermes_cli.config.load_config",
+        lambda: {"model": {"default": "gpt-5", "provider": "nous"}},
+    )
+    monkeypatch.setattr("hermes_cli.config.save_config", lambda cfg: None)
+    monkeypatch.setattr("hermes_cli.config.get_env_value", lambda key: "")
+    monkeypatch.setattr("hermes_cli.config.save_env_value", lambda key, value: None)
+    monkeypatch.setattr("hermes_cli.auth.resolve_provider", lambda requested, **kwargs: "nous")
+    monkeypatch.setattr("hermes_cli.auth.get_provider_auth_state", lambda provider_id: None)
+    monkeypatch.setattr(hermes_main, "_prompt_provider_choice", lambda choices, **kwargs: 0)
+    monkeypatch.setattr(hermes_cli_main_provider_setup, "_prompt_provider_choice", lambda choices, **kwargs: 0)
+
+    captured = {}
+
+    def _fake_login(login_args, provider_config):
+        captured["portal_url"] = login_args.portal_url
+        captured["inference_url"] = login_args.inference_url
+        captured["client_id"] = login_args.client_id
+        captured["scope"] = login_args.scope
+        captured["no_browser"] = login_args.no_browser
+        captured["timeout"] = login_args.timeout
+        captured["ca_bundle"] = login_args.ca_bundle
+        captured["insecure"] = login_args.insecure
+
+    monkeypatch.setattr("hermes_cli.auth._login_nous", _fake_login)
+
+    hermes_main.cmd_model(
+        SimpleNamespace(
+            portal_url="https://portal.nousresearch.com",
+            inference_url="https://inference.nousresearch.com/v1",
+            client_id="hermes-local",
+            scope="openid profile",
+            no_browser=True,
+            timeout=7.5,
+            ca_bundle="/tmp/local-ca.pem",
+            insecure=True,
+        )
+    )
+
+    assert captured == {
+        "portal_url": "https://portal.nousresearch.com",
+        "inference_url": "https://inference.nousresearch.com/v1",
+        "client_id": "hermes-local",
+        "scope": "openid profile",
+        "no_browser": True,
+        "timeout": 7.5,
+        "ca_bundle": "/tmp/local-ca.pem",
+        "insecure": True,
+    }
+
+
 # ---------------------------------------------------------------------------
 # _auto_provider_name — unit tests
 # ---------------------------------------------------------------------------
+
+
+
+
+
 
 
 def test_save_custom_provider_uses_provided_name(monkeypatch, tmp_path):
@@ -667,8 +829,7 @@ def test_save_custom_provider_uses_provided_name(monkeypatch, tmp_path):
     monkeypatch.setattr("hermes_cli.config.save_config", _save)
 
     _save_custom_provider("http://localhost:11434/v1", name="Ollama")
-    from hermes_cli.config_providers import get_compatible_custom_providers
-    entries = get_compatible_custom_providers(saved)
+    entries = saved.get("custom_providers", [])
     assert len(entries) == 1
     assert entries[0]["name"] == "Ollama"
 
@@ -693,11 +854,12 @@ def test_save_custom_provider_references_the_key_instead_of_inlining_it(monkeypa
         key_env="HERMES_CUSTOM_LOCALHOST_11434_API_KEY",
     )
 
-    from hermes_cli.config_providers import get_compatible_custom_providers
-    entry = get_compatible_custom_providers(saved)[0]
+    entry = saved["custom_providers"][0]
     assert entry["key_env"] == "HERMES_CUSTOM_LOCALHOST_11434_API_KEY"
     assert "api_key" not in entry
     assert "sk-secret" not in yaml.safe_dump(saved)
+
+
 
 
 def test_custom_endpoint_key_env_is_a_valid_posix_name_for_ip_endpoints():
@@ -713,3 +875,4 @@ def test_custom_endpoint_key_env_is_a_valid_posix_name_for_ip_endpoints():
 
     for identity in ("127.0.0.1_8080", "0.0.0.0", "10.0.0.7:11434", "", "-–-"):
         assert _ENV_VAR_NAME_RE.match(custom_endpoint_key_env(identity)), identity
+

@@ -43,8 +43,11 @@ def _read_cfg(home):
 
 class TestRegistry:
     def test_every_capability_has_legacy_gate(self):
+        # llm.side_question, llm.session_fork and conversation.cards postdate the consent flow: declare +
+        # consent is their only gate.
         for spec in CAPABILITY_REGISTRY.values():
-            assert spec.legacy_path, spec.id
+            assert bool(spec.legacy_path) is (
+                spec.id not in {"llm.side_question", "llm.session_fork", "conversation.cards"}), spec.id
             assert spec.description
 
 
@@ -119,12 +122,12 @@ class TestDeclarationParsing:
             group="hermes_agent.plugins",
             dist=SimpleNamespace(
                 version="1.2.3",
-                metadata={"Summary": "Chooses a local model"},
+                metadata={"Summary": "Names gateway threads"},
             ),
             load=load,
         )
         capability_ep = SimpleNamespace(
-            name="thread-namer.llm.model_override",
+            name="thread-namer.gateway.platform_actions",
             value="thread_namer.plugin:register",
             group="hermes_agent.plugin_capabilities",
             load=load,
@@ -140,8 +143,8 @@ class TestDeclarationParsing:
         assert len(manifests) == 1
         assert manifests[0].name == "thread-namer"
         assert manifests[0].version == "1.2.3"
-        assert manifests[0].description == "Chooses a local model"
-        assert manifests[0].capabilities == ["llm.model_override"]
+        assert manifests[0].description == "Names gateway threads"
+        assert manifests[0].capabilities == ["gateway.platform_actions"]
         load.assert_not_called()
 
 
@@ -295,6 +298,21 @@ class TestLegacyGateCompat:
             encoding="utf-8",
         )
         assert plugin_capability_granted("oldplug", "llm.model_override") is True
+
+    def test_consent_only_capability_ignores_allow_keys(self, hermes_home):
+        """``llm.side_question`` has no legacy key: an ``allow_*`` lookalike (or any other
+        entry content) never opens it; only a recorded grant does."""
+        (hermes_home / "config.yaml").write_text(
+            "plugins:\n  entries:\n    newplug:\n"
+            "      llm:\n        allow_side_question: true\n",
+            encoding="utf-8",
+        )
+        assert plugin_capability_granted("newplug", "llm.side_question") is False
+        record_consent("freshplug", ["llm.side_question"], ["llm.side_question"])
+        entry = _read_cfg(hermes_home)["plugins"]["entries"]["freshplug"]
+        assert entry["granted_capabilities"] == ["llm.side_question"]
+        assert "llm" not in entry  # no legacy key to mirror the grant into
+        assert plugin_capability_granted("freshplug", "llm.side_question") is True
 
     def test_legacy_false_stays_denied(self, hermes_home):
         (hermes_home / "config.yaml").write_text(

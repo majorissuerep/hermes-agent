@@ -47,7 +47,7 @@ class TestAgentCloseMethod:
             agent._active_children_lock = threading.Lock()
             agent.client = None
 
-            with patch("tools.process_registry.process_registry") as mock_registry, \
+            with patch("terminal_backends.process_registry.process_registry") as mock_registry, \
                  patch("run_agent.cleanup_vm") as mock_cleanup_vm, \
                  patch("run_agent.cleanup_browser") as mock_cleanup_browser, \
                  patch("tools.computer_use.tool.release_computer_use_session") as mock_cleanup_cua:
@@ -95,7 +95,7 @@ class TestAgentCloseMethod:
             agent.client = None
 
             with patch(
-                "tools.process_registry.process_registry.list_sessions",
+                "terminal_backends.process_registry.process_registry.list_sessions",
                 side_effect=RuntimeError("process cleanup failed"),
             ), patch(
                 "tools.computer_use.tool.release_computer_use_session",
@@ -190,7 +190,80 @@ class TestAgentCloseMethod:
 class TestGatewayCleanupWiring:
     """Verify gateway lifecycle calls close() on agents."""
 
+    def test_gateway_stop_calls_close(self):
+        """gateway stop() should call close() on all running agents."""
+        import asyncio
+        import threading
+        from unittest.mock import MagicMock, patch
 
+        from gateway.config import GatewayConfig
+        from gateway.run import GatewayRunner
+
+        runner = object.__new__(GatewayRunner)
+        runner._running = True
+        runner._running_agents = {}
+        # __init__ always binds ``config``; the shutdown notice now walks every served
+        # profile's configured home channels from it, not just the live adapters.
+        runner.config = GatewayConfig()
+        runner.adapters = {}
+        runner._background_tasks = set()
+        runner._pending_messages = {}
+        runner._pending_model_notes = {}
+        runner._shutdown_event = asyncio.Event()
+        runner._exit_reason = None
+        runner._exit_code = None
+        runner._stop_task = None
+        runner._draining = False
+        runner._restart_requested = False
+        runner._restart_task_started = False
+        runner._restart_detached = False
+        runner._restart_via_service = False
+        runner._restart_drain_timeout = 0.1
+        runner._voice_mode = {}
+        runner._session_model_overrides = {}
+        runner._busy_input_mode = "interrupt"
+        runner._agent_cache = {}
+        runner._agent_cache_lock = threading.Lock()
+        runner._update_runtime_status = MagicMock()
+
+        mock_agent_1 = MagicMock()
+        mock_agent_2 = MagicMock()
+        runner._running_agents = {
+            "session-1": mock_agent_1,
+            "session-2": mock_agent_2,
+        }
+
+        loop = asyncio.new_event_loop()
+        try:
+            with patch("gateway.status.remove_pid_file"), \
+                 patch("gateway.status.write_runtime_status"), \
+                 patch("tools.terminal_tool.cleanup_all_environments"), \
+                 patch("browser.session_lifecycle.cleanup_all_browsers"):
+                loop.run_until_complete(GatewayRunner.stop(runner))
+        finally:
+            loop.close()
+
+        mock_agent_1.close.assert_called()
+        mock_agent_2.close.assert_called()
+
+    def test_evict_does_not_call_close(self):
+        """_evict_cached_agent() should NOT call close() — it's also used
+        for non-destructive refreshes (model switch, branch, fallback)."""
+        import threading
+        from unittest.mock import MagicMock
+
+        from gateway.run import GatewayRunner
+
+        runner = object.__new__(GatewayRunner)
+        runner._agent_cache_lock = threading.Lock()
+
+        mock_agent = MagicMock()
+        runner._agent_cache = {"session-key": (mock_agent, 12345)}
+
+        GatewayRunner._evict_cached_agent(runner, "session-key")
+
+        mock_agent.close.assert_not_called()
+        assert "session-key" not in runner._agent_cache
 
 
 class TestDelegationCleanup:
@@ -205,7 +278,7 @@ class TestDelegationCleanup:
             set_hermes_home_override,
         )
         from agent import relay_runtime
-        from tools.delegate_tool import _run_single_child
+        from agent.subagents.spawn import _run_single_child
 
         parent = MagicMock()
         parent._active_children = []
@@ -250,7 +323,7 @@ class TestDelegationCleanup:
         from unittest.mock import MagicMock
 
         from agent import relay_runtime
-        from tools.delegate_tool import _run_single_child
+        from agent.subagents.spawn import _run_single_child
 
         parent = MagicMock()
         parent._active_children = []
@@ -288,7 +361,7 @@ class TestDelegationCleanup:
             reset_hermes_home_override,
             set_hermes_home_override,
         )
-        from tools.delegate_tool import _run_single_child
+        from agent.subagents.spawn import _run_single_child
 
         relay_runtime._reset_for_tests()
         profile_home = tmp_path / "profile-timeout"
@@ -306,7 +379,7 @@ class TestDelegationCleanup:
         parent._active_children.append(child)
         relay_host = MagicMock()
         monkeypatch.setattr(relay_runtime, "get_runtime", lambda **_kwargs: relay_host)
-        monkeypatch.setattr("tools.delegate_tool._get_child_timeout", lambda: 2)
+        monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 2)
 
         # The parent's cap must not elapse before the worker thread has opened the child's turn, or
         # the "late result" scenario degrades into "child never started" on a loaded runner. Gate the
@@ -316,16 +389,16 @@ class TestDelegationCleanup:
                 child_started.wait(timeout=5)
                 return super().wait(timeout)
 
-        from tools import delegate_tool
+        from agent.subagents import spawn as delegate_tool
 
-        real_start_heartbeat = delegate_tool._start_heartbeat
+        real_heartbeat = delegate_tool._Heartbeat
 
         def start_gated_heartbeat(*args, **kwargs):
-            heartbeat = real_start_heartbeat(*args, **kwargs)
+            heartbeat = real_heartbeat(*args, **kwargs)
             heartbeat.settled = _GatedSettle()
             return heartbeat
 
-        monkeypatch.setattr(delegate_tool, "_start_heartbeat", start_gated_heartbeat)
+        monkeypatch.setattr(delegate_tool, "_Heartbeat", start_gated_heartbeat)
 
         def run_conversation(**kwargs):
             lease = relay_runtime.SESSION_COORDINATOR.acquire_conversation(

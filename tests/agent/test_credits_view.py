@@ -1,10 +1,17 @@
-"""The shared credits view retains balance, identity and account-specific top-up URLs."""
+"""Tests for the /credits command — shared view core + gateway handler.
+
+`/credits` is the focused money surface (balance in, top-up out). These tests
+exercise the surface-agnostic `build_credits_view()` core and assert the gateway
+handler renders the block + tappable top-up URL + no-wait copy. The CLI panel is
+a thin wrapper over the same view (interactive prompt_toolkit modal — covered by
+the view-core tests plus manual verification).
+"""
 
 from __future__ import annotations
 
 import pytest
 
-from agent.account_usage import build_credits_view
+from agent.account_usage_nous import build_credits_view
 from hermes_cli.nous_account import NousPortalAccountInfo, NousPaidServiceAccessInfo
 
 def _account(**kwargs) -> NousPortalAccountInfo:
@@ -54,3 +61,35 @@ def test_view_built_with_org_pinned_url_and_identity(_logged_in_account):
     assert "alice@example.test" in view.identity_line and "Acme Inc" in view.identity_line
     assert view.depleted is False
     assert "$30.00" in "\n".join(view.balance_lines)
+
+# ── gateway _handle_topup_command (the messaging billing surface) ────────────
+
+class _FakeEvent:
+    pass
+
+def _make_gateway_stub():
+    """Minimal object exposing the mixin's _handle_topup_command."""
+    from gateway.slash_commands import GatewaySlashCommandsMixin
+
+    class _Stub(GatewaySlashCommandsMixin):
+        def __init__(self):
+            pass
+
+    return _Stub()
+
+
+def test_topup_reports_a_failed_account_fetch_as_unreachable_not_an_empty_balance(_logged_in_account):
+    import asyncio
+
+    from hermes_cli.nous_billing import BillingLookupFailure
+
+    _logged_in_account(_account(source="error", fresh=False, error="HTTP Error 503: Service Unavailable",
+                                failure=BillingLookupFailure.RETRYABLE))
+    view = build_credits_view()
+    assert view.logged_in is False and view.failure is BillingLookupFailure.RETRYABLE
+
+    reply = asyncio.run(_make_gateway_stub()._handle_topup_command(_FakeEvent()))
+    assert "billing service" in reply
+    assert "balance" not in reply.lower() and "Not logged into" not in reply
+
+# ── command registry ────────────────────────────────────────────────────────

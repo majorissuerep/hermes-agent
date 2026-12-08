@@ -49,22 +49,51 @@ def test_wake_dependencies_and_runtime_gate_agree_on_supported_targets():
 
 def test_direct_overrides_preserve_the_declared_exact_version():
     from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
 
     root = Path(__file__).resolve().parents[1]
     metadata = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8-sig"))
     locked = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8-sig"))
-    direct = {req.name: req for spec in metadata["project"]["dependencies"]
+    # uv.lock records normalized names; pyproject keeps the declared spelling (Pillow).
+    direct = {canonicalize_name(req.name): req for spec in metadata["project"]["dependencies"]
               if (req := Requirement(spec)).specifier}
     for spec in metadata["tool"]["uv"].get("override-dependencies", []):
         override = Requirement(spec)
-        requirement = direct.get(override.name)
+        name = canonicalize_name(override.name)
+        requirement = direct.get(name)
         if requirement is None or not any(s.operator == "==" for s in requirement.specifier):
             continue
         assert override.specifier == requirement.specifier, (
             f"{override.name}: override {override.specifier} contradicts exact requirement {requirement.specifier}"
         )
-        versions = {row["version"] for row in locked["package"] if row["name"] == override.name}
+        versions = {row["version"] for row in locked["package"] if canonicalize_name(row["name"]) == name}
         assert versions and all(version in requirement.specifier for version in versions)
+
+
+def test_matrix_extra_not_in_all():
+    """The [matrix] extra pulls `mautrix[encryption]` -> `python-olm`,
+    which has Linux-only wheels and no native build path on Windows or
+    modern macOS (archived libolm, C++ errors with Clang 21+).
+
+    With matrix in [all], `uv sync --locked` on Windows tried to build
+    python-olm from sdist and failed on `make`. As of 2026-05-12 the
+    [matrix] extra is excluded from [all] entirely and installs on first
+    use (pm.ensure_import("matrix")), where the user is expected to have
+    a toolchain.
+    """
+    optional_dependencies = _load_optional_dependencies()
+
+    assert "matrix" in optional_dependencies, "[matrix] extra must still exist for `uv sync --extra matrix`"
+    # Must NOT appear in [all] in any form — neither unconditional nor
+    # platform-gated. Lazy-install handles it.
+    matrix_in_all = [
+        dep for dep in optional_dependencies["all"]
+        if "matrix" in dep
+    ]
+    assert not matrix_in_all, (
+        "matrix must not appear in [all] — it installs on first use via "
+        f"pm.ensure_import('matrix'). Found: {matrix_in_all}"
+    )
 
 
 def test_lazy_installable_extras_excluded_from_all():
@@ -89,9 +118,12 @@ def test_lazy_installable_extras_excluded_from_all():
         "voice",  # faster-whisper / sounddevice / numpy (composes stt-whisper + audio-io)
         "stt-whisper",
         "modal", "daytona", "vercel",
+        "messaging", "slack", "matrix", "matrix-e2ee", "feishu",
+        "telegram", "discord",
         "wake", "wake-openwakeword", "wake-sherpa", "wake-porcupine",
+        "google-chat",
+        "keychain",  # keyring — vault key in the OS keychain, installed by `hermes vault key migrate`
         "mistral",  # mistralai — Voxtral STT/TTS, lazy-installed (stt.mistral / tts.mistral)
-        # lancedb-memory moved to plugin-declared pip_dependencies (PM); no pyproject extra anymore.
     }
     all_extra_specs = optional_dependencies["all"]
     for extra in lazy_covered_extras:

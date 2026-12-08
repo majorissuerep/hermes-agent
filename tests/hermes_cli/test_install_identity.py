@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from gateway.hosted_rooms import local_authority_gateway_id
 from hermes_cli import install_identity
 from hermes_cli.install_identity import read_or_create_install_id
 
@@ -22,15 +23,15 @@ def _race_first_install_id(
     if start_barrier is not None:
         start_barrier.wait(timeout=10)
     if writer_entered is not None:
-        import utils
-        original_mkstemp = utils.tempfile.mkstemp
+        import utils.files
+        original_mkstemp = utils.files.tempfile.mkstemp
 
         def held_mkstemp(*args, **kwargs):
             writer_entered.set()
             assert release_writer.wait(timeout=10)
             return original_mkstemp(*args, **kwargs)
 
-        utils.tempfile.mkstemp = held_mkstemp
+        utils.files.tempfile.mkstemp = held_mkstemp
     results.put(read_or_create_install_id(root))
 
 
@@ -111,7 +112,7 @@ def test_independent_first_callers_return_the_single_committed_identity(tmp_path
         "_INSTALL_ID_CACHE",
         {"root": None, "value": None},
     )
-    assert read_or_create_install_id(tmp_path) == persisted
+    assert local_authority_gateway_id() == f"install:{persisted}"
 
 
 def test_concurrent_corrupt_file_repair_returns_one_committed_identity(tmp_path):

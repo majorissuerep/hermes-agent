@@ -1,6 +1,6 @@
 """Tests for pre_approval_request / post_approval_response plugin hooks.
 
-These hooks fire in tools/approval.py::check_all_command_guards whenever a
+These hooks fire in approval/gate.py::check_all_command_guards whenever a
 dangerous command needs user approval. They are observer-only (return values
 ignored) and must fire on BOTH the CLI-interactive path and the async gateway
 path, so external tools like macOS notifiers can be alerted regardless of
@@ -10,12 +10,12 @@ from unittest.mock import patch
 
 import pytest
 
-import tools.approval as approval_module
-from tools import approval_context
-from tools import approval_smart
-from tools.approval import check_all_command_guards, check_execute_code_guard, clear_session
-from tools.approval_context import set_current_session_key
-from tools.approval_prompt import request_elicitation_consent
+import approval.gate as approval_module
+from approval import context as approval_context
+from approval import smart as approval_smart
+from approval.gate import check_all_command_guards, check_execute_code_guard, clear_session
+from approval.context import set_current_session_key
+from approval.prompt import request_elicitation_consent
 from tools.file_tools_write_guards import _request_protected_instruction_approval
 
 
@@ -23,8 +23,8 @@ from tools.file_tools_write_guards import _request_protected_instruction_approva
 def isolated_session(monkeypatch, tmp_path):
     """Give each test a fresh session_key, clean approval-state, and isolated
     HERMES_HOME so the real user's command_allowlist doesn't leak in."""
-    import tools.approval as _am
-    from tools import approval_context
+    import approval.gate as _am
+    from approval import context as approval_context
 
     session_key = "test:session:approval_hooks"
     token = set_current_session_key(session_key)
@@ -56,7 +56,7 @@ class TestCliPathFiresHooks:
         self, isolated_session, monkeypatch
     ):
         monkeypatch.setenv("HERMES_INTERACTIVE", "1")
-        monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
         monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
         # approvals.mode=manual so we actually reach the prompt site
         monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
@@ -97,7 +97,7 @@ class TestCliPathFiresHooks:
 
     def test_deny_reported_to_post_hook(self, isolated_session, monkeypatch):
         monkeypatch.setenv("HERMES_INTERACTIVE", "1")
-        monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
         monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
         monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
 
@@ -126,7 +126,7 @@ class TestCliPathFiresHooks:
         reaching the user. Hooks are observer-only and safety-critical
         behavior must be preserved."""
         monkeypatch.setenv("HERMES_INTERACTIVE", "1")
-        monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
         monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
         monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
 
@@ -149,7 +149,7 @@ class TestSmartModeFiresHooks:
     def _configure(self, monkeypatch, verdict):
         monkeypatch.setenv("HERMES_INTERACTIVE", "1")
         monkeypatch.setenv("HERMES_EXEC_ASK", "1")
-        monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
         monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
         monkeypatch.setattr(approval_module, "_YOLO_MODE_FROZEN", False)
         monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
@@ -309,7 +309,7 @@ class TestSmartModeFiresHooks:
         verdicts = iter(("approve", "deny"))
         monkeypatch.setenv("HERMES_INTERACTIVE", "1")
         monkeypatch.setenv("HERMES_EXEC_ASK", "1")
-        monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
         monkeypatch.setattr(approval_module, "_YOLO_MODE_FROZEN", False)
         monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
         monkeypatch.setattr(approval_smart, "_smart_approve", lambda *_: next(verdicts))
@@ -364,17 +364,17 @@ class TestClassicCliPromptsFireGatewayTwinHooks:
         monkeypatch.setattr(approval_context, "_get_approval_config",
                             lambda: {"mode": "manual", "timeout": 60})
         # Gateway twin: the notifier answers "once" as soon as the card is sent.
-        monkeypatch.setenv("HERMES_SESSION_PLATFORM", "tui")
-        approval_module.register_session_notify(
-            isolated_session, lambda _data: approval_module.resolve_session_approval(isolated_session, "once"))
+        monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
+        approval_module.register_gateway_notify(
+            isolated_session, lambda _data: approval_module.resolve_gateway_approval(isolated_session, "once"))
         try:
             result, gateway_hooks = _capture_hooks(run)
         finally:
-            approval_module.unregister_session_notify(isolated_session)
+            approval_module.unregister_gateway_notify(isolated_session)
         assert result == approved
 
         # Classic CLI: the prompt_toolkit panel callback registered on the agent thread answers "once".
-        monkeypatch.delenv("HERMES_SESSION_PLATFORM")
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION")
         set_approval_callback(lambda *_a, **_kw: "once")
         try:
             result, cli_hooks = _capture_hooks(run)
@@ -388,7 +388,7 @@ class TestClassicCliPromptsFireGatewayTwinHooks:
 
     def test_protected_write_without_a_human_channel_fires_no_hooks(self, isolated_session, monkeypatch):
         """Fail-closed with no panel callback: nobody is waiting, so observers hear nothing."""
-        monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
         monkeypatch.setattr("tools.terminal_tool._get_approval_callback", lambda: None)
         result, captured = _capture_hooks(lambda: _request_protected_instruction_approval(["AGENTS.md"]))
         assert result is not None and "has NOT consented" in result

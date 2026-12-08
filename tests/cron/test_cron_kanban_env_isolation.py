@@ -185,17 +185,18 @@ class TestKanbanGatesRespectContext:
 
     def test_toolset_force_add_suppressed(self, worker_env):
         from agent.delegation_context import non_dispatcher_owned_context
-        import model_tools
+        from tools import toolsets
 
-        assert model_tools._is_dispatcher_owned_worker() is True
+        assert toolsets._is_dispatcher_owned_worker() is True
         with non_dispatcher_owned_context():
-            assert model_tools._is_dispatcher_owned_worker() is False
+            assert toolsets._is_dispatcher_owned_worker() is False
 
 
 # ---------------------------------------------------------------------------
 # run_job wiring
 # ---------------------------------------------------------------------------
 
+@pytest.mark.usefixtures("cron_owner")
 class TestRunJobKanbanIsolation:
     @staticmethod
     def _install_stubs(monkeypatch, observed: dict, agent_cls=None):
@@ -243,6 +244,8 @@ class TestRunJobKanbanIsolation:
         monkeypatch.setattr(
             sched, "_build_job_prompt", lambda job, prerun_script=None, **kw: "hi"
         )
+        monkeypatch.setattr(sched_delivery, "_resolve_origin", lambda job: None)
+        monkeypatch.setattr(sched, "_resolve_delivery_target", lambda job: None)
         monkeypatch.setattr(
             sched, "_resolve_cron_enabled_toolsets", lambda job, cfg: None
         )

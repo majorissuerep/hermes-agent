@@ -54,7 +54,7 @@ def current_provider_owns_vendor(model_name: str, current_provider: str) -> bool
     switch there". Aggregators, custom endpoints and multi-vendor resellers (nvidia, alibaba, ...)
     have no single native vendor and are skipped."""
     from hermes_cli.model_normalize import detect_vendor
-    from hermes_cli.models import _AGGREGATOR_PROVIDERS, _PROVIDER_MODELS, normalize_provider
+    from hermes_cli.models import _AGGREGATOR_PROVIDERS, normalize_provider, static_catalog
 
     provider = (current_provider or "").strip().lower()
     if provider in _SKIP or provider.startswith("custom:"):
@@ -67,7 +67,7 @@ def current_provider_owns_vendor(model_name: str, current_provider: str) -> bool
         return False
     # An id the classifier cannot place (Bedrock ``us.anthropic.claude-…``) is evidence the
     # provider is NOT single-vendor; only a fully classified, single-vendor catalog owns the name.
-    native = {detect_vendor(mid) for mid in _PROVIDER_MODELS.get(normalized, ())}
+    native = {detect_vendor(mid) for mid in static_catalog(normalized)}
     return native == {vendor}
 
 
@@ -75,16 +75,17 @@ def provider_has_credentials(provider: str) -> bool:
     """Whether *provider* can be switched to without the user typing a key: env/.env key, auth
     store login, or a usable credential-pool entry. ``custom``/``custom:*`` targets only come out
     of the ladder when the user declared them in config, so they count as authenticated."""
-    from hermes_cli.auth import get_auth_status, _registry_lookup
+    from hermes_cli.auth import get_auth_status, has_usable_secret
+    from hermes_cli.config import get_env_value_prefer_dotenv
 
     pid = (provider or "").strip().lower()
     if not pid:
         return False
     if pid == "custom" or pid.startswith("custom:"):
         return True
-    if _registry_lookup(pid) is None:
-        return False
     try:
+        if pid == "openrouter" and has_usable_secret(get_env_value_prefer_dotenv("OPENROUTER_API_KEY")):
+            return True
         status = get_auth_status(pid) or {}
         if status.get("logged_in") or status.get("configured"):
             return True
@@ -94,47 +95,3 @@ def provider_has_credentials(provider: str) -> bool:
         return bool(pool.has_credentials() and pool.has_available())
     except Exception:
         return False
-
-
-def connected_routing_aggregator() -> Optional[str]:
-    """Only an unambiguous, connected inference route may receive an unqualified vendor slug."""
-    from hermes_cli.models import _AGGREGATOR_PROVIDERS
-
-    connected = [pid for pid in sorted(_AGGREGATOR_PROVIDERS) if provider_has_credentials(pid)]
-    return connected[0] if len(connected) == 1 else None
-
-
-def detection_candidates(name: str, current_provider: str):
-    """Yield ``(provider, model)`` guesses in ladder order; ``None`` means the current provider's own
-    catalog owns the name (stop, stay)."""
-    from hermes_cli.models import (
-        detect_static_provider_for_model, _static_catalog_matches, _model_in_provider_catalog,
-        _provider_keys, _find_openrouter_slug, _resolve_provider_prefix,
-    )
-
-    static_match = detect_static_provider_for_model(name, current_provider)
-    if static_match:
-        yield static_match
-        # Sibling catalogs listing the same slug (openai-api / openai-codex share the gpt-5.6
-        # family): the credential gate downstream takes the first one the user can actually use.
-        for sibling in _static_catalog_matches(name, current_provider):
-            if sibling != static_match:
-                yield sibling
-    if _model_in_provider_catalog(name.lower(), _provider_keys(current_provider)):
-        yield None
-        return
-
-    # OpenRouter catalog (exact slug, then bare model part).
-    from hermes_cli.auth import _registry_lookup
-    or_slug = _find_openrouter_slug(name) if _registry_lookup("openrouter") is not None else None
-    if or_slug:
-        if current_provider == "openrouter" and or_slug == name:
-            yield None  # already on openrouter with matching name
-            return
-        yield ("openrouter", or_slug)
-
-    # Explicit ``vendor/model`` prefix naming a configured provider — AFTER the OpenRouter lookup so
-    # aggregator-native slugs (``deepseek/deepseek-chat``) keep their routing.
-    prefixed = _resolve_provider_prefix(name)
-    if prefixed:
-        yield prefixed

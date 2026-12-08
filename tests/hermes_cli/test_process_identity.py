@@ -26,7 +26,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from hermes_platform import child_processes as pi
+from hermes_cli import process_identity as pi
 
 
 class _FakeNoSuchProcess(Exception):
@@ -101,6 +101,15 @@ def test_install_id_stable_and_path_scoped():
     assert len(a) == 12
 
 
+def test_install_id_hashes_the_install_root_the_cli_resolves(monkeypatch):
+    from hermes_cli import _startup_fast
+
+    repo = Path(__file__).resolve().parents[2]
+    assert pi.install_id() == pi.install_id(repo)  # an existing install keeps its id
+    monkeypatch.setattr(_startup_fast, "project_root_str", lambda: "/opt/relocated-hermes")
+    assert pi.install_id() == pi.install_id(Path("/opt/relocated-hermes"))
+
+
 # ---------------------------------------------------------------------------
 # Ledger
 # ---------------------------------------------------------------------------
@@ -135,6 +144,17 @@ def test_register_self_writes_and_prunes_dead(tmp_path):
     assert me["create_time"] == pytest.approx(50.0, abs=0.01)
 
 
+def test_register_self_survives_non_utf8_argv(tmp_path):
+    ledger = tmp_path / "spawn-ledger.json"
+    fake = _fake_psutil({999: 50.0})
+    bad_argv = ["hermes", "serve", os.fsdecode(b"/tmp/project-\xff")]  # surrogate-escaped path
+    with patch.dict(sys.modules, {"psutil": fake}), \
+         patch.object(pi, "_ledger_path", return_value=ledger), \
+         patch.object(pi.os, "getpid", return_value=999), \
+         patch.object(sys, "argv", bad_argv):
+        assert pi.register_self("serve", project_root=Path("/x/install")) is True
+    me = next(e for e in json.loads(ledger.read_text(encoding="utf-8")) if e["pid"] == 999)
+    assert me["argv"] == " ".join(bad_argv)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are platform-specific")
@@ -167,6 +187,24 @@ def test_register_self_inherits_spawn_tag_lineage(tmp_path):
     assert me["spawner_create"] == pytest.approx(123.0, abs=0.01)
 
 
+def test_register_self_falls_back_to_desktop_parent_env(tmp_path):
+    # Legacy Desktop: no HERMES_SPAWN, but HERMES_PARENT_PID + winms marker.
+    ledger = tmp_path / "spawn-ledger.json"
+    fake = _fake_psutil({999: 50.0})
+    env = {
+        "HERMES_PARENT_PID": "888",
+        "HERMES_PARENT_START_MARKER": "winms:1755689000123",
+    }
+    with patch.dict(sys.modules, {"psutil": fake}), \
+         patch.dict(pi.os.environ, env, clear=False), \
+         patch.object(pi.os.environ, "get", pi.os.environ.get), \
+         patch.object(pi, "_ledger_path", return_value=ledger), \
+         patch.object(pi.os, "getpid", return_value=999):
+        pi.os.environ.pop(pi.SPAWN_ENV_VAR, None)
+        pi.register_self("serve", project_root=Path("/x/install"))
+    me = json.loads(ledger.read_text(encoding="utf-8"))[0]
+    assert me["spawner_pid"] == 888
+    assert me["spawner_create"] == pytest.approx(1755689000.123, abs=0.01)
 
 
 def test_corrupt_ledger_quarantined_not_rewritten_blind(tmp_path):
@@ -234,6 +272,49 @@ def test_spawner_is_dead_tristate():
         assert pi.spawner_is_dead(_entry(1, 1.0)) is None
 
 
+class TestStrictBranchStatusRead:
+    """#142085: the strict branch of ``_pid_alive_matches`` read ``Process.status()`` on Windows,
+    where psutil's NtQuerySystemInformation path does not release the GIL — under load that froze
+    every other Python thread in the process for minutes. The non-strict branch already skipped
+    the read on Windows; the strict branch must too (Windows has no POSIX zombies, so the
+    STATUS_ZOMBIE comparison had nothing to contribute there). Tested on the real host: faking
+    ``os.name`` on POSIX proves nothing about the cost on Windows."""
+
+    @staticmethod
+    def _spy_status(monkeypatch):
+        psutil = pytest.importorskip("psutil")
+        calls = []
+        real_status = psutil.Process.status
+
+        def spy(self):
+            calls.append(self.pid)
+            return real_status(self)
+
+        monkeypatch.setattr(psutil.Process, "status", spy)
+        return calls
+
+    @pytest.mark.platforms("windows")
+    def test_windows_strict_branch_skips_status(self, monkeypatch):
+        calls = self._spy_status(monkeypatch)
+        psutil = pytest.importorskip("psutil")
+        pid = os.getpid()
+        create_time = pi.process_birth(psutil.Process(pid))
+
+        assert pi._pid_alive_matches(pid, create_time, strict=True) is True
+        assert calls == []
+
+    @pytest.mark.platforms("posix")
+    def test_posix_strict_branch_still_probes_status(self, monkeypatch):
+        # Control: on POSIX a zombie keeps its create_time, so the status read is load-bearing.
+        calls = self._spy_status(monkeypatch)
+        psutil = pytest.importorskip("psutil")
+        pid = os.getpid()
+        create_time = pi.process_birth(psutil.Process(pid))
+
+        assert pi._pid_alive_matches(pid, create_time, strict=True) is True
+        assert calls == [pid]
+
+
 # ---------------------------------------------------------------------------
 # Updater rung: _ledger_reapable_backend_pids
 # ---------------------------------------------------------------------------
@@ -242,14 +323,220 @@ def _holders(*pids):
     return [(p, "python.exe", f"python.exe -m hermes_cli.main --profile p{p} serve") for p in pids]
 
 
+def test_updater_reaps_ledger_proven_orphans():
+    from hermes_cli import update_cmd_windows
+
+    entries = [
+        _entry(200, 2.0, spawner_pid=700, spawner_create=7.0),   # spawner dead → reap
+        _entry(201, 2.1, spawner_pid=500, spawner_create=5.0),   # spawner alive → keep
+        _entry(202, 2.2, purpose="chat", spawner_pid=700, spawner_create=7.0),  # not reapable purpose
+    ]
+    fake = _fake_psutil({500: 5.0})
+    with patch.dict(sys.modules, {"psutil": fake}), \
+         patch.object(pi, "ledger_entries", return_value=entries), \
+         patch.object(pi, "spawner_is_dead", wraps=pi.spawner_is_dead):
+        assert update_cmd_windows._ledger_reapable_backend_pids(_holders(200, 201, 202, 203)) == [200]
 
 
 
 
+def test_updater_ledger_rung_never_raises():
+    from hermes_cli import update_cmd_windows
+
+    with patch.object(pi, "ledger_entries", side_effect=RuntimeError("boom")):
+        assert update_cmd_windows._ledger_reapable_backend_pids(_holders(200)) == []
 
 
+def test_desktop_ssh_backend_spawn_shape_is_desktop_owned(monkeypatch):
+    """Desktop's SSH spawn is ``env HERMES_DESKTOP=1 hermes serve --isolated ... --ssh-session-token-file F``
+    with NO token env var (its tests assert the var name never appears on the wire). Missing that
+    shape made the SSH child claim ROLE_SERVE on the remote host (the #119824 shape there)."""
+    monkeypatch.setenv("HERMES_DESKTOP", "1")
+    monkeypatch.delenv("HERMES_DASHBOARD_SESSION_TOKEN", raising=False)
+    ssh_argv = ["serve", "--isolated", "--host", "127.0.0.1", "--port", "0",
+                "--ssh-session-token-file", "/home/u/.hermes/desktop-ssh/abc.token"]
+
+    assert pi.is_desktop_owned_backend(ssh_argv) is True
+    monkeypatch.setattr(sys, "argv", ["hermes", *ssh_argv])
+    assert pi.is_desktop_owned_backend() is True
+    # The bare inherited flag (a Desktop terminal pane running `hermes serve`) is still not ownership.
+    assert pi.is_desktop_owned_backend(["serve", "--host", "127.0.0.1", "--port", "0"]) is False
 
 
 # ---------------------------------------------------------------------------
 # Host-reclaim rung: reap_orphaned_backend_owner (#121964)
 # ---------------------------------------------------------------------------
+
+def _reap(entry_pid=555, create=55.0, procs=None, kill_fn=None, **entry_kw):
+    """Run the reclaim predicate with a faked psutil world; returns (result, kills)."""
+    entry = _entry(entry_pid, create, **entry_kw)
+    kills = []
+    fake = _fake_psutil({} if procs is None else procs)
+    with patch.dict(sys.modules, {"psutil": fake}), \
+         patch.object(pi, "ledger_entries", return_value=[entry]):
+        result = pi.reap_orphaned_backend_owner(
+            entry_pid, create, kill_fn=(kills.append if kill_fn is None else kill_fn))
+    return result, kills
+
+
+def test_reclaim_reaps_dead_spawner_owner():
+    result, kills = _reap(spawner_pid=700, spawner_create=7.0, procs={555: 55.0})
+    assert result == 555
+    assert kills == [555]
+
+
+def test_reclaim_spares_live_spawner_owner():
+    result, kills = _reap(spawner_pid=500, spawner_create=5.0, procs={555: 55.0, 500: 5.0})
+    assert result is None
+    assert kills == []
+
+
+def test_reclaim_spares_unprovable_spawner():
+    # Spawner probe itself fails (permission): unprovable means never touch.
+    import types
+
+    from unittest.mock import MagicMock
+
+    def _process(pid):
+        if pid == 500:
+            raise PermissionError(pid)
+        proc = MagicMock()
+        proc.create_time.return_value = 55.0
+        return proc
+
+    fake = types.SimpleNamespace(Process=_process, NoSuchProcess=_FakeNoSuchProcess)
+    with patch.dict(sys.modules, {"psutil": fake}), \
+         patch.object(pi, "ledger_entries",
+                      return_value=[_entry(555, 55.0, spawner_pid=500, spawner_create=5.0)]):
+        assert pi.reap_orphaned_backend_owner(555, 55.0, kill_fn=lambda pid: None) is None
+
+
+def test_reclaim_reaps_null_spawner_orphan_to_init():
+    from hermes_cli import dashboard_procs
+
+    with patch.object(dashboard_procs, "_process_ppid", return_value=1), \
+         patch.object(dashboard_procs, "_lock_owned_serve_pids", return_value=set()):
+        # Ancient orphan: create_time far past vs real clock → past the lock-write grace.
+        result, kills = _reap(procs={555: 1000.0}, create=1000.0)
+    assert result == 555
+    assert kills == [555]
+
+
+def test_reclaim_spares_null_spawner_with_live_parent():
+    from hermes_cli import dashboard_procs
+
+    with patch.object(dashboard_procs, "_process_ppid", return_value=1234):
+        result, kills = _reap(procs={555: 55.0})
+    assert result is None
+    assert kills == []
+
+
+def test_reclaim_spares_lock_claimed_orphan():
+    """A valid backend.lock.json claims the PID: another session owns it, never kill."""
+    from hermes_cli import dashboard_procs
+
+    with patch.object(dashboard_procs, "_process_ppid", return_value=1), \
+         patch.object(dashboard_procs, "_lock_owned_serve_pids", return_value={555}):
+        result, kills = _reap(procs={555: 1000.0}, create=1000.0)
+    assert result is None
+    assert kills == []
+
+
+def test_reclaim_spares_interactive_purposes_and_self():
+    result, kills = _reap(purpose="chat", spawner_pid=700, spawner_create=7.0,
+                          procs={555: 55.0})
+    assert (result, kills) == (None, [])
+    with patch.object(pi.os, "getpid", return_value=555):
+        result, kills = _reap(spawner_pid=700, spawner_create=7.0, procs={555: 55.0})
+    assert (result, kills) == (None, [])
+
+
+def test_reclaim_ignores_unknown_pid_and_never_raises():
+    with patch.dict(sys.modules, {"psutil": _fake_psutil({555: 55.0})}), \
+         patch.object(pi, "ledger_entries", return_value=[_entry(555, 55.0)]):
+        assert pi.reap_orphaned_backend_owner(999, 9.0, kill_fn=lambda pid: None) is None
+    with patch.object(pi, "ledger_entries", side_effect=RuntimeError("boom")):
+        assert pi.reap_orphaned_backend_owner(555, 55.0, kill_fn=lambda pid: None) is None
+
+
+_CONCURRENT_WRITER = r"""
+import os, subprocess, sys, time
+sys.path.insert(0, sys.argv[1])
+from hermes_cli.process_identity import register_child
+start_at, n = float(sys.argv[2]), int(sys.argv[3])
+kids = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL)
+        for _ in range(n)]
+while time.time() < start_at:
+    time.sleep(0.001)
+for kid in kids:
+    register_child(kid.pid, "ledger-race")
+print(" ".join(str(k.pid) for k in kids), flush=True)
+sys.stdin.read()  # keep the children alive until the test has read the ledger
+for kid in kids:
+    kid.kill()
+"""
+
+
+def test_concurrent_processes_never_drop_each_others_ledger_rows(tmp_path):
+    """Every spawn_owned writes the machine-wide ledger; three processes registering at once lost
+    about two thirds of their rows to each other's read-modify-write before the cross-process lock."""
+    import json
+    import time
+    from pathlib import Path
+
+    repo = str(Path(__file__).resolve().parents[2])
+    env = {**os.environ, "HERMES_HOME": str(tmp_path / "home")}
+    start_at = time.time() + 2.0
+    writers = [subprocess.Popen([sys.executable, "-c", _CONCURRENT_WRITER, repo, str(start_at), "15"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+               for _ in range(3)]
+    try:
+        pids = {int(p) for w in writers for p in w.stdout.readline().split()}
+        assert len(pids) == 45
+        rows = json.loads((tmp_path / "home" / "spawn-ledger.json").read_text(encoding="utf-8"))
+        kept = {r["pid"] for r in rows if r.get("purpose") == "ledger-race"}
+        assert kept == pids, f"{len(pids - kept)} of 45 rows lost to a concurrent writer"
+    finally:
+        for w in writers:
+            w.stdin.close()
+            w.wait(timeout=30)
+
+
+@pytest.mark.platforms("posix")  # an fcntl lock holder
+def test_a_stalled_ledger_lock_holder_never_blocks_register_child(tmp_path, monkeypatch, caplog):
+    """A holder stopped mid-write (SIGSTOP, a debugger) kept the lock: every spawn_owned on the
+    machine then waited forever. Past the timeout the row is written under the thread lock alone, and
+    that is logged once at WARNING (rows of concurrent writers can be lost meanwhile)."""
+    import fcntl
+    import logging
+    import threading
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(pi, "_LEDGER_LOCK_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(pi, "_ledger_lock_warned", False)
+    caplog.set_level(logging.DEBUG, logger=pi.logger.name)
+    ledger = pi._ledger_path()
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with open(ledger.with_name(ledger.name + ".lock"), "a+b") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX)  # the stalled holder
+        done = []
+        writer = threading.Thread(target=lambda: done.append(pi.register_child(os.getpid(), "stalled-lock")),
+                                  daemon=True)
+        writer.start()
+        writer.join(timeout=10)
+        assert done == [True], "register_child waited on a stalled lock holder"
+        assert pi.register_child(os.getpid(), "stalled-again") is True  # a second write past the lock
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "spawn ledger lock" in r.getMessage()]
+    assert len(warnings) == 1, f"{len(warnings)} warnings for two writes past a stalled lock"
+    rows = json.loads(ledger.read_text(encoding="utf-8"))
+    assert any(r.get("purpose") == "stalled-again" for r in rows), "the row was not written past the timeout"
+
+
+def test_spawned_by_this_process_fails_closed_when_macos_psutil_raises_systemerror():
+    # psutil's macOS C extension can surface a failed sysctl(KERN_PROCARGS2) as SystemError
+    # ("proc_environ returned a result with an exception set") instead of AccessDenied.
+    proc = MagicMock()
+    proc.environ.side_effect = SystemError("<built-in function proc_environ> returned a result")
+    fake = types.SimpleNamespace(Process=lambda pid: proc, Error=_FakeNoSuchProcess)
+    with patch.dict(sys.modules, {"psutil": fake}):
+        assert pi.spawned_by_this_process(4242) is False

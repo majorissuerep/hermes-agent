@@ -56,8 +56,8 @@ def _mock_response(content="Hello", finish_reason="stop", tool_calls=None, usage
 @pytest.fixture()
 def agent():
     with (
-        patch("model_tools.get_tool_definitions", return_value=_make_tool_defs("web_search")),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=_make_tool_defs("web_search")),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         a = AIAgent(
@@ -126,7 +126,7 @@ def _make_long_context_tier_error():
 
 @pytest.mark.parametrize("muted", [False, True])
 def test_long_context_retry_carrier_survives_failure_flush(agent, muted, monkeypatch):
-    from agent.warning_notifications import DiagnosticText
+    from gateway.warning_notifications import DiagnosticText
     agent._notification_config = {"display": {"suppress_warning_notifications": muted}}
     err = _make_long_context_tier_error()
     agent.client.chat.completions.create.side_effect = [err, _mock_response(content="Recovered")]

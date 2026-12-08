@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from agent.session_context import _UNSET, _VAR_MAP
+from gateway.session_context import _UNSET, _VAR_MAP
 from tools import tts_tool
 
 

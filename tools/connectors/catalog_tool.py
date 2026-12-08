@@ -1,4 +1,4 @@
-"""``manage_catalog``: a local TUI's opt-in catalog search and approval card.
+"""``manage_catalog``: a desktop chat's catalog search and install-through-the-card.
 
 ``search`` reads the plugin catalog (the Plugins tab's resolver) and the skills hub and says what is
 already installed in this chat's profile. ``install`` opens the same connection operation
@@ -21,7 +21,7 @@ _ITEM_KEYS = frozenset({"kind", "id"})
 SEARCH_LIMIT = 10
 
 NOT_HERE = (
-    "manage_catalog requires the local Ink TUI approval card. "
+    "manage_catalog is available only in the Hermes desktop app, where the approval card can be drawn. "
     "Tell the user to install from a terminal instead: `hermes plugins install <id>` for a plugin, "
     "`hermes skills install <id>` for a skill."
 )
@@ -108,7 +108,7 @@ def manage_catalog(
     card_surface: bool = False,
     installer: Any = None,
 ) -> str:
-    """``card_surface`` means the native TUI session can render and answer catalog rows."""
+    """``card_surface``: the session is a desktop chat, the one surface that draws catalog rows."""
     error = _check_args(args)
     if error:
         return tool_error(error)
@@ -164,8 +164,12 @@ def _plugin_rows(query: str) -> list[dict[str, Any]]:
     from tools.connectors.catalog import _display
 
     try:
-        installed = {str(rec["catalog"]["name"]) for rec in _read_install_metadata().values()
-                     if isinstance(rec, dict) and isinstance(rec.get("catalog"), dict) and rec["catalog"].get("name")}
+        installed: set[str] = set()
+        for rec in _read_install_metadata().values():
+            if isinstance(rec, dict):
+                cat = rec.get("catalog")
+                if isinstance(cat, dict) and cat.get("name"):
+                    installed.add(str(cat["name"]))
     except PluginOperationError:
         installed = set()
     return [{"id": e.name, "kind": "plugin", "display": _display(e.name), "tier": e.tier,
@@ -174,12 +178,12 @@ def _plugin_rows(query: str) -> list[dict[str, Any]]:
 
 
 def _skill_rows(query: str) -> list[dict[str, Any]]:
-    from tools.skills_hub import HubLockFile
+    from tools.skills_hub import HubLockFile, installed_entry
     from tools.skills_hub_github import GitHubAuth
     from tools.skills_hub_search import create_source_router, unified_search
 
-    installed = {str(e.get("identifier")) for e in HubLockFile().list_installed()}
+    installed = HubLockFile().by_identifier()
     return [{"id": r.identifier, "kind": "skill", "display": r.name,
              "tier": "official" if r.source == "official" else "community", "platforms": [],
-             "installed": r.identifier in installed}
+             "installed": installed_entry(installed, r.identifier, r.source) is not None}
             for r in unified_search(query, create_source_router(GitHubAuth()), limit=SEARCH_LIMIT)]

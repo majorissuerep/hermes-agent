@@ -6,17 +6,11 @@ setup prompt, AND `hermes tools`. These cover the third surface.
 
 from __future__ import annotations
 
-import pytest
 
 from hermes_cli.tools_config import (
     _configure_shared_metrics_interactive,
     _shared_metrics_menu_label,
     _shared_metrics_state,
-)
-
-
-unsupported_shared_metrics = pytest.mark.skip(
-    reason="Fork disables shared-metrics collection and sending"
 )
 
 
@@ -40,25 +34,17 @@ class TestMenuLabel:
 
     def test_sending_state_names_the_destination(self):
         label = _shared_metrics_menu_label(_config(enabled=True, send=True))
-        assert "sending to Nous" in label
+        assert "(sending to Nous)" in label
 
+    def test_retired_collect_only_answer_is_named_rather_than_read_off(self):
+        label = _shared_metrics_menu_label(_config(enabled=True, send=False))
+        assert "(collecting locally)" in label
 
-def test_fork_tools_toggle_does_not_prompt_or_save_requested_telemetry(monkeypatch):
-    config = _config(enabled=True, send=True)
-    monkeypatch.setattr(
-        "hermes_cli.setup.prompt_yes_no",
-        lambda *_args, **_kwargs: pytest.fail("prompted for disabled telemetry"),
-    )
-    monkeypatch.setattr(
-        "hermes_cli.tools_config.save_config",
-        lambda *_args, **_kwargs: pytest.fail("saved disabled telemetry"),
-    )
-    _configure_shared_metrics_interactive(config)
-    assert config == _config(enabled=True, send=True)
+    def test_off(self):
+        assert "(off)" in _shared_metrics_menu_label(_config(enabled=False, send=False))
 
 
 class TestToggle:
-    @unsupported_shared_metrics
     def test_enabling_send_persists(self, monkeypatch):
         config = _config(enabled=True)
         saved = {}
@@ -88,7 +74,6 @@ class TestToggle:
         _configure_shared_metrics_interactive(config)
         assert saved == []
 
-    @unsupported_shared_metrics
     def test_disabling_collection_also_disables_sending(self, monkeypatch):
         """The toggle must not leave send=true with nothing to send."""
         config = _config(enabled=True, send=True)

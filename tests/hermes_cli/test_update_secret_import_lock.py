@@ -49,10 +49,6 @@ secrets:
         f"sys.argv = {argv!r}\n"
         "import hermes_cli.main as hermes_main\n"
         f"{dispatch}"
-        "import logging\n"
-        "from hermes_logging import flush_log_queue\n"
-        "logging.getLogger('hermes.update.import_probe').warning('metadata-only updater import probe')\n"
-        "flush_log_queue()\n"
         "print('LOADED_MODULES=' + json.dumps(sorted(sys.modules)))\n"
     )
     result = subprocess.run(
@@ -120,8 +116,7 @@ def test_dotenv_loading_is_preserved_when_external_secrets_are_skipped(
 
 
 @pytest.mark.platforms("posix")  # the 'command' secret source is POSIX-only
-@pytest.mark.live_system_guard_bypass  # import-health code names update but never applies it
-def test_update_probe_children_skip_external_secret_sources(tmp_path, monkeypatch):
+def test_update_probe_children_skip_external_secret_sources(tmp_path):
     """The critical-module import probe imports ``run_agent``, whose dotenv load must not run a
     configured secret helper: a slow helper (op/bws/command, 120s budget) inside the 120s probe
     surfaced as ``timed out before reporting import health`` on a healthy install (#110823)."""
@@ -131,17 +126,8 @@ def test_update_probe_children_skip_external_secret_sources(tmp_path, monkeypatc
     (home / "config.yaml").write_text(
         f"secrets:\n  command:\n    enabled: true\n    command: 'touch {hit}'\n", encoding="utf-8",
     )
-    from tests.e2e.vault_home import prepare_fixture_runtime, run_unlocked
-
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    prepare_fixture_runtime(home, REPO_ROOT)
-    result = run_unlocked(
+    result = subprocess.run(
         [sys.executable, "-c",
-         "import hermes_bootstrap\n"
-         "from hermes_security.handoff import adopt_inherited_key\n"
-         "adopt_inherited_key()\n"
-         "from hermes_security.vault import is_unlocked\n"
-         "assert is_unlocked()\n"
          "import sys; sys.argv = ['hermes', 'update']\n"
          "from hermes_cli.update_cmd_validation import _validate_critical_modules_import\n"
          "print('PROBE=' + repr(_validate_critical_modules_import(__import__('os').getcwd())))"],

@@ -3,16 +3,14 @@
 import json
 from unittest.mock import Mock
 
-import pytest
-
 from hermes_cli import banner, source_check
 from hermes_cli.source_releases import SourceTarget
 from hermes_cli.update_channel import install_id
 from hermes_cli.version_info import get_version_info
 
 
-@pytest.mark.parametrize("channel", ["stable", "canary", "preview-from-r2"])
-def test_release_channel_never_compares_main_or_reuses_main_cache(tmp_path, monkeypatch, channel):
+def test_release_channel_never_compares_main_or_reuses_main_cache(tmp_path, monkeypatch):
+    channel = "stable"  # the fork's only release channel
     from hermes_constants import get_hermes_home
 
     root = tmp_path / "source"
@@ -41,7 +39,7 @@ def test_release_channel_never_compares_main_or_reuses_main_cache(tmp_path, monk
     main.assert_not_called()
     assert status["channel"] == channel
     assert status["targetSha"] == target
-    # The selected release may be an ancestor (a requested canary → stable switch).
+    # The selected release may be an ancestor (a main → stable switch).
     # That is still a different release, not "already current" or "behind main".
     label = banner.format_banner_version_label()
     assert channel in label

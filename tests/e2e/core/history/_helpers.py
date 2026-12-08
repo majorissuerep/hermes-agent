@@ -1,12 +1,12 @@
 """Transcript-ledger harness for the conversation-history (C3) and prompt-cache (C17) suites.
 
-Everything real except the model: a real ``AIAgent`` + ``SessionDB`` on disk in-process, the
-real ``tui_runtime`` stdio JSON-RPC server and the real ``hermes chat -q`` oneshot CLI as
+Everything real except the model: a real ``AIAgent`` + its store on disk in-process, the
+real ``tui_gateway`` stdio JSON-RPC server and the real ``hermes chat -q`` oneshot CLI as
 subprocesses, all pointed at one recording ``FakeLLMServer``. The invariants below read the
 three durable/observable projections of a conversation and cross-check them:
 
 * what the model was sent (the fake's recorded request bodies),
-* what the model will be sent on resume (``SessionDB.get_resume_conversations`` model view),
+* what the model will be sent on resume (``messages.read_resume_conversations`` model view),
 * what a user sees on resume (the display view, compaction archive included),
 * what was billed (``sessions`` / ``session_model_usage`` vs the fake's reported usage).
 """
@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import sqlite3
 import subprocess
 import sys
@@ -24,8 +25,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Iterable
-
-from tests.e2e.vault_home import connect_state, spawn_unlocked
+from tests.fixtures.child_env import hermes_child_env
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -87,7 +87,7 @@ def short(ident: tuple) -> str:
     role, text, tcid, calls = ident
     extra = f" tool_call_id={tcid}" if tcid else ""
     extra += f" calls={list(calls)}" if calls else ""
-    return f"{role}:{text[:70]!r}{extra} #{hashlib.sha1(text.encode()).hexdigest()[:8]}"
+    return f"{role}:{text[:70]!r}{extra} #{hashlib.sha1(text.encode(), usedforsecurity=False).hexdigest()[:8]}"
 
 
 def first_divergence(a: str, b: str) -> str:
@@ -100,18 +100,18 @@ def first_divergence(a: str, b: str) -> str:
 
 
 def db_connect(hermes_home: Path) -> sqlite3.Connection:
-    return connect_state(hermes_home / 'state.db')
+    con = sqlite3.connect(f"file:{hermes_home / 'state.db'}?mode=ro", uri=True, timeout=30)
+    con.row_factory = sqlite3.Row
+    return con
 
 
 def views(hermes_home: Path, sid: str) -> tuple[list[dict], list[dict]]:
     """(model_history, display_history) exactly as a resuming surface loads them."""
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
 
-    db = SessionDB(db_path=hermes_home / "state.db")
-    try:
-        return db.get_resume_conversations(sid)
-    finally:
-        db.close()
+    with open_persistence(profile_scope(home=hermes_home)) as db:
+        resumed = db.messages.read_resume_conversations(sid)
+    return ([m.as_openai_message() for m in resumed.model], [m.as_openai_message() for m in resumed.display])
 
 
 def model_only_identities(hermes_home: Path, model: list[dict]) -> set[tuple]:
@@ -320,7 +320,7 @@ def assert_usage_matches(hermes_home: Path, sids: list[str], records: list[dict[
 
 
 def child_env(home: Path, hermes_home: Path, workdir: Path) -> dict[str, str]:
-    env = {k: os.environ[k] for k in _ENV_ALLOW if k in os.environ}
+    env = hermes_child_env(_ENV_ALLOW)
     env.update(
         HOME=str(home), HERMES_HOME=str(hermes_home), PWD=str(workdir),
         HERMES_TEST_ISOLATION=str(hermes_home),
@@ -353,13 +353,16 @@ class Spawned:
         return leaked
 
 
+_SID_RE = re.compile(r"^session_id:\s*(\S+)\s*$", re.MULTILINE)
+
+
 def run_oneshot(env: dict[str, str], cwd: Path, prompt: str, spawned: Spawned, *,
                 resume: str | None = None, timeout: float = 180.0) -> tuple[str, str]:
     """``hermes chat -q PROMPT -Q [--resume SID]`` in a fresh process -> (stdout, durable sid)."""
     cmd = [sys.executable, "-m", "hermes_cli.main", "chat", "-q", prompt, "-Q"]
     if resume:
         cmd += ["--resume", resume]
-    p = spawned.add(spawn_unlocked(cmd, cwd=str(cwd), env={**env, "PWD": str(cwd)}, stdin=subprocess.DEVNULL,
+    p = spawned.add(subprocess.Popen(cmd, cwd=str(cwd), env={**env, "PWD": str(cwd)}, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8"))
     try:
         out, err = p.communicate(timeout=timeout)
@@ -368,18 +371,17 @@ def run_oneshot(env: dict[str, str], cwd: Path, prompt: str, spawned: Spawned, *
         out, err = p.communicate(timeout=10)
         raise AssertionError(f"oneshot did not finish in {timeout}s; stderr tail: {err[-2000:]}")
     assert p.returncode == 0, f"oneshot rc={p.returncode}; stderr tail: {err[-3000:]}"
-    with db_connect(Path(env["HERMES_HOME"])) as conn:
-        row = conn.execute("SELECT id FROM sessions ORDER BY started_at DESC, rowid DESC LIMIT 1").fetchone()
-    assert row, "successful headless turn must persist its session"
-    return out, row[0]
+    sids = _SID_RE.findall(err)
+    assert sids, f"oneshot printed no session_id line; stderr tail: {err[-2000:]}"
+    return out, sids[-1]
 
 
-class RuntimeRpcError(RuntimeError):
+class GatewayError(RuntimeError):
     pass
 
 
-class TuiRuntimeProcess:
-    """The real ``python -m tui_runtime.entry`` stdio JSON-RPC server (what the TUI spawns)."""
+class TuiGateway:
+    """The real ``python -m tui_gateway.entry`` stdio JSON-RPC server (what the TUI spawns)."""
 
     def __init__(self, env: dict[str, str], cwd: Path, spawned: Spawned, *, ready_timeout: float = 120.0):
         self.env, self.cwd, self.spawned, self.ready_timeout = env, str(cwd), spawned, ready_timeout
@@ -392,14 +394,20 @@ class TuiRuntimeProcess:
         self._wlock = threading.Lock()
         self.stored: dict[str, str] = {}
 
-    def __enter__(self) -> TuiRuntimeProcess:
-        self.proc = self.spawned.add(spawn_unlocked(
-            [sys.executable, "-m", "tui_runtime"], cwd=self.cwd, env={**self.env, "PWD": self.cwd},
+    def __enter__(self) -> TuiGateway:
+        # A ``hermes chat -q`` hop leaves the always-on gateway owning this home, and the standalone
+        # stdio entry refuses a home a gateway owns (it would be a second state.db writer). Stop
+        # the owner first so each "gw" hop is still a fresh process on the same durable store.
+        subprocess.run([sys.executable, "-m", "hermes_cli.main", "gateway", "stop"], cwd=self.cwd,
+                       env={**self.env, "PWD": self.cwd}, stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
+        self.proc = self.spawned.add(subprocess.Popen(
+            [sys.executable, "-m", "tui_gateway.entry"], cwd=self.cwd, env={**self.env, "PWD": self.cwd},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", bufsize=1))
         threading.Thread(target=self._read_stdout, daemon=True).start()
         threading.Thread(target=self._read_stderr, daemon=True).start()
-        self.wait_event("runtime.ready", timeout=self.ready_timeout)
+        self.wait_event("gateway.ready", timeout=self.ready_timeout)
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -463,7 +471,7 @@ class TuiRuntimeProcess:
         finally:
             self._pending.pop(rid, None)
         if "error" in frame:
-            raise RuntimeRpcError(f"{method}: {frame['error']}")
+            raise GatewayError(f"{method}: {frame['error']}")
         return frame.get("result")
 
     def mark(self) -> int:
@@ -502,7 +510,7 @@ class TuiRuntimeProcess:
         while True:
             try:
                 return self.call(method, params, timeout=timeout)
-            except RuntimeRpcError as exc:
+            except GatewayError as exc:
                 if "4009" not in str(exc) or time.monotonic() > deadline:
                     raise
             time.sleep(0.2)
@@ -568,21 +576,21 @@ def big(label: str, n: int = 12000) -> str:
 
 
 class InProcessSession:
-    """A real ``AIAgent`` + ``SessionDB`` driven the way the classic CLI drives it: the surface
+    """A real ``AIAgent`` + its store driven the way the classic CLI drives it: the surface
     owns ``history`` and hands it back each turn; ``/compress`` goes through ``compress_now``."""
 
     def __init__(self, base_url: str, hermes_home: Path, sid: str, *, platform: str = "cli") -> None:
         from hermes_cli.config import load_config
-        from hermes_cli.tools_config import _get_platform_tools
-        from hermes_state import SessionDB
+        from tools.toolsets import _get_platform_tools
+        from persistence_assembly import open_persistence, profile_scope
         from run_agent import AIAgent
 
-        self.db = SessionDB(db_path=hermes_home / "state.db")
+        self.db = open_persistence(profile_scope(home=hermes_home))
         # The CLI entrypoints enable the platform's configured toolsets; a bare AIAgent would
         # advertise a different tools array than every real surface resuming this session.
         toolsets = sorted(_get_platform_tools(load_config(), platform))
         self.agent = AIAgent(provider="custom", base_url=base_url, api_key="sk-fake-e2e", model="fake-model",
-                             session_db=self.db, session_id=sid, quiet_mode=True, platform=platform,
+                             persistence=self.db, session_id=sid, quiet_mode=True, platform=platform,
                              enabled_toolsets=toolsets)
         self.history: list[dict[str, Any]] = []
 

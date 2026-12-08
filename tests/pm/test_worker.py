@@ -53,7 +53,7 @@ def test_refused_or_already_paused_install_does_not_acquire_runtime(client, monk
 
 
 def _current_environment(tmp_path, monkeypatch, members):
-    from pm.environments import install_state_dir, venv_python
+    from pm.environments import install_state_dir
     from pm.lock import Facts
     from pm.packages import Venv
 
@@ -64,9 +64,6 @@ def _current_environment(tmp_path, monkeypatch, members):
     environment = install_state_dir(repo) / "environments" / "existing" / "venv"
     environment.mkdir(parents=True)
     (environment / "pyvenv.cfg").write_text("home = test\n")
-    interpreter = venv_python(environment)
-    interpreter.parent.mkdir(parents=True)
-    interpreter.touch()
     Facts(paths.runtime_facts_path()).record_state(
         "venv", Venv().expected_stamp([], plugin_dirs=members), [], environment=environment,
     )
@@ -78,7 +75,7 @@ def _current_environment(tmp_path, monkeypatch, members):
 def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, monkeypatch, isolated_python,
                                                             member_shape, route):
     import json
-    from pm.environments import runtime_facts_path, selected_venv, venv_python
+    from pm.environments import runtime_facts_path, selected_venv
     from pm.lock import Facts
     from pm.packages import Venv
 
@@ -147,15 +144,6 @@ def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, m
     assert not client.venv_is_current(plugins=Members(members), **root_args)
     assert snapshot() == changed
     marker.write_bytes(contents)
-    assert client.venv_is_current(plugins=Members(members), **root_args)
-
-    interpreter = venv_python(environment)
-    contents = interpreter.read_bytes()
-    interpreter.unlink()
-    changed = snapshot()
-    assert not client.venv_is_current(plugins=Members(members), **root_args)
-    assert snapshot() == changed
-    interpreter.write_bytes(contents)
     assert client.venv_is_current(plugins=Members(members), **root_args)
 
     manifest.write_text('name: candidate\npython_dependencies: ["candidate-dep==2"]\n')
@@ -238,8 +226,7 @@ def test_lazy_disabled_sync_does_not_bootstrap_tools(client, tmp_path, monkeypat
     monkeypatch.setattr(_uv, "_toolchain", toolchain)
     monkeypatch.setattr("pm.runtime_stage.stage_runtime",
                         lambda *a, **kw: pytest.fail("lazy-disabled sync prepared PM runtime"))
-    with monkeypatch.context() as correlation:
-        correlation.setattr(receipt, "_ambient_update_id", lambda: "lazy-disabled-sync")
+    with receipt.worker_context("lazy-disabled-sync"):
         with pytest.raises(InstallError, match="lazy installs are disabled") as caught:
             client.sync_venv([], plugins=Members([]))
         result = receipt.last_for_update("lazy-disabled-sync", consume=True)
@@ -428,14 +415,12 @@ def test_worker_receipt_is_exact_even_if_latest_is_replaced(client, tmp_path, mo
     def accept(data, update_id):
         # Simulate a different process publishing after this worker completes.
         point = tmp_path / "home" / "logs" / "update_receipts" / "latest.json"
-        point.parent.mkdir(parents=True, exist_ok=True)
         point.write_text(json.dumps({"update_id": "unrelated", "outcome": "failed"}))
         received.append(data)
         original_accept(data, update_id)
 
     monkeypatch.setattr(receipt, "accept_worker_receipt", accept)
-    with monkeypatch.context() as correlation:
-        correlation.setattr(receipt, "_ambient_update_id", lambda: "my-update")
+    with receipt.worker_context("my-update"):
         client.sync_venv([], explicit=True, plugins=Members([]))
         result = receipt.last_for_update("my-update", consume=True)
     assert received and result == received[0]
@@ -470,8 +455,7 @@ def test_resolution_conflict_survives_worker_and_receipt(client, tmp_path, monke
                         "print('engine stdout', flush=True)\n"
                         "os.write(1, b'native stdout\\n')\n"
                         "raise ResolutionConflict('venv', 'impossible union', 'change member')")
-    with monkeypatch.context() as correlation:
-        correlation.setattr(receipt, "_ambient_update_id", lambda: "conflict-update")
+    with receipt.worker_context("conflict-update"):
         with pytest.raises(ResolutionConflict) as caught:
             client.sync_venv([], explicit=True, plugins=Members([]))
         result = receipt.last_for_update("conflict-update", consume=True)
@@ -544,6 +528,7 @@ def test_foreign_checkout_sync_uses_its_own_pm_generation(client, tmp_path, monk
     assert not runtime_facts_path(original_root).exists()
 
 
+@pytest.mark.allow_network  # locked_wheelhouse downloads real wheels from PyPI
 def test_cold_manager_build_does_not_bootstrap_a_worker(client, tmp_path, monkeypatch, locked_wheelhouse):
     import pm
 
@@ -621,3 +606,49 @@ def test_unknown_worker_operation_is_not_dispatched(client, monkeypatch, tmp_pat
         assert response["error"]["type"] == "KeyError", response
         assert operation in response["error"]["message"]
     assert not paths.facts_path().exists()
+
+
+def test_one_worker_replaces_a_dead_worker_and_a_concurrent_request_gets_its_own(client, tmp_path, monkeypatch,
+                                                                                isolated_python):
+    """Inside ``one_worker()`` requests share a worker; one that dies mid-request is replaced for the next, and a
+    request made while the shared worker is busy (another thread in the same block) runs in a worker of its own."""
+    import contextvars
+    import threading
+    import time
+    from tests.pm._fixtures import worker_toolchain
+
+    worker_toolchain(client, monkeypatch, isolated_python,
+        "import os, time\nfrom pm import build_operations\n"
+        "def probe(cache, ci=False):\n"
+        "    if cache.endswith('die'):\n        os._exit(3)\n"
+        "    if cache.endswith('hold'):\n"
+        "        open(cache + '.started', 'w').close()\n"
+        "        while not os.path.exists(cache + '.go'):\n            time.sleep(0.01)\n"
+        "    return os.getpid()\n"
+        "build_operations.prune_cache = probe\n")
+    monkeypatch.setattr(client, "is_runtime", lambda: False)
+
+    def worker_pid(name):
+        return client._python_operation("prune_cache", {"cache": tmp_path / name})
+
+    with client.one_worker():
+        first = worker_pid("a")
+        assert worker_pid("b") == first, "a second request started a new worker"
+        with pytest.raises(InstallError, match="without a result"):
+            worker_pid("die")
+        replacement = worker_pid("c")
+        assert replacement != first
+
+        held: list = []
+        busy = threading.Thread(target=contextvars.copy_context().run, args=(lambda: held.append(worker_pid("hold")),))
+        busy.start()
+        deadline = time.monotonic() + 30
+        while not (tmp_path / "hold.started").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert (tmp_path / "hold.started").exists(), "the held request never reached the shared worker"
+        concurrent = worker_pid("d")
+        (tmp_path / "hold.go").touch()
+        busy.join(timeout=30)
+
+    assert held == [replacement], "the held request did not run in the shared worker"
+    assert concurrent not in (first, replacement), "a request ran in a worker busy with another"

@@ -8,19 +8,6 @@ description: "How Hermes Agent remembers across sessions — MEMORY.md, USER.md,
 
 Hermes Agent has bounded, curated memory that persists across sessions. This lets it remember your preferences, your projects, your environment, and things it has learned.
 
-## Encrypted memory in this fork
-
-The secure vault encrypts persistent memory files and the session database. Use
-`/memory` in an unlocked session to inspect memory; reading `MEMORY.md` or `USER.md`
-directly on disk shows encrypted data.
-
-The optional bundled `lancedb` memory provider keeps its durable memory store
-inside the vault and creates its search index in memory. Its local embedding
-runtime currently supports Linux x86_64/aarch64, Apple Silicon macOS, and Windows
-x64. The required LanceDB/ONNX wheels are unavailable for Intel macOS, Windows
-ARM64, and Android under the managed Python runtime; use the built-in memory
-provider on those platforms.
-
 ## How It Works
 
 Two files make up the agent's memory:
@@ -81,7 +68,12 @@ This matters on messaging platforms (Telegram, Discord, etc.), where a chat is d
 
 The most common report looks like this: you tell the agent where something lives (an Obsidian vault, a project directory, a server), it answers "Done, I'll remember that", and a fresh session has no idea what you mean. Work through these in order — the first one explains the large majority of cases.
 
-1. **Check whether the write actually happened.** Memory only persists when the model *calls the `memory` tool*; a sentence like "I've added that to my memory" is just text. Run `/memory` in an unlocked session and look for the entry. The files on disk are encrypted in this fork.
+1. **Check whether the write actually happened.** Memory only persists when the model *calls the `memory` tool*; a sentence like "I've added that to my memory" is just text. Open the file and look for the entry:
+
+   ```bash
+   cat ~/.hermes/memories/MEMORY.md
+   cat ~/.hermes/memories/USER.md
+   ```
 
    If the fact is not there, the model claimed a save it never made. Small local models (roughly under 30B parameters) and models with weak tool-calling do this often — they produce the confirmation without the tool call. Ask explicitly ("use the `memory` tool to save the vault path `/srv/vault`") and confirm the entry landed in the file. If it keeps happening, the fix is a stronger model for setup, not more instructions; once the entries exist, a smaller model reads them fine because they arrive in the system prompt.
 
@@ -361,6 +353,13 @@ This is the answer to "the agent saved a wrong assumption about me": set
 `write_approval: true`, and every save — especially the unprompted background
 ones — waits for your yes/no before it ever enters your profile.
 
+The gate covers writes made through the `memory` tool. It is not a file-system
+lock: in a foreground turn the generic file tools (`write_file`, `patch`) and the
+terminal can still edit `MEMORY.md` / `USER.md` directly. The background review
+cannot by default: its tool whitelist denies those write tools, so its saves
+reach the gate unless you name one in `auxiliary.background_review.extra_tools`
+(see [below](#allowing-a-narrowly-scoped-extra-review-tool-extra_tools)).
+
 A staged `patch` or `remove` (the background review stages these even with the
 gate off) records the full entry it targets, and `/memory pending` shows it.
 Approval applies to exactly that entry: if it changed after the write was staged,
@@ -444,7 +443,7 @@ auxiliary:
 ```
 
 With `enabled: false`, automatic post-turn forks do not spawn; manual
-`/refine` still works.
+`/refine` still works, with or without focus text.
 
 ### Capping review cost (`max_input_tokens`)
 
@@ -531,9 +530,11 @@ skills:
   write_approval: false     # false = write freely (default) | true = require approval
 ```
 
-When `write_approval: true`, skill writes (create / edit / patch / write_file /
-delete) always **stage** regardless of origin. You review the one-line gist
-inline, but the full diff stays out-of-band:
+When `write_approval: true`, skill writes (the `skill_manage` actions create / edit / patch / write_file /
+remove_file / delete) always **stage** regardless of origin. Like the memory gate, it covers
+writes made through the `skill_manage` tool, not direct edits of skill files by
+the generic file tools or the terminal. You review the one-line gist inline, but
+the full diff stays out-of-band:
 
 ```
 /skills pending             # list staged skill writes + a one-line gist each
@@ -551,7 +552,7 @@ Full details in [Gating agent skill writes](./skills.md#gating-agent-skill-write
 
 ## External Memory Providers
 
-For deeper, persistent memory that goes beyond MEMORY.md and USER.md, Hermes ships with 2 external memory provider plugins — RetainDB and ByteRover — and more, such as Honcho, Hindsight, Supermemory, Mem0, OpenViking and Holographic, are available from the [plugin catalog](plugins.md) via `hermes plugins install <name>`.
+For deeper, persistent memory that goes beyond MEMORY.md and USER.md, external memory provider plugins such as Honcho, Hindsight, Supermemory, Mem0, OpenViking and Holographic (plus the unsupported Hermes Labs ByteRover and RetainDB plugins) are available from the [plugin catalog](plugins.md) via `hermes plugins install <name>`.
 
 External providers run **alongside** built-in memory (never replacing it) and add capabilities like knowledge graphs, semantic search, automatic fact extraction, and cross-session user modeling.
 

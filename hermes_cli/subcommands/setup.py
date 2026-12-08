@@ -20,6 +20,10 @@ def build_setup_parser(subparsers, *, cmd_setup: Callable) -> None:
         "--non-interactive", action="store_true",
         help="Non-interactive mode (use defaults/env vars)")
     setup_parser.add_argument(
+        "-y", "--keep-unencrypted", action="store_true",
+        help="Keep this home unencrypted without asking; an encrypted home is unlocked and "
+        "decrypted in place (an encrypted backup is kept beside it)")
+    setup_parser.add_argument(
         "--reset", action="store_true", help="Reset configuration to defaults")
     setup_parser.add_argument(
         "--reconfigure", action="store_true",
@@ -30,4 +34,9 @@ def build_setup_parser(subparsers, *, cmd_setup: Callable) -> None:
         "--quick", action="store_true",
         help="On existing installs: only prompt for items that are missing "
         "or unset, instead of running the full reconfigure wizard.")
+    setup_parser.add_argument(
+        "--portal", action="store_true",
+        help="One-shot Nous Portal setup: log in via OAuth, pick a Nous "
+        "model, set Nous as the inference provider, and opt into the Tool "
+        "Gateway. Skips the rest of the wizard.")
     setup_parser.set_defaults(func=cmd_setup)

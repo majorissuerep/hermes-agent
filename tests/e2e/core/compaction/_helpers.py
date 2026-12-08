@@ -1,6 +1,6 @@
 """Lane-private harness for the compaction property / liveness suites (class C4).
 
-Everything real except the LLM: a real ``AIAgent`` with a real ``SessionDB`` on disk, real tools
+Everything real except the LLM: a real ``AIAgent`` with a real store on disk, real tools
 (``read_file`` on seeded files), real compaction, all talking to the recording loopback provider in
 ``tests/fakes/fake_llm_provider.py``. The provider is shared per module; each scenario installs its own
 main-turn and summarizer responders on the ``Dispatch`` object.
@@ -23,13 +23,12 @@ import base64
 import json
 import random
 import re
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
-
-from tests.e2e.vault_home import connect_state, seal_fixture_home
 
 from tests.fakes.fake_llm_provider import MODEL_ID, Error, FakeLLMServer, Hang, Text, ToolCall
 import itertools
@@ -150,7 +149,6 @@ def write_home(hermes_home: Path, base_url: str, extra_config: str) -> None:
         encoding="utf-8",
     )
     (hermes_home / ".env").write_text("OPENAI_API_KEY=sk-fake-e2e\n", encoding="utf-8")
-    seal_fixture_home(hermes_home)
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -325,8 +323,9 @@ def norm_list(msgs: Iterable[dict[str, Any]]) -> list[tuple]:
 
 
 def db_rows(db_path: Path, session_id: str) -> list[dict[str, Any]]:
-    conn = connect_state(db_path)
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
     try:
+        conn.row_factory = sqlite3.Row
         rows = conn.execute(
             "SELECT id, role, content, tool_call_id, tool_calls, active, compacted FROM messages "
             "WHERE session_id = ? ORDER BY id", (session_id,)).fetchall()
@@ -546,14 +545,14 @@ class Scenario:
 
     # agent side ---------------------------------------------------------------------------------
     def build_agent(self) -> Any:
-        from hermes_state import SessionDB
+        from persistence_assembly import open_persistence, profile_scope
         from run_agent import AIAgent
 
         if self.db is None:
-            self.db = SessionDB(db_path=self.db_path)
+            self.db = open_persistence(profile_scope(home=self.home))
         self.agent = AIAgent(
             provider="custom", base_url=self.server.base_url, api_key="sk-fake-e2e", model=MODEL_ID,
-            session_db=self.db, session_id=self.session_id, quiet_mode=True, platform=self.platform,
+            persistence=self.db, session_id=self.session_id, quiet_mode=True, platform=self.platform,
             enabled_toolsets=["file"], skip_context_files=True, skip_memory=True,
             status_callback=lambda *a, **_k: self.statuses.append(tuple(a)),
         )
@@ -563,7 +562,9 @@ class Scenario:
         """Gateway/Desktop shape: a fresh agent whose history is whatever state.db hands back."""
         self.close_agent()
         self.build_agent()
-        self.history = self.db.get_messages_as_conversation(self.session_id)
+        from tests.fixtures.storage_read import conversation
+
+        self.history = conversation(self.db, self.session_id)
 
     def close_agent(self) -> None:
         if self.agent is not None:

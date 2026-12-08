@@ -7,6 +7,7 @@ a unique ``OAUTH_E2E_TAG`` so cleanup signals only this test's processes.
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -22,14 +23,11 @@ import hermes_yaml as yaml
 
 from tests.fakes.providers.anthropic_messages import ApiError, AnthropicMessagesServer, Reply, Response, Text, ToolUse
 
-from tests.e2e.vault_home import run_unlocked, prepare_fixture_runtime, spawn_unlocked
-from hermes_security import io as state_io
-
 REPO_ROOT = Path(__file__).resolve().parents[4]
 TAG_VAR = "OAUTH_E2E_TAG"
 
 _SECRET_ENV_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_ACCESS_KEY")
-_PASSTHROUGH_ENV = frozenset({"PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ", "HERMES_DISABLE_LAZY_INSTALLS"})
+_PASSTHROUGH_ENV = frozenset({"PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ"})
 
 
 @dataclass
@@ -58,7 +56,7 @@ class FakeHome:
             "HOME": str(self.home), "HERMES_HOME": str(self.hermes_home),
             "PYTHONPATH": str(REPO_ROOT), "PYTHONUNBUFFERED": "1", "NO_COLOR": "1", "TERM": "dumb",
             TAG_VAR: self.tag,
-            # The child's state database is the synthetic fixture's database.
+            # The child's ~/.hermes/state.db IS the tmp home's db; see parity/_helpers.py.
             "HERMES_STATE_DB_GUARD_BYPASS": "1",
         })
         env.update(extra or {})
@@ -67,21 +65,14 @@ class FakeHome:
     def write_config(self, cfg: dict[str, Any]) -> None:
         base = {"updates": {"check": False}, "display": {"compact": True}}
         base.update(cfg)
-        path = self.hermes_home / "config.yaml"
-        from hermes_security.vault import vault_exists
-        if vault_exists(self.hermes_home):
-            state_io.write_text(path, yaml.safe_dump(base, sort_keys=False), purpose="config")
-        else:
-            path.write_text(yaml.safe_dump(base, sort_keys=False), encoding="utf-8")
-        extras = ("all", "anthropic") if base.get("model", {}).get("provider") == "anthropic" else ("all",)
-        prepare_fixture_runtime(self.hermes_home, REPO_ROOT, extras=extras)
+        (self.hermes_home / "config.yaml").write_text(yaml.safe_dump(base, sort_keys=False), encoding="utf-8")
 
     def write_auth(self, store: dict[str, Any]) -> None:
-        state_io.write_json(self.auth_path, store, purpose="auth")
+        self.auth_path.write_text(json.dumps(store, indent=2), encoding="utf-8")
         self.auth_path.chmod(0o600)
 
     def read_auth(self) -> dict[str, Any]:
-        return state_io.read_json(self.auth_path, purpose="auth")
+        return json.loads(self.auth_path.read_text(encoding="utf-8"))
 
 
 def make_home(root: Path) -> FakeHome:
@@ -98,7 +89,7 @@ def hermes_argv(*args: str) -> list[str]:
 
 def run_hermes(fh: FakeHome, args: list[str], *, extra_env: dict[str, str] | None = None,
                timeout: float = 120.0) -> subprocess.CompletedProcess:
-    return run_unlocked(hermes_argv(*args), env=fh.env(extra_env), cwd=str(fh.root), stdin=subprocess.DEVNULL,
+    return subprocess.run(hermes_argv(*args), env=fh.env(extra_env), cwd=str(fh.root), stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, timeout=timeout, check=False)
 
 
@@ -106,7 +97,7 @@ def spawn_hermes(fh: FakeHome, args: list[str], *, extra_env: dict[str, str] | N
                  log: Path) -> subprocess.Popen:
     out = open(log, "w", encoding="utf-8")
     try:
-        return spawn_unlocked(hermes_argv(*args), env=fh.env(extra_env), cwd=str(fh.root),
+        return subprocess.Popen(hermes_argv(*args), env=fh.env(extra_env), cwd=str(fh.root),
                                 stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, text=True)
     finally:
         out.close()
@@ -222,7 +213,8 @@ def start_anthropic_rig(root: Path, decide: Callable[[dict[str, Any]], Any], *,
     from tests.e2e.core.providers._anthropic_helpers import become_subreaper
     from tests.fakes.providers.oauth_token_server import OAuthTokenServer, TLSInterceptProxy, make_test_ca
 
-    # Reap only this fixture's tagged native children, including orphaned tool processes.
+    # The child's first connect spawns the profile's gateway daemon (detached, reparented to init);
+    # as subreaper it stays in this test's tree so ``kill_tagged`` passes the live-system guard.
     become_subreaper()
     ca = make_test_ca(root / "ca", ANTHROPIC_TOKEN_HOSTS)
     tokens = OAuthTokenServer().start()

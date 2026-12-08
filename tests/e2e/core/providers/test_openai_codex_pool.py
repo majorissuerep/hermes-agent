@@ -181,8 +181,7 @@ def _env(tmp_path: Path, codex_url: str, token: FakeTokenServer, dead_port: int)
 
 
 def _auth(h: Home) -> dict[str, Any]:
-    from hermes_security import io as state_io
-    return state_io.read_json(h.hermes_home / "auth.json", purpose="auth")
+    return json.loads((h.hermes_home / "auth.json").read_text(encoding="utf-8"))
 
 
 def _answer(run) -> str:

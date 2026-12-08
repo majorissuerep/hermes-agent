@@ -14,7 +14,7 @@ Hermes 开箱即支持多个 AI 推理提供商。使用 `hermes model` 进行�
 
 - **[AI 提供商](../user-guide/features/provider-routing.md)** — OpenRouter、Anthropic、OpenAI、Google 以及任何兼容 OpenAI 的端点。Hermes 会自动检测每个提供商的能力，包括视觉、流式传输和工具调用。
 - **[提供商路由](../user-guide/features/provider-routing.md)** — 精细控制哪些底层提供商处理你的 OpenRouter 请求。通过排序、白名单、黑名单和显式优先级排序，在成本、速度或质量之间优化。
-- **[备用提供商](../user-guide/features/fallback-providers.md)** — 当主模型遇到错误时，自动故障转移到备用 LLM 提供商。包括主模型回退，以及用于视觉、压缩和网页提取的独立辅助任务回退。
+- **[备用提供商](../user-guide/features/fallback-providers.md)** — 当主模型遇到错误时，自动故障转移到备用 LLM 提供商。包括主模型回退，以及用于视觉、压缩和标题生成等辅助任务的独立回退。
 
 ## 工具服务器（MCP）
 
@@ -42,12 +42,14 @@ web:
 
 ## 浏览器自动化
 
-Hermes 内置完整的浏览器自动化功能，提供多种后端选项，用于网站导航、表单填写和信息提取：
+Hermes 通过 `browser_exec`（基于 CDP 的 Python）提供完整的浏览器自动化功能，用于网站导航、表单填写和信息提取，浏览器可运行在以下位置：
 
 - **Browserbase** — 托管云端浏览器，具备反机器人工具、CAPTCHA 解决和住宅代理
 - **Browser Use** — 备选云端浏览器提供商
 - **本地 Chromium 系 CDP** — 使用 `/browser connect` 连接正在运行的 Chrome、Brave、Chromium 或 Edge 浏览器
-- **本地 Chromium** — 通过 `agent-browser` CLI 使用无头本地浏览器
+- **本地 Chromium** — 由 Hermes 自行启动的无头本地 Chromium（默认）
+
+Camofox 反检测浏览器以目录插件形式提供：`hermes plugins install camofox`。
 
 详见[浏览器自动化](../user-guide/features/browser.md)的配置与使用说明。
 
@@ -67,7 +69,6 @@ Hermes 内置完整的浏览器自动化功能，提供多种后端选项，用�
 
 ## IDE 与编辑器集成
 
-- **[IDE 集成（ACP）](../user-guide/features/acp.md)** — 在兼容 ACP 的编辑器（如 VS Code、Zed 和 JetBrains）中使用 Hermes Agent。Hermes 作为 ACP 服务器运行，在编辑器内渲染聊天消息、工具活动、文件差异和终端命令。
 
 ## 程序化访问
 
@@ -76,7 +77,7 @@ Hermes 内置完整的浏览器自动化功能，提供多种后端选项，用�
 ## 记忆与个性化
 
 - **[内置记忆](../user-guide/features/memory.md)** — 通过 `MEMORY.md` 和 `USER.md` 文件实现持久化、精选记忆。Agent 维护有界的个人笔记和用户画像数据存储，跨会话保留。
-- **[记忆提供商](../user-guide/features/memory-providers.md)** — 接入外部记忆后端以实现更深度的个性化。支持八个提供商：Honcho（辩证推理）、OpenViking（分层检索）、Mem0（云端提取）、Hindsight（知识图谱）、Holographic（本地 SQLite）、RetainDB（混合搜索）、ByteRover（基于 CLI）和 Supermemory。
+- **[记忆提供商](../user-guide/features/memory-providers.md)** — 接入外部记忆后端以实现更深度的个性化。支持的提供商：Honcho（辩证推理）、OpenViking（分层检索）、Mem0（云端提取）、Hindsight（知识图谱）、Holographic（本地 SQLite）和 Supermemory。
 
 ## 消息平台
 

@@ -5,34 +5,28 @@ import subprocess
 import sys
 
 import pytest
+from tests.fixtures.child_env import hermes_child_env
 
-from tests.e2e.vault_home import prepare_fixture_runtime, run_unlocked
 
 @pytest.mark.parametrize('populated', [False, True])
-def test_session_observation_preserves_storage(tmp_path, monkeypatch, populated):
+def test_session_observation_preserves_storage(tmp_path, populated):
     repo = Path(__file__).resolve().parents[2]
-    env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'LANG', 'TZ') if k in os.environ}
+    env = hermes_child_env(('PATH', 'SYSTEMROOT', 'LANG', 'TZ'))
     env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), HERMES_HOME=str(tmp_path / 'profile'), PYTHONPATH=str(repo))
     (tmp_path / 'profile').mkdir()
-    monkeypatch.setenv('HERMES_HOME', str(tmp_path / 'profile'))
-    prepare_fixture_runtime(tmp_path / 'profile', repo)
     code = '''
-import hermes_bootstrap
-from hermes_security.handoff import adopt_inherited_key
-adopt_inherited_key()
-from hermes_security.vault import is_unlocked
-assert is_unlocked()
 from pathlib import Path
 from types import SimpleNamespace
 from contextlib import redirect_stdout
 import io, os
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from hermes_cli.sessions_cmd import cmd_sessions
 path = Path(os.environ['HERMES_HOME']) / 'state.db'
 if POPULATED:
-    with SessionDB(db_path=path) as db:
-        db.create_session('observation-fixture', source='cli')
-        db.append_message('observation-fixture', role='user', content='fixture')
+    with open_persistence(profile_scope(home=path.parent)) as db:
+        seed_session(db, 'observation-fixture', 'cli')
+        seed_messages(db, 'observation-fixture', {'role': 'user', 'content': 'fixture'})
 before = path.read_bytes() if path.exists() else None
 for action in ('list', 'stats', 'pinned', 'export'):
     output = io.StringIO()
@@ -53,6 +47,6 @@ for action in ('list', 'stats', 'pinned', 'export'):
     after = path.read_bytes() if path.exists() else None
     assert after == before, action + ' created or mutated state.db'
 '''.replace('POPULATED', repr(populated))
-    result = run_unlocked([sys.executable, '-c', code], cwd=repo, env=env, stdin=subprocess.DEVNULL,
+    result = subprocess.run([sys.executable, '-c', code], cwd=repo, env=env, stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr

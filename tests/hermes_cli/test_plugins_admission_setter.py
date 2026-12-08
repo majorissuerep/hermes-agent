@@ -68,6 +68,7 @@ def test_historical_writer_hands_off_without_mutating_config(plugin_world, monke
     def takeover():
         raise SystemExit(73)
     monkeypatch.setattr("hermes_cli._old_updater.stop_for_relaunch", takeover)
+    monkeypatch.setattr("hermes_cli._old_updater.in_historical_update", lambda: True)
     with pytest.raises(SystemExit) as exc:
         _save_enabled_set({"must-not-be-saved"})
     assert exc.value.code == 73
@@ -89,7 +90,7 @@ def test_ui_conflict_is_reported_without_changing_selection(plugin_world, surfac
     watched = [world.home / "config.yaml", paths.runtime_facts_path()]
     before = {path: path.read_bytes() for path in watched}
     if surface == "dashboard":
-        result = plugins_cmd.set_agent_plugin_enabled("conflicting-ui-plugin", enabled=True)
+        result = plugins_cmd.dashboard_set_agent_plugin_enabled("conflicting-ui-plugin", enabled=True)
         assert not result["ok"] and "plugin-proof-dep" in result["error"]
     else:
         with pytest.raises(AdmissionRefused, match="plugin-proof-dep"):

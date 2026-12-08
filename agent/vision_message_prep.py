@@ -5,13 +5,17 @@ image stripping, and provider quirks (Anthropic dot preservation, Qwen portal me
 """
 import logging
 import asyncio
+import base64
 import copy
 import hashlib
 import json
+import os
+import tempfile
+from pathlib import Path
 from typing import Any, List, Optional
 
 from agent.lazy_forward import forward_static as _forward_static
-from agent.tool_dispatch_helpers import _is_multimodal_tool_result, _multimodal_text_summary
+from session_rules.turns import _is_multimodal_tool_result, _multimodal_text_summary
 from utils import base_url_host_matches, base_url_hostname
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
@@ -19,6 +23,9 @@ logger = logging.getLogger("run_agent")
 
 _IMAGE_PART_TYPES = {"image_url", "input_image"}
 _TEXT_PART_TYPES = {"text", "input_text"}
+_DATA_URL_SUFFIXES = {
+    "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp", "image/jpeg": ".jpg", "image/jpg": ".jpg"
+}
 
 
 def _is_image_part(part: Any) -> bool:
@@ -60,6 +67,28 @@ class VisionMessagePrepMixin:
     # 20 MB base64 ≈ 15 MB decoded — prevents OOM from an oversized data: URL in a shared gateway process.
     _MAX_DATA_URL_BASE64_BYTES = 20 * 1024 * 1024
 
+    @staticmethod
+    def _materialize_data_url_for_vision(image_url: str) -> tuple[str, Optional[Path]]:
+        header, _, data = str(image_url or "").partition(",")
+        if len(data) > VisionMessagePrepMixin._MAX_DATA_URL_BASE64_BYTES:
+            logger.warning("data-URL payload too large (%d bytes), skipping", len(data))
+            return "", None
+        mime = header[len("data:"):].split(";", 1)[0].strip() if header.startswith("data:") else ""
+        suffix = _DATA_URL_SUFFIXES.get(mime if mime.startswith("image/") else "image/jpeg", ".jpg")
+        tmp = tempfile.NamedTemporaryFile(prefix="anthropic_image_", suffix=suffix, delete=False)
+        try:
+            with tmp:
+                tmp.write(base64.b64decode(data))
+        except Exception:
+            # delete=False means a corrupt/unsupported data URL would otherwise
+            # leak a zero-byte temp file on every failed materialization.
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+            raise
+        return tmp.name, Path(tmp.name)
+
     def _describe_image_for_anthropic_fallback(self, image_url: str, role: str) -> str:
         cache_key = hashlib.sha256(str(image_url or "").encode("utf-8")).hexdigest()
         cached = self._anthropic_image_fallback_cache.get(cache_key)
@@ -75,18 +104,24 @@ class VisionMessagePrepMixin:
 
         vision_source = str(image_url or "")
         is_data_url = vision_source.startswith("data:")
-        if is_data_url and len(vision_source.partition(",")[2]) > self._MAX_DATA_URL_BASE64_BYTES:
-            description = "Image analysis failed: inline image exceeds the supported size limit."
-        else:
-            try:
-                from tools.vision_tools import vision_analyze_tool
+        cleanup_path: Optional[Path] = None
+        if is_data_url:
+            vision_source, cleanup_path = self._materialize_data_url_for_vision(vision_source)
 
-                # The shared resolver validates inline bytes without materializing a file.
-                result_json = asyncio.run(vision_analyze_tool(image_url=vision_source, user_prompt=analysis_prompt))
-                result = json.loads(result_json) if isinstance(result_json, str) else {}
-                description = (result.get("analysis") or "").strip()
-            except Exception as e:
-                description = f"Image analysis failed: {e}"
+        try:
+            from tools.vision_tools import vision_analyze_tool
+
+            result_json = asyncio.run(vision_analyze_tool(image_url=vision_source, user_prompt=analysis_prompt))
+            result = json.loads(result_json) if isinstance(result_json, str) else {}
+            description = (result.get("analysis") or "").strip()
+        except Exception as e:
+            description = f"Image analysis failed: {e}"
+        finally:
+            if cleanup_path and cleanup_path.exists():
+                try:
+                    cleanup_path.unlink()
+                except OSError:
+                    pass
 
         note = f"[The {role_label} attached an image. Here's what it contains:\n{description or 'Image analysis failed.'}]"
         if vision_source and not is_data_url:
@@ -103,7 +138,8 @@ class VisionMessagePrepMixin:
             from agent.image_routing import _lookup_supports_vision
             provider = (getattr(self, "provider", "") or "").strip()
             model = (getattr(self, "model", "") or "").strip()
-            return _lookup_supports_vision(provider, model, load_config()) is True
+            requested_provider = (getattr(self, "requested_provider", "") or "").strip()
+            return _lookup_supports_vision(provider, model, load_config(), requested_provider=requested_provider) is True
         except Exception:
             return False
 
@@ -218,7 +254,7 @@ class VisionMessagePrepMixin:
         )
         return summary
 
-    _try_shrink_image_parts_in_messages = _forward_static("agent.conversation_compression", "try_shrink_image_parts_in_messages")
+    _try_shrink_image_parts_in_messages = _forward_static("agent.conversation_compression_image_shrink", "try_shrink_image_parts_in_messages")
 
     def _try_strip_image_parts_from_tool_messages(
         self, api_messages: list, *, remember_model: bool = True
@@ -292,33 +328,3 @@ class VisionMessagePrepMixin:
     def _is_qwen_portal(self) -> bool:
         """Return True when the base URL targets Qwen Portal."""
         return base_url_host_matches(self._base_url_lower, "portal.qwen.ai")
-
-    def _qwen_prepare_chat_messages(self, api_messages: list) -> list:
-        """Deep-copy ``api_messages`` and shape them for Qwen Portal (see the in-place variant)."""
-        prepared = copy.deepcopy(api_messages)
-        self._qwen_prepare_chat_messages_inplace(prepared)
-        return prepared
-
-    def _qwen_prepare_chat_messages_inplace(self, messages: list) -> None:
-        """Qwen Portal shaping, in place: every content becomes a list of parts (bare strings → text
-        dicts, dicts kept), then ``cache_control`` is injected on the last part of the system message."""
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            content = msg.get("content")
-            if isinstance(content, str):
-                msg["content"] = [{"type": "text", "text": content}]
-            elif isinstance(content, list):
-                normalized_parts = [
-                    {"type": "text", "text": part} if isinstance(part, str) else part
-                    for part in content if isinstance(part, (str, dict))
-                ]
-                if normalized_parts:
-                    msg["content"] = normalized_parts
-
-        for msg in messages:
-            if isinstance(msg, dict) and msg.get("role") == "system":
-                content = msg.get("content")
-                if isinstance(content, list) and content and isinstance(content[-1], dict):
-                    content[-1]["cache_control"] = {"type": "ephemeral"}
-                break

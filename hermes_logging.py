@@ -1,7 +1,8 @@
 """Centralized logging setup for Hermes Agent.
 
-Log files: agent.log (INFO+, everything), errors.log (WARNING+).
-Both are rotating files driven through one async queue and formatted
+Log files: agent.log (INFO+, everything), errors.log (WARNING+), gateway.log (INFO+,
+gateway components; ``mode="gateway"``), gui.log (INFO+, dashboard/TUI-gateway;
+``mode="gui"``). All are rotating files driven through one async queue and formatted
 with ``RedactingFormatter`` so secrets never reach disk.
 """
 
@@ -237,9 +238,9 @@ def _is_unavailable_log_stream(exc: BaseException | None) -> bool:
 
 # Third-party loggers that are noisy at DEBUG/INFO level.
 _NOISY_LOGGERS = (
-    "openai", "openai._base_client", "httpx", "httpcore", "asyncio", "hpack", "hpack.hpack",
-    "grpc", "modal", "urllib3", "urllib3.connectionpool", "websockets", "charset_normalizer",
-    "markdown_it",
+    "openai", "openai._base_client", "httpx", "httpx2", "httpcore", "asyncio", "hpack",
+    "hpack.hpack", "grpc", "modal", "urllib3", "urllib3.connectionpool", "websockets",
+    "charset_normalizer", "markdown_it",
 )
 
 
@@ -290,15 +291,59 @@ def _install_session_record_factory() -> None:
 _install_session_record_factory()
 
 
+def canonical_logger_name(name: str) -> str:
+    """*name* without the ``hermes_agent.`` package prefix, so a module's logger keeps its component
+    and diagnostics scope whether it runs under its top-level name or inside the package."""
+    return name.removeprefix("hermes_agent.")
 
 
-# Logger name prefixes for ``hermes logs --component``.
+def display_record(record: logging.LogRecord) -> logging.LogRecord:
+    """*record* as Hermes log formats print it: with its canonical logger name. ``record.name`` itself,
+    which filters and third-party handlers read, is left unchanged."""
+    shown = canonical_logger_name(record.name)
+    if shown == record.name:
+        return record
+    record = copy.copy(record)
+    record.name = shown
+    return record
+
+
+class DisplayNameFormatter(logging.Formatter):
+    """``logging.Formatter`` whose ``%(name)s`` is the canonical logger name."""
+
+    def formatMessage(self, record: logging.LogRecord) -> str:
+        return super().formatMessage(display_record(record))
+
+
+class _ComponentFilter(logging.Filter):
+    """Only pass records whose canonical logger name starts with one of *prefixes*."""
+
+    def __init__(self, prefixes: Sequence[str]) -> None:
+        super().__init__()
+        self._prefixes = tuple(prefixes)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return canonical_logger_name(record.name).startswith(self._prefixes)
+
+
+# Logger name prefixes per component; used by _ComponentFilter and ``hermes logs --component``.
 COMPONENT_PREFIXES = {
+    # ``plugins.platforms``: messaging adapters that migrated out of
+    # ``gateway/platforms/`` into bundled plugins (#41112) are still gateway
+    # components and belong in gateway.log. ``agent.memory_caller_scope``: a multiplexed gateway's
+    # memory-provider profile refusals (#140058), which the operator reads in gateway.log.
+    "gateway": ("gateway", "hermes_plugins", "plugins.platforms", "agent.memory_caller_scope"),
     "agent": ("agent", "run_agent", "model_tools", "batch_runner"),
-    "tools": ("tools",),
+    # ``browser``: the browser sessions, launcher and CDP supervisor that left ``tools/`` keep their component.
+    # ``speech``: the voice and speech modules left ``tools/`` and stay under this component.
+    # ``utils.url_safety``: the SSRF guard left ``tools/``; its "Blocked request" lines stay under this component.
+    # ``approval``: the approval gate, command detection and human prompts that left ``tools/`` keep their component.
+    # ``bots``: Bot Mode delivery and the Bot Desktop left ``tools/`` and stay under this component.
+    # ``terminal_backends``: the terminal backends left ``tools/environments/`` and stay under this component.
+    "tools": ("tools", "browser", "speech", "utils.url_safety", "approval", "bots", "terminal_backends"),
     "cli": ("hermes_cli", "cli"),
     "cron": ("cron",),
-    "tui": ("tui_runtime",),
+    "gui": ("hermes_cli.web_server", "hermes_cli.pty_bridge", "hermes_cli.desktop", "tui_gateway", "uvicorn"),
 }
 
 
@@ -339,12 +384,14 @@ def setup_logging(
     log_level: Optional[str] = None,
     max_size_mb: Optional[int] = None,
     backup_count: Optional[int] = None,
+    mode: Optional[str] = None,
     force: bool = False,
 ) -> Path:
     """Configure the Hermes logging subsystem; returns the ``logs/`` directory.
 
     Safe to call multiple times; the second call is a no-op unless *force*. Level and
-    rotation defaults come from config.yaml ``logging.*``.
+    rotation defaults come from config.yaml ``logging.*``. ``mode="gateway"`` adds
+    ``gateway.log`` and ``mode="gui"`` adds ``gui.log``.
     """
     global _logging_initialized
     global _fallback_warned
@@ -374,14 +421,21 @@ def setup_logging(
 
     root = logging.getLogger()
 
+    # (filename, level, max_bytes, backup_count, component) — a component gates
+    # the file on ``mode`` and restricts it to that component's logger prefixes.
     handler_specs = (
-        ("agent.log", level, max_bytes, backups),
-        ("errors.log", logging.WARNING, 2 * 1024 * 1024, 2),
+        ("agent.log", level, max_bytes, backups, None),
+        ("errors.log", logging.WARNING, 2 * 1024 * 1024, 2, None),
+        ("gateway.log", logging.INFO, 5 * 1024 * 1024, 3, "gateway"),
+        ("gui.log", logging.INFO, 10 * 1024 * 1024, 5, "gui"),
     )
-    for filename, lvl, size, count in handler_specs:
+    for filename, lvl, size, count, component in handler_specs:
+        if component is not None and mode != component:
+            continue
         _add_rotating_handler(
             log_dir / filename, level=lvl, max_bytes=size, backup_count=count,
             formatter=RedactingFormatter(_LOG_FORMAT),
+            log_filter=_ComponentFilter(COMPONENT_PREFIXES[component]) if component else None,
         )
 
     if _WINDOWS_CLH_FALLBACK and not _fallback_warned:
@@ -452,6 +506,9 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
         # so skip the write (the router re-routes the record) instead of a FileNotFoundError traceback.
         self._skip_write_when_dir_missing = False
         self.skipped_missing_dir = False
+        # Set by _ProfileRoutingFileHandler: once closed (router close, logging.shutdown, a released
+        # profile) never reopen. The stdlib reopens an append-mode file on emit after close.
+        self._never_reopen_after_close = False
         super().__init__(*args, **kwargs)
         self._record_stream_stat()
 
@@ -506,6 +563,11 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
 
     def emit(self, record: logging.LogRecord) -> None:
         self.skipped_missing_dir = False
+        # Under this handler's own lock (Handler.handle), which close() also takes: a record that
+        # picked this handler before its router retired it is dropped, never written to a reopened
+        # file (on Windows that reopened file keeps the profile's logs/ locked until exit).
+        if self._never_reopen_after_close and getattr(self, "_closed", False):
+            return
         had_stream = self.stream is not None
         # The kernel caches inode metadata, so this stat is sub-microsecond on a hot file.
         file_exists = had_stream or os.path.exists(self.baseFilename)
@@ -553,7 +615,10 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
         super().handleError(record)
 
     def _open(self):
-        stream = super()._open()
+        from hermes_security.io import open_log_stream
+
+        # An encrypted home's logs are sealed record streams (``hermes_security.frames``).
+        stream = open_log_stream(self.baseFilename) or super()._open()
         self._chmod_if_managed()
         return stream
 
@@ -582,24 +647,9 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
 
 def _new_file_handler(
     path: Path, *, level: int, max_bytes: int, backup_count: int, formatter
-) -> "_ManagedRotatingFileHandler | _VaultFrameHandler":
-    """Create the ``logs/`` directory and a configured file handler.
-    Fork: inside a vaulted home every log line is an encrypted frame."""
+) -> _ManagedRotatingFileHandler:
+    """Create the ``logs/`` directory and a configured ``_ManagedRotatingFileHandler``."""
     mkdir_under_hermes_home(path.parent)
-    try:
-        from hermes_security.io import _home_for
-
-        if _home_for(path) is not None:  # real vault metadata in an ancestor
-            from hermes_security import frames as _frames
-
-            handler = _VaultFrameHandler(
-                path, purpose="log", max_bytes=max_bytes, backup_count=backup_count
-            )
-            handler.setLevel(level)
-            handler.setFormatter(formatter)
-            return handler
-    except Exception:
-        pass
     if _WINDOWS_CLH_FALLBACK:
         # stdlib fallback: no rollover, or the file pins at the size threshold
         # and every emit re-triggers the WinError 32 rename failure (#44873).
@@ -611,57 +661,6 @@ def _new_file_handler(
     handler.setFormatter(formatter)
     return handler
 
-
-class _VaultFrameHandler(logging.Handler):
-    """Log handler writing each record as an encrypted frame (size-rotated).
-
-    Each formatted line is sealed into its own AES-GCM frame; a truncated
-    crash tail is ignored on read.  Rotation keeps a single generation
-    (``<name>.1``).  ``hermes logs`` reads back through hermes_security.frames.
-    """
-
-    def __init__(self, path: Path, *, purpose: str, max_bytes: int, backup_count: int):
-        super().__init__()
-        from hermes_security import frames as _frames
-
-        self._frames = _frames
-        self.path = Path(path)
-        self.baseFilename = str(self.path)  # Router/rotator compatibility
-        self.maxBytes = max(64 * 1024, int(max_bytes or 0))
-        self.backupCount = max(1, int(backup_count or 1))
-        self._purpose = purpose
-        self._max_bytes = self.maxBytes
-        self._backup_count = self.backupCount
-        self._written = 0
-        try:
-            self._written = self.path.stat().st_size if self.path.exists() else 0
-        except OSError:
-            self._written = 0
-
-    def _rotate_if_needed(self, incoming: int) -> None:
-        if self._written + incoming <= self._max_bytes:
-            return
-        try:
-            self._frames.rotate(self.path)
-        except OSError:
-            pass
-        self._written = 0
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            message = self.format(record)
-            payload = (message + "\n").encode("utf-8", errors="replace")
-            # frame overhead estimate: length prefix + nonce + GCM tag
-            self._rotate_if_needed(len(payload) + 64)
-            self._frames.append(self.path, payload, purpose=self._purpose)
-            self._written += len(payload) + 64
-        except Exception:  # pragma: no cover - logging must never raise
-            # A locked vault without any unlock credential (e.g. running
-            # 'secure-vault status' on a locked home) must not spam a
-            # traceback per record: drop the line silently; the stream
-            # resumes on unlock. HERMES_DEBUG=1 restores the traceback.
-            if os.environ.get("HERMES_DEBUG"):
-                self.handleError(record)
 
 # A routed profile home is re-checked for an out-of-band delete (missing dir or tombstone) at
 # most this often. WHY: the check is two stats per record per router on the listener thread,
@@ -678,10 +677,8 @@ class _ProfileRoutingFileHandler(logging.Handler):
     or dashboard event loop. Per-home handlers keep rotation, redaction and managed perms.
     """
 
-    def __init__(self, existing, profile_homes: Sequence[Path]) -> None:
-        """Take over *existing*'s path, level, rotation, formatter and filters.
-        Fork: *existing* may be a _VaultFrameHandler (vaulted home) — it exposes
-        ``baseFilename``/``maxBytes``/``backupCount`` for exactly this takeover."""
+    def __init__(self, existing: RotatingFileHandler, profile_homes: Sequence[Path]) -> None:
+        """Take over *existing*'s path, level, rotation, formatter and filters."""
         super().__init__(level=existing.level)
         resolved = Path(existing.baseFilename).resolve()
         self.baseFilename = str(resolved)
@@ -693,6 +690,7 @@ class _ProfileRoutingFileHandler(logging.Handler):
         self._backup_count = getattr(existing, "backupCount", 0)
         self._profile_handlers: dict[Path, _ManagedRotatingFileHandler] = {}
         self._profile_handlers_lock = threading.RLock()
+        self._router_closed = False  # under _profile_handlers_lock; close() is final
         # Home -> monotonic time of its last liveness check (see _PROFILE_LIVENESS_RECHECK_S).
         self._liveness_checked_at: dict[Path, float] = {}
         self.setFormatter(existing.formatter)
@@ -731,21 +729,51 @@ class _ProfileRoutingFileHandler(logging.Handler):
         self.release_profile(home)
         return True
 
-    def _handler_for_home(self, home: Path) -> _ManagedRotatingFileHandler:
+    def _handler_for_home(self, home: Path) -> Optional[_ManagedRotatingFileHandler]:
+        """The open handler for *home*; ``None`` once the router or that home is retired."""
         with self._profile_handlers_lock:
-            if home not in self._profile_handlers:
-                handler = _new_file_handler(
-                    home / "logs" / self._filename, level=self.level, max_bytes=self._max_bytes,
-                    backup_count=self._backup_count, formatter=self.formatter,
-                )
-                handler._skip_write_when_dir_missing = home != self._default_home
-                self._profile_handlers[home] = handler
-            return self._profile_handlers[home]
+            handler = self._profile_handlers.get(home)
+        if handler is not None:
+            return handler
+        # Built with no router lock held: ``Handler.__init__`` takes ``logging._lock``, and
+        # ``logging.shutdown`` (uvicorn's ``dictConfig``) holds that lock while it acquires each
+        # handler's lock and closes it (``close`` takes ``_profile_handlers_lock``). Holding
+        # either router lock here deadlocked the QueueListener against ``dictConfig`` (T23).
+        built = _new_file_handler(
+            home / "logs" / self._filename, level=self.level, max_bytes=self._max_bytes,
+            backup_count=self._backup_count, formatter=self.formatter,
+        )
+        built._skip_write_when_dir_missing = home != self._default_home
+        built._never_reopen_after_close = True
+        with self._profile_handlers_lock:
+            # Closed (logging.shutdown) or released while this was built: publishing now would leak
+            # the new handler's fd into a router nothing will close again.
+            retired = self._router_closed or (home != self._default_home and home not in self._profile_homes)
+            handler = None if retired else self._profile_handlers.setdefault(home, built)
+        if handler is not built:  # retired, or another thread opened it first
+            _quietly(built.close)
+        return handler
+
+    def handle(self, record: logging.LogRecord):
+        """``Handler.handle`` without this router's own I/O lock: each per-home handler takes its
+        own lock to write, and routing state has ``_profile_handlers_lock``. Holding ``self.lock``
+        across ``emit`` (which can open a handler, taking ``logging._lock``) inverted the order
+        ``logging.shutdown`` uses (module lock, then handler lock) (T23)."""
+        rv = self.filter(record)
+        if isinstance(rv, logging.LogRecord):
+            record = rv
+        if rv:
+            self.emit(record)
+        return rv
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
             home = self._home_for_record(record)
             handler = self._handler_for_home(home)
+            if handler is None and home != self._default_home:  # released in flight
+                home, handler = self._default_home, self._handler_for_home(self._default_home)
+            if handler is None:  # the router is closed
+                return
             if home == self._default_home:
                 handler.handle(record)
                 return
@@ -762,12 +790,14 @@ class _ProfileRoutingFileHandler(logging.Handler):
             # default log either way (a live profile whose logs/ was removed by hand included).
             if handler.skipped_missing_dir:
                 self._release_if_deleted(home)
-                self._handler_for_home(self._default_home).handle(record)
+                if (fallback := self._handler_for_home(self._default_home)) is not None:
+                    fallback.handle(record)
         except Exception:
             self.handleError(record)
 
     def close(self) -> None:
         with self._profile_handlers_lock:
+            self._router_closed = True
             handlers = list(self._profile_handlers.values())
             self._profile_handlers.clear()
         for handler in handlers:
@@ -795,7 +825,11 @@ _log_queue: Optional[queue.SimpleQueue] = None
 _queue_listener: Optional[QueueListener] = None
 _queued_file_handlers: list = []
 _queue_atexit_registered = False
-# Serializes handler publication and listener lifecycle operations across setup callers.
+# Guards every read-modify-write of the four globals above. setup_logging()
+# holds no lock and its _logging_initialized guard runs AFTER handler
+# registration, so _register_queued_handler() can race a flush/reset from
+# another thread (gateway init vs a plugin/CLI path); without this, two
+# threads can interleave stop()/reassign/start() and leave two live listeners.
 _queue_state_lock = threading.Lock()
 
 
@@ -822,29 +856,39 @@ def _stop_queue_listener() -> None:
 
 
 def _start_queue_listener_locked() -> None:
-    """Start a listener over the current handler set while holding the state lock."""
+    """(Re)build + start a listener over the current handler set (``_queue_state_lock`` held).
+
+    A running listener is stopped first; this only happens while handlers are being
+    added (queue empty), so ``stop()`` returns immediately.
+    """
     global _queue_listener
+    if _queue_listener is not None:
+        _queue_listener.stop()
     _queue_listener = QueueListener(_log_queue, *_queued_file_handlers, respect_handler_level=True)
     _queue_listener.start()
 
 
-def _register_queued_handler_locked(handler: logging.Handler) -> None:
-    """Publish *handler* without joining a listener that may be waiting on file I/O."""
+def _register_queued_handler(handler: logging.Handler) -> None:
+    """Route *handler* through the shared async queue instead of attaching it to root.
+
+    Emitting threads never block on file I/O or the rotation lock; the ``QueueListener``
+    applies each handler's own level and filters on its worker thread.
+    """
     global _log_queue, _queue_atexit_registered
-    if _log_queue is None:
-        _log_queue = queue.SimpleQueue()
-        qh = _NonFormattingQueueHandler(_log_queue)
-        qh._hermes_queue = True  # type: ignore[attr-defined]
-        logging.getLogger().addHandler(qh)
-    _queued_file_handlers.append(handler)
-    if _queue_listener is None:
+    with _queue_state_lock:
+        if _log_queue is None:
+            _log_queue = queue.SimpleQueue()
+            qh = _NonFormattingQueueHandler(_log_queue)
+            qh._hermes_queue = True  # type: ignore[attr-defined]
+            # Always on the root logger so records from any logger reach the queue.
+            logging.getLogger().addHandler(qh)
+        _queued_file_handlers.append(handler)
         _start_queue_listener_locked()
-    else:
-        # QueueListener handles each record against one immutable handler tuple.
-        _queue_listener.handlers = tuple(_queued_file_handlers)
-    if not _queue_atexit_registered:
-        atexit.register(_stop_queue_listener)
-        _queue_atexit_registered = True
+        if not _queue_atexit_registered:
+            # Runs before logging.shutdown (registered earlier at import time),
+            # so the listener stops before its file handlers are closed.
+            atexit.register(_stop_queue_listener)
+            _queue_atexit_registered = True
 
 
 def flush_log_queue() -> None:
@@ -924,6 +968,10 @@ def enable_profile_log_routing(profile_homes: Sequence[str | Path]) -> bool:
             homes.append(resolved)
     if len(homes) < 2:
         return False
+    # Each routed profile's redaction policy, read now: the formatter never reads config per record.
+    from agent.redact import resolve_profile_policy
+    for home in homes:
+        resolve_profile_policy(home)
 
     with _queue_state_lock:
         if not _queued_file_handlers:
@@ -977,17 +1025,12 @@ def _add_rotating_handler(
 ) -> None:
     """Register a queued ``RotatingFileHandler`` for *path*; idempotent per resolved path."""
     resolved = path.resolve()
-    with _queue_state_lock:
-        _add_file_handler_locked(resolved, level, max_bytes, backup_count, formatter, log_filter)
-
-
-def _add_file_handler_locked(resolved, level, max_bytes, backup_count, formatter, log_filter) -> None:
     for existing in _queued_file_handlers:
         # Already attached directly, or already covered by the profile router — for its default
         # home or any profile home it routes (a bare handler beside it would take every record).
         if getattr(existing, "_hermes_routed_log_path", None) == resolved or (
-            isinstance(existing, (RotatingFileHandler, _VaultFrameHandler))
-            and Path(existing.baseFilename).resolve() == resolved
+            isinstance(existing, RotatingFileHandler)
+            and Path(getattr(existing, "baseFilename", "")).resolve() == resolved
         ):
             return
         if isinstance(existing, _ProfileRoutingFileHandler) and existing._filename == resolved.name and (
@@ -995,7 +1038,7 @@ def _add_file_handler_locked(resolved, level, max_bytes, backup_count, formatter
         ):
             return
     handler = _new_file_handler(
-        resolved, level=level, max_bytes=max_bytes, backup_count=backup_count, formatter=formatter,
+        path, level=level, max_bytes=max_bytes, backup_count=backup_count, formatter=formatter,
     )
     if log_filter is not None:
         handler.addFilter(log_filter)
@@ -1011,7 +1054,7 @@ def _add_file_handler_locked(resolved, level, max_bytes, backup_count, formatter
         _quietly(handler.close)
         handler = routed
     # Queue, not ``addHandler``: the rotation-lock wait never runs on the caller's thread.
-    _register_queued_handler_locked(handler)
+    _register_queued_handler(handler)
 
 
 def _read_logging_config():
@@ -1024,12 +1067,9 @@ def _read_logging_config():
             from hermes_cli.config_effective import load_user_config_effective
             cfg = load_user_config_effective(get_config_path())
         except Exception:
-            from utils import fast_safe_load
+            from hermes_cli.config_backend import config_exists, read_config_doc
             config_path = get_config_path()
-            cfg = {}
-            if config_path.exists():
-                with open(config_path, "r", encoding="utf-8-sig") as f:
-                    cfg = fast_safe_load(f) or {}
+            cfg = (read_config_doc(config_path) or {}) if config_exists(config_path) else {}
         if not cfg:
             return (None, None, None)
         log_cfg = cfg.get("logging", {})

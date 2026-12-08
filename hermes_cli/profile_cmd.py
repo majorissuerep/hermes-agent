@@ -98,7 +98,7 @@ def _profile_status(args):
         p = current
         if p.model:
             print(f"Model:          {p.model}" + (f" ({p.provider})" if p.provider else ""))
-        print(f"Runtime:        {'running' if p.runtime_active else 'stopped'}")
+        print(f"Gateway:        {'running' if p.gateway_running else 'stopped'}")
         print(f"Skills:         {p.skill_count} installed")
         if p.alias_path:
             print(f"Alias:          {p.alias_name or p.name} → hermes -p {p.name}")
@@ -107,22 +107,60 @@ def _profile_status(args):
 
 def _profile_list(args):
     from hermes_cli.profiles import format_profile_label, get_active_profile_name, list_profiles
+    from hermes_cli.profiles_remove import delete_incomplete_message
     profiles = list_profiles()
     active = get_active_profile_name()
     if not profiles:
         print("No profiles found.")
         return
-    print(f"\n {'Profile':<16} {'Model':<28} {'Runtime':<12} {'Alias':<12} {'Distribution'}")
+    print(f"\n {'Profile':<16} {'Model':<28} {'Gateway':<12} {'Alias':<12} {'Distribution'}")
     print(f" {'─' * 15}    {'─' * 27}    {'─' * 11}    {'─' * 11}    {'─' * 20}")
     for p in profiles:
         marker = " ◆" if _is_active(p, active) else "  "
         name = format_profile_label(p.name, p.display_name)
         model = (p.model or "—")[:26]
-        gw = "running" if p.runtime_active else "stopped"
+        gw = "running" if p.gateway_running else "stopped"
         alias = (p.alias_name or p.name) if p.alias_path and not p.is_default else "—"
         dist = f"{p.distribution_name}@{p.distribution_version or '?'}"[:30] if p.distribution_name else "—"
         print(f"{marker}{name:<15} {model:<28} {gw:<12} {alias:<12} {dist}")
+    unfinished = _unfinished_deletes()
+    for canon, _ in unfinished:
+        print(f"  {canon:<15} {'—':<28} {'delete incomplete':<12}")
     print()
+    for canon, profile_dir in unfinished:
+        print(delete_incomplete_message(canon, profile_dir))
+    if unfinished:
+        print()
+    for line in _shared_credential_warnings(profiles):
+        print(line)
+
+
+def _unfinished_deletes() -> list:
+    """``(name, dir)`` per profile whose delete did not finish: hidden from ``list_profiles`` (it
+    is tombstoned), but its files are still there, so ``profile list`` must not hide it."""
+    from hermes_cli.profiles import _iter_named_profile_dirs
+    return [(d.name, d) for d in _iter_named_profile_dirs(incomplete_only=True)]
+
+
+def _shared_credential_warnings(profiles) -> list:
+    """One warning per named profile whose bot credential is byte-identical to the default's
+    (typically an old ``--clone`` that copied .env): the collision that parks a multiplexed
+    adapter or makes two standalone gateways fight over one bot."""
+    from hermes_cli.profile_channels import shared_channel_credentials, shared_credential_warning
+    default = next((p for p in profiles if p.is_default), None)
+    if default is None:
+        return []
+    lines = []
+    for p in profiles:
+        if p.is_default:
+            continue
+        try:
+            shared = shared_channel_credentials(p.path, default.path)
+        except Exception:
+            continue
+        if shared:
+            lines.append(shared_credential_warning(p.name, shared))
+    return lines + ([""] if lines else [])
 
 
 def _profile_use(args):
@@ -135,105 +173,125 @@ def _profile_use(args):
         _die(f"Error: {e}")
 
 
-def _source_profile_dir(source_label: str) -> Path:
-    from hermes_cli.profiles import get_profile_dir
-    source_dir = get_profile_dir(source_label)
-    if not source_dir.is_dir():
-        raise FileNotFoundError(source_dir)
-    return source_dir
-
-
-def _print_channel_clone_notice(name: str, source_label: str, clone_flag: str) -> None:
-    from hermes_cli.profile_channels import channel_platforms_configured, format_stripped_notice
-    try:
-        source_dir = _source_profile_dir(source_label)
-    except FileNotFoundError:
+def _print_channel_clone_notice(name: str, made, clone_channels: bool, clone_flag: str) -> None:
+    from hermes_cli.profile_channels import format_stripped_notice, shared_credential_warning
+    if not clone_channels:
+        for line in format_stripped_notice(name, made.channels_left_behind, clone_flag):
+            print(line)
         return
-    for line in format_stripped_notice(name, channel_platforms_configured(source_dir), clone_flag):
-        print(line)
+    if made.shared_channels:
+        print(shared_credential_warning(name, made.shared_channels, made.source_label))
+
+
+def _print_mirrored(mirrored: dict, launch: str, auth_label: str, *, isolate_hint: bool) -> None:
+    """What the new profile took (the bot page's "Share keys & accounts"): keys and model from the launch
+    profile, logins from *auth_label* (a clone's source, else the launch profile)."""
+    if mirrored.get("env"):
+        print(f"Copied API keys from '{launch}' (bot tokens and allowlists left out).")
+    if mirrored.get("auth") == "shared":
+        hint = " (--isolated-auth copies them)" if isolate_hint else ""
+        print(f"Logins and subscriptions are shared with the default profile{hint}.")
+    elif mirrored.get("auth"):
+        print(f"Copied logins from '{auth_label}' (single-use OAuth logins are still read from the default profile).")
+    if mirrored.get("model_inherited"):
+        print(f"Model inherited from '{launch}'.")
+
+
+def _refuse_create_args(args, clone_from: Optional[str], cloned: bool) -> None:
+    """Flag combinations refused before any create, local or through a gateway."""
+    if clone_from is not None and not clone_from.strip():
+        # Locally that is the empty-name error; on the wire it would read as "clone the caller".
+        _die("Error: profile name cannot be empty")
+    if cloned and getattr(args, "no_credentials", False):
+        # A clone copies the source's .env/config (and --clone-all its auth.json) by request.
+        _die("Error: --no-credentials cannot be combined with --clone / --clone-from / --clone-all "
+             "(a clone copies the source's keys); create without cloning instead.", err=True)
 
 
 def _profile_create(args):
-    from hermes_cli.profiles import (
-        _get_wrapper_dir, _is_wrapper_dir_in_path, check_alias_collision, create_profile,
-        create_wrapper_script, get_active_profile_name, seed_profile_skills,
-    )
+    from hermes_cli.profile_provision import CREATE_REFUSALS, ProfileCreateReceipt, ProfileCreateRequest, provision_profile
+    from hermes_cli.profile_provision_gateway import GatewayCreateError, create_through_gateway
+    from hermes_cli.profiles import _get_wrapper_dir, _is_wrapper_dir_in_path
     name = args.profile_name
     clone = getattr(args, "clone", False)
     clone_all = getattr(args, "clone_all", False)
     no_alias = getattr(args, "no_alias", False)
-    no_skills = getattr(args, "no_skills", False)
     clone_from = getattr(args, "clone_from", None)
+    clone_channels = getattr(args, "clone_channels", False)
     sync_imports = getattr(args, "sync_imports", False)
     clone_config = clone or clone_from is not None
     cloned = clone_config or clone_all
-    source_label = clone_from or get_active_profile_name()
+    _refuse_create_args(args, clone_from, cloned)
+    request = ProfileCreateRequest(
+        name=name, clone_from=clone_from, clone_all=clone_all, clone_config=clone_config,
+        no_skills=getattr(args, "no_skills", False), description=getattr(args, "description", None),
+        clone_channels=clone_channels, sync_imports=sync_imports,
+        alias=not no_alias, quiet=False,
+        mirror_credentials=not getattr(args, "no_credentials", False),
+        share_auth=not getattr(args, "isolated_auth", False))
     try:
-        profile_dir = create_profile(
-            name=name, clone_from=clone_from, clone_all=clone_all, clone_config=clone_config,
-            no_alias=no_alias, no_skills=no_skills, description=getattr(args, "description", None),
-            sync_imports=sync_imports,
-        )
-    except (ValueError, FileExistsError, FileNotFoundError) as e:
+        # A gateway serving this terminal makes the profile (one HERMES_TUI_GATEWAY_URL names always
+        # does); with none it is made here. Either way the receipt below is read where it was made.
+        made = create_through_gateway(request) or ProfileCreateReceipt.of(request, provision_profile(request))
+    except (*CREATE_REFUSALS, GatewayCreateError) as e:
         _die(f"Error: {e}")
-    print(f"\nProfile '{name}' created at {profile_dir}")
+    print(f"\nProfile '{name}' created at {made.path}")
+    source_label = made.source_label
     if cloned:
         if clone_all:
             print(f"Full copy from {source_label} (excluding session history, cron jobs, backups, and snapshots).")
         else:
             print(f"Cloned config, .env, SOUL.md, and skills from {source_label}.")
-            from hermes_cli.profiles import cloned_plugin_names
-            plugin_names = cloned_plugin_names(profile_dir)
-            if plugin_names:
-                print(f"Cloned installed plugins too: {', '.join(plugin_names)}.")
-            from hermes_cli.profile_memory_config import cloned_memory_provider
-            memory_provider = cloned_memory_provider(profile_dir)
-            if memory_provider:
-                print(f"Cloned memory provider config ({memory_provider}) too.")
+            if made.cloned_plugins:
+                print(f"Cloned installed plugins too: {', '.join(made.cloned_plugins)}.")
+            if made.memory_provider:
+                print(f"Cloned memory provider config ({made.memory_provider}) too.")
         if sync_imports:
             print(f"Import sources carried over — `hermes -p {name} import-agent --sync` "
                   "keeps pulling the same Claude Code / Codex trees.")
-        _print_channel_clone_notice(name, source_label, "--clone-all" if clone_all else "--clone")
-        # Auto-clone Honcho config for the new profile (only with clone operations)
-        try:
-            from plugins.memory import import_provider_module
-            honcho_cli = import_provider_module("honcho", "cli")
-        except Exception:
-            honcho_cli = None  # Honcho plugin not installed
-        if honcho_cli is not None:
-            try:
-                if honcho_cli.clone_honcho_for_profile(name):
-                    print(f"Honcho config cloned (peer: {name})")
-            except honcho_cli.ConfigWriteRefused as e:
-                print(f"Honcho config not cloned: {e}")
-            except Exception:
-                pass  # Honcho not configured
+        _print_channel_clone_notice(name, made, clone_channels, "--clone-all" if clone_all else "--clone")
     else:
         # Fresh profiles only: clones already carry the source's (user-curated) skills.
-        result = seed_profile_skills(profile_dir)
-        if result and result.get("skipped_opt_out"):
+        if made.skills_opted_out:
             print("No bundled skills seeded (--no-skills). Delete .no-bundled-skills in the profile to opt back in.")
-        elif result:
-            print(f"{len(result.get('copied', []))} bundled skills synced.")
+        elif made.skills_synced is not None:
+            print(f"{made.skills_synced} bundled skills synced.")
         else:
             print(f"⚠ Skills could not be seeded. Run `{name} update` to retry.")
     if not no_alias:
-        collision = check_alias_collision(name)
-        if collision:
-            print(f"\n⚠ Cannot create alias '{name}' — {collision}")
+        if made.alias_collision:
+            print(f"\n⚠ Cannot create alias '{name}' — {made.alias_collision}")
             print(f"  Choose a custom alias:  hermes profile alias {name} --name <custom>")
             print(f"  Or access via flag:     hermes -p {name} chat")
-        else:
-            wrapper_path = create_wrapper_script(name)
-            if wrapper_path:
-                print(f"Wrapper created: {wrapper_path}")
-                if not _is_wrapper_dir_in_path():
-                    print(f"\n⚠ {_get_wrapper_dir()} is not in your PATH.")
-                    print("  Add to your shell config (~/.bashrc or ~/.zshrc):")
-                    print('    export PATH="$HOME/.local/bin:$PATH"')
+        elif made.alias_path:
+            print(f"Wrapper created: {made.alias_path}")
+            if not _is_wrapper_dir_in_path():
+                print(f"\n⚠ {_get_wrapper_dir()} is not in your PATH.")
+                print("  Add to your shell config (~/.bashrc or ~/.zshrc):")
+                print('    export PATH="$HOME/.local/bin:$PATH"')
+    _print_mirrored(made.mirrored, made.launch_label, made.source_label,
+                    isolate_hint=not getattr(args, "isolated_auth", False) and not getattr(args, "no_credentials", False))
+    for warning in made.warnings:
+        print(f"⚠ {warning}")
     print("\nNext steps:")
     print(f"  {name} setup              Configure API keys and model")
     print(f"  {name} chat               Start chatting")
+    if made.served_now:
+        print("  (served now by the running multiplexed gateway — add its bot token and it connects)")
+    elif made.served_now is False:
+        # The multiplexer did not pick the profile up (older gateway or the signal failed): a restart serves it.
+        print("  hermes gateway restart    Serve this profile from the running multiplexed gateway")
+    else:
+        print(f"  {name} gateway start      Start the messaging gateway")
+    if cloned or made.mirrored.get("env"):
+        print(f"\n  Edit {made.display_path}/.env for different API keys")
+        print(f"  Edit {made.display_path}/SOUL.md for different personality")
+    else:
+        print(f"\n  ⚠ This profile has no API keys yet. Run '{name} setup' first,")
+        print("    or it will inherit keys from your shell environment.")
+        print(f"  Edit {made.display_path}/SOUL.md to customize personality")
+    print()
+
 
 def _profile_delete(args):
     from hermes_cli.profiles import delete_profile
@@ -317,7 +375,7 @@ def _profile_describe(args):
 def _profile_show(args):
     name = args.profile_name
     from hermes_cli.profiles import (
-        get_profile_dir, profile_exists, _read_config_model, _profile_runtime_active,
+        get_profile_dir, profile_exists, _read_config_model, _check_gateway_running,
         _served_by_running_multiplexer, _count_skills, _read_distribution_meta, _wrapper_path,
         find_alias_for_profile, format_profile_label, read_profile_meta,
     )
@@ -325,7 +383,7 @@ def _profile_show(args):
         _die(f"Error: Profile '{name}' does not exist.")
     profile_dir = get_profile_dir(name)
     model, provider = _read_config_model(profile_dir)
-    gw = _profile_runtime_active(profile_dir)
+    gw = _check_gateway_running(profile_dir) or _served_by_running_multiplexer(name)
     dist_name, dist_version, dist_source = _read_distribution_meta(profile_dir)
     alias_name = find_alias_for_profile(name)
     display = read_profile_meta(profile_dir).get("display_name", "")
@@ -333,7 +391,7 @@ def _profile_show(args):
     print(f"Path:    {profile_dir}")
     if model:
         print(f"Model:   {model}" + (f" ({provider})" if provider else ""))
-    print(f"Runtime: {'running' if gw else 'stopped'}")
+    print(f"Gateway: {'running' if gw else 'stopped'}")
     print(f"Skills:  {_count_skills(profile_dir)}")
     print(f".env:    {'exists' if (profile_dir / '.env').exists() else 'not configured'}")
     print(f"SOUL.md: {'exists' if (profile_dir / 'SOUL.md').exists() else 'not configured'}")

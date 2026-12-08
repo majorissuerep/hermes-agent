@@ -1,210 +1,192 @@
-"""Transparent envelope I/O for Hermes-owned files.
+"""Which files of an encrypted home are sealed, and reading and sealing them.
 
-Every read/write chokepoint routes through here.  Rules:
+In a plain home every function here is a pass-through: reads return the bytes on disk and
+:func:`sealer` returns None, so writers write exactly what they did before.
 
-- A file inside a home with vault metadata is an envelope on disk; reads
-  decrypt, writes encrypt.  Plaintext never touches the disk.
-- No vault anywhere: reads pass through (pre-vault flows must keep working);
-  writes inside the active Hermes home are REFUSED (fail-closed) — the write
-  path is the enforcement point.
-- Reading a vaulted file that is NOT an envelope is a PlaintextStateError
-  (someone dropped a plaintext file into a vaulted home).
+In an encrypted home the files that hold the user's settings, secrets, credentials, memories,
+persona and scheduled jobs are whole-file envelopes (``hermes_security.vault``). Logs and
+transcripts are frame streams (``hermes_security.frames``) and databases are SQLCipher
+(``hermes_security.sqlite``). Code, caches and skills stay plain, as in the earlier fork builds.
 
-Import discipline: the vault probe is metadata-only (no crypto imports) so
-this module is safe to import in crypto-free processes (update dispatch).
-
-Text helpers mirror Path.read_text/write_text; bytes helpers are the
-primitives.  Purpose labels are fixed per logical file kind so ciphertext
-cannot be swapped between kinds (AAD binding).
+Fail closed: a sealed file that is plaintext on disk raises :class:`PlaintextStateError`, and a
+write into an encrypted home this process cannot unlock raises :class:`VaultLockedError`; nothing
+falls back to plaintext or to an empty file.
 """
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import Any, Optional
+from io import BytesIO, StringIO
+from pathlib import Path, PurePosixPath
+from typing import Callable
 
+from hermes_security.detect import ENVELOPE_MAGIC, vault_home
 from hermes_security.errors import PlaintextStateError
 
-_META_FILENAME = ".hermes-vault"
-_MAGIC = b"HRMVAULT\x00"
+# Purposes the earlier fork builds sealed files with. A reader tries the file's own purpose first,
+# then these: their migration labelled some runtime files differently from their writers, and
+# AES-GCM authentication makes a wrong guess fail safely.
+KNOWN_PURPOSES = ("config", "env", "auth", "memory", "state", "sessions-index", "runtime-status")
 
 
-def _vault():
-    """Deferred import: hermes_security.vault pulls the crypto stack."""
+def _home_relative(rel: PurePosixPath) -> PurePosixPath:
+    """*rel* relative to its own Hermes home: a profile below an encrypted root has the root's
+    key material, and its files follow the same rules as the root's."""
+    parts = rel.parts
+    if len(parts) > 2 and parts[0] == "profiles":
+        return PurePosixPath(*parts[2:])
+    return rel
 
-    from hermes_security import vault
 
-    return vault
-
-
-def _home_for(path: Path | str) -> Optional[Path]:
-    """Nearest vaulted ancestor of *path*, else None. Metadata-only check."""
-
-    candidate = Path(path).expanduser().resolve(strict=False)
-    if candidate.is_file() or candidate.suffix:
-        candidate = candidate.parent
-    for directory in (candidate, *candidate.parents):
-        if (directory / _META_FILENAME).is_file():
-            return directory
+def purpose_for(rel: str) -> str | None:
+    """The envelope purpose of a home-relative path, or None when the file stays plain."""
+    path = _home_relative(PurePosixPath(rel))
+    parts, name = path.parts, path.name
+    if not parts:
+        return None
+    if len(parts) == 1:
+        if name == "config.yaml":
+            return "config"
+        if name == ".env" or name.endswith(".env"):
+            return "env"
+        if name == "auth.json":
+            return "auth"
+        if name in ("SOUL.md", "processes.json"):  # the persona; running background commands
+            return "state"
+        return None
+    top = parts[0]
+    if top in ("logs", "sessions") and len(parts) == 2 and name.startswith("request_dump_"):
+        return "state"  # a failed request's full body, conversation included
+    if parts[:2] == ("logs", "process-results") and len(parts) == 3:
+        return "state"  # a finished background process: its command and output
+    if top == "memories" and len(parts) == 2 and not name.endswith(".lock"):
+        return "memory"  # MEMORY.md, USER.md and their drift snapshots (MEMORY.md.bak.<ts>)
+    if top == "backups" and parts[1] == "config":
+        return "config"
+    if top == "cron" and (name == "jobs.json" or parts[1] == "output"):
+        return "state"
+    if top == "gateway" and len(parts) == 2 and name in ("restart_loop.json", "lifecycle_notice_loop.json"):
+        return "state"  # restart timing (gateway/restart_loop_guard.py reads and writes them through this seam)
     return None
 
 
-def read_bytes(path: Path | str, *, purpose: str) -> Optional[bytes]:
-    """Envelope-aware read. None when the file does not exist."""
+def _relpath(home: Path, path: Path) -> str:
+    return path.expanduser().resolve(strict=False).relative_to(home).as_posix()
 
-    target = Path(path).expanduser()
-    home = _home_for(target)
-    try:
-        # builtins.open (not Path.read_bytes): callers' patch seams for
-        # denied/unreadable reads (config fail-closed guard) keep working.
-        with open(target, "rb") as handle:
-            raw = handle.read()
-    except FileNotFoundError:
+
+def sealed_purpose(path: Path | str) -> tuple[Path, str, str] | None:
+    """``(vault home, relpath, purpose)`` when *path* is a sealed file of an encrypted home."""
+    path = Path(path)
+    owner = vault_home(path.parent)
+    if owner is None:
         return None
-    except OSError:
-        raise
-    if home is not None:
-        if not raw.startswith(_MAGIC):
-            raise PlaintextStateError(
-                f"{target} is plaintext inside a vaulted home ({home}); "
-                "refusing to read unprotected state"
-            )
-        return _vault().get_vault(home).decrypt(
-            raw, purpose=purpose, relpath=_rel(target, home)
-        )
-    # No vault anywhere: plaintext reads pass through (the write path is the
-    # enforcement point; reading existing plaintext never crashes a pre-vault
-    # or vault-less flow).
-    return raw
-
-
-def write_bytes(path: Path | str, data: bytes, *, purpose: str) -> Path:
-    """Envelope-aware write: encrypts when inside a vaulted home.
-
-    Refuses to write plaintext when the target is inside the active Hermes
-    home but no vault exists there (run ``hermes secure-vault migrate``).
-    """
-
-    target = Path(path).expanduser()
-    home = _home_for(target)
-    if home is None:
-        from hermes_constants import get_hermes_home
-
-        active = Path(get_hermes_home()).expanduser().resolve(strict=False)
-        resolved = target.resolve(strict=False)
-        if resolved == active or active in resolved.parents:
-            raise PlaintextStateError(
-                f"{target} is inside the Hermes home but no vault is initialized; "
-                "run 'hermes secure-vault migrate' first"
-            )
-        # Outside the Hermes home entirely (temp files, exports): pass through.
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        return target
-    return _vault().get_vault(home).write_bytes(target, data, purpose=purpose)
-
-
-def _rel(target: Path, home: Path) -> str:
     try:
-        return target.resolve(strict=False).relative_to(home).as_posix()
+        rel = _relpath(owner, path)
     except ValueError:
-        return target.name
-
-
-def read_text(path: Path | str, *, purpose: str, encoding: str = "utf-8") -> Optional[str]:
-    data = read_bytes(path, purpose=purpose)
-    return None if data is None else data.decode(encoding)
-
-
-def atomic_write_state_json(path: Path | str, payload: Any, *, purpose: str) -> Path:
-    """Publish runtime receipts atomically, sealed whenever the home has a vault.
-
-    Bootstrap can record its result before a vault exists. A locked vault never
-    falls back to plaintext; the caller can report that persistence failed.
-    """
-    target = Path(path)
-    data = (json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n").encode("utf-8")
-    if _home_for(target) is not None:
-        return write_bytes(target, data, purpose=purpose)
-    from pm.filesystem import durable_write_bytes
-
-    durable_write_bytes(target, data)
-    return target
-
-
-def write_state_text(path: Path | str, text: str, *, purpose: str) -> Path:
-    """Envelope-aware state write that stays plaintext in a vault-less home.
-
-    Convention (active_sessions, gateway.status): seal only when the target has a
-    vaulted ancestor; vault-less homes (tests, pre-migrate) keep plain files.
-    Raises whatever the underlying write raises on genuine I/O errors.
-    """
-    target = Path(path).expanduser()
-    if _home_for(target) is not None:
-        return write_text(target, text, purpose=purpose)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text, encoding="utf-8")
-    return target
-
-
-def read_state_text(path: Path | str, *, purpose: str) -> Optional[str]:
-    """Envelope-aware state read mirroring :func:`write_state_text`: decrypts inside a
-    vaulted home, passes ciphertext through untouched when no vault exists (a stray
-    envelope there is the caller's ``current`` check to fail, not ours to raise on)."""
-    target = Path(path).expanduser()
-    if _home_for(target) is not None:
-        return read_text(target, purpose=purpose)
-    try:
-        return target.read_text(encoding="utf-8-sig")
-    except OSError:
         return None
-    except UnicodeDecodeError:
+    purpose = purpose_for(rel)
+    return None if purpose is None else (owner, rel, purpose)
+
+
+def open_sealed(path: Path | str, raw: bytes) -> bytes:
+    """The plaintext of *raw*, the bytes read from *path* (unchanged for a file that stays plain)."""
+    sealed = sealed_purpose(path)
+    if sealed is None:
+        return raw
+    owner, rel, purpose = sealed
+    if not raw.startswith(ENVELOPE_MAGIC):
+        if not raw:
+            return raw  # a just-created empty file holds nothing to protect
+        raise PlaintextStateError(f"{path} is plaintext inside the encrypted home {owner}; refusing to read it")
+    from hermes_security.vault import require_unlocked
+
+    purposes = (purpose, *(p for p in KNOWN_PURPOSES if p != purpose))
+    return require_unlocked(owner).open(raw, purposes=purposes, relpath=rel)
+
+
+# Readers below keep the exact primitive a plain home used before (``Path.read_text``, ``open``...),
+# so a plain home's reads, errors and test seams are unchanged; only a sealed file takes the
+# decrypting path.
+
+def read_bytes(path: Path | str) -> bytes:
+    """``Path.read_bytes``, decrypting a sealed file (raises ``FileNotFoundError`` likewise)."""
+    if sealed_purpose(path) is None:
+        return Path(path).read_bytes()
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    return open_sealed(path, raw)
+
+
+def read_text(path: Path | str, encoding: str = "utf-8", errors: str | None = None) -> str:
+    """``Path.read_text``, decrypting a sealed file."""
+    if sealed_purpose(path) is None:
+        return Path(path).read_text(encoding=encoding, errors=errors)
+    return read_bytes(path).decode(encoding, errors or "strict")
+
+
+def open_text(path: Path | str, encoding: str = "utf-8", errors: str | None = None, *, opener=open):
+    """``opener(path, encoding=...)`` for reading; a sealed file is decrypted into memory. Callers pass
+    their own module's ``open`` so a plain home keeps the exact seam it had."""
+    if sealed_purpose(path) is None:
+        return opener(path, encoding=encoding, errors=errors)
+    return StringIO(read_text(path, encoding, errors), newline=None)
+
+
+def open_binary(path: Path | str, *, opener=open):
+    """``opener(path, "rb")``; a sealed file is decrypted into memory (see :func:`open_text`)."""
+    if sealed_purpose(path) is None:
+        return opener(path, "rb")
+    return BytesIO(read_bytes(path))
+
+
+def write_text(path: Path | str, text: str, encoding: str = "utf-8") -> None:
+    """``Path.write_text`` (not atomic, like it), sealing a sealed file."""
+    seal = sealer(path)
+    if seal is None:
+        Path(path).write_text(text, encoding=encoding)
+    else:
+        Path(path).write_bytes(seal(text.encode(encoding)))
+
+
+def sealer(path: Path | str) -> Callable[[bytes], bytes] | None:
+    """For a writer about to replace *path*: a function that seals its bytes, or None (stays plain).
+
+    Raises ``VaultLockedError`` when *path* is sealed but this process cannot unlock its home."""
+    sealed = sealed_purpose(path)
+    if sealed is None:
         return None
+    owner, rel, purpose = sealed
+    from hermes_security.vault import require_unlocked
+
+    vault = require_unlocked(owner)
+    return lambda plaintext: vault.seal(plaintext, purpose=purpose, relpath=rel)
 
 
-def write_text(path: Path | str, text: str, *, purpose: str, encoding: str = "utf-8") -> Path:
-    return write_bytes(path, text.encode(encoding), purpose=purpose)
+def sealed_bytes(path: Path | str, data: bytes) -> bytes:
+    """*data* as a writer must put it at *path*: sealed when the file is sealed, else unchanged."""
+    seal = sealer(path)
+    return data if seal is None else seal(data)
 
 
-def read_json(path: Path | str, *, purpose: str) -> Optional[Any]:
-    data = read_bytes(path, purpose=purpose)
-    return None if data is None else json.loads(data.decode("utf-8-sig"))
+
+def open_record_stream(path: Path | str, *, purpose: str):
+    """An append stream of sealed records at *path* in an encrypted home (``hermes_security.frames``),
+    or None for a plain home. Raises ``VaultLockedError`` when this process cannot unlock it."""
+    if vault_home(Path(path).parent) is None:
+        return None
+    from hermes_security.frames import FrameStream
+    from hermes_security.vault import require_unlocked
+
+    return FrameStream(path, vault=require_unlocked(path), purpose=purpose)
 
 
-def write_json(path: Path | str, payload: Any, *, purpose: str) -> Path:
-    return write_bytes(
-        path, json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8"), purpose=purpose
-    )
+def open_log_stream(path: Path | str):
+    """The stream a log handler writes *path* through: sealed records in an encrypted home (dropped
+    while this process cannot unlock it), or None for a plain home, whose logs stay plain text."""
+    from hermes_security.errors import VaultLockedError
 
-
-def looks_like_envelope(path: Path | str) -> bool:
     try:
-        with open(path, "rb") as handle:
-            return handle.read(len(_MAGIC)) == _MAGIC
-    except OSError:
-        return False
+        return open_record_stream(path, purpose="log")
+    except VaultLockedError:
+        from hermes_security.frames import DiscardStream
 
-
-def is_sealed_state_path(path: Path | str) -> bool:
-    """True when *path* is home-root STATE sealed by migration: inside a vaulted
-    home and OUTSIDE the regenerable skip dirs (``cache``, ``image_cache``,
-    ``audio_cache`` — migration leaves those plaintext by design).
-
-    Consumers that cache both state (``provider_models_cache.json``) and
-    regenerable artifacts (``cache/openrouter_curated_catalog.json``) use this
-    to pick the envelope-aware reader/writer only for the state instance.
-    """
-    target = Path(path).expanduser()
-    home = _home_for(target)
-    if home is None:
-        return False
-    try:
-        rel = target.resolve(strict=False).relative_to(home.resolve(strict=False))
-    except ValueError:
-        return False
-    if not rel.parts:
-        return False
-    from hermes_security.vault import _SKIP_DIRS
-
-    return rel.parts[0] not in _SKIP_DIRS
+        return DiscardStream()

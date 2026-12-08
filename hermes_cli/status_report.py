@@ -2,7 +2,7 @@
 
 The CLI (``cli_session_mixin._show_session_status``), the messaging gateway
 (``gateway/slash_commands_status._handle_status_command``) and the TUI backend
-(``tui_runtime/methods_session`` ``session.status``) all report the same session facts —
+(``tui_gateway/methods_session`` ``session.status``) all report the same session facts —
 id, home path, title, model route, created / last-activity stamps, lifetime tokens, running
 flag. Each used to derive them independently (three ``getattr(agent, "model")`` fallback
 chains, three ``updated_at`` candidate scans, three timestamp formats to keep aligned).
@@ -102,6 +102,14 @@ def build_status_fields(
         "tokens": f"{int(tokens or 0):,}",
         "agent_running": bool(agent_running),
     }
+
+
+def egress_status_lines() -> list[str]:
+    """The Docker egress proxy status, as a trailing ``/status`` section (blank line first); empty unless the
+    egress proxy is enabled in config or has been set up, so users without it see no extra noise."""
+    from hermes_cli.proxy_cli import egress_status_section
+    text = egress_status_section()
+    return ["", *text.splitlines()] if text else []
 
 
 def status_lines(fields: dict[str, Any], *keys: str) -> list[str]:

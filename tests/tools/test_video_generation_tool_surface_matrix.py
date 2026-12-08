@@ -33,9 +33,6 @@ def _reset_registry():
 @pytest.fixture
 def matrix_env(tmp_path, monkeypatch):
     """Set up HERMES_HOME, stub fal_client + httpx, force plugin discovery."""
-    from hermes_security import vault
-
-    monkeypatch.setattr(vault, "_SCRYPT_N", 1024)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("FAL_KEY", "test-key")
     monkeypatch.setenv("XAI_API_KEY", "test-key")
@@ -55,6 +52,8 @@ def matrix_env(tmp_path, monkeypatch):
     fake_fal.subscribe = _subscribe  # type: ignore
 
     class _FalHandle:
+        def iter_events(self, **_):
+            return iter(())
         def __init__(self, result):
             self._result = result
         def get(self):
@@ -63,7 +62,7 @@ def matrix_env(tmp_path, monkeypatch):
     def _submit(endpoint, arguments=None, headers=None):
         fal_calls.append({"endpoint": endpoint, "arguments": arguments})
         return _FalHandle({"video": {"url": f"https://fake-fal/{endpoint.replace('/','_')}.mp4"}})
-    fake_fal.submit = _submit  # type: ignore
+    fake_fal.SyncClient = lambda key=None: types.SimpleNamespace(submit=_submit)  # type: ignore
 
     monkeypatch.setitem(__import__("sys").modules, "fal_client", fake_fal)
 
@@ -120,10 +119,7 @@ def matrix_env(tmp_path, monkeypatch):
 
 def _invoke_tool(home, cfg: dict, args: dict, tool_name: str = "video_generate") -> dict:
     """Write config, invoke the registered tool handler, return parsed JSON."""
-    from tests.e2e.vault_home import seal_fixture_home
-
-    (home / "config.yaml").write_text(yaml.safe_dump(cfg))
-    seal_fixture_home(home)
+    (home / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
     import hermes_cli.config as cfg_mod
     if hasattr(cfg_mod, "_invalidate_load_config_cache"):
         cfg_mod._invalidate_load_config_cache()
@@ -248,7 +244,7 @@ def test_model_is_never_an_agent_choice(matrix_env):
     """No generation tool advertises a ``model`` parameter, and a ``model`` smuggled into the call
     is ignored: the configured ``video_gen.model`` is what reaches the provider request."""
     import tools.video_generation_tool as vt
-    import tools.xai_video_tools as xt
+    import plugins.video_gen.xai as xt
     home, fal_calls, _ = matrix_env
 
     result = _invoke_tool(

@@ -14,12 +14,9 @@ logger = logging.getLogger(__name__)
 
 def read_state() -> dict:
     from hermes_cli.local_runtime.supervisor import state_path
+    from utils import read_json_or_empty
 
-    try:
-        state = json.loads(state_path().read_text(encoding="utf-8-sig"))
-        return state if isinstance(state, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return read_json_or_empty(state_path())
 
 
 _MODERN_FIELDS = ("create_time", "executable", "owner_pid", "owner_create_time")
@@ -41,7 +38,7 @@ def _same_birth(proc, state: dict, prefix: str = "") -> bool:
     """Linux derives psutil's create_time from /proc/stat's boot time, which moves whenever the
     clock is stepped (WSL re-syncs within minutes), so a live process stops matching its record.
     The start_time fingerprint is boot-relative there; create_time is for records that predate it."""
-    from hermes_platform.processes import get_process_start_time, start_time_fingerprints_match
+    from gateway.status import get_process_start_time, start_time_fingerprints_match
 
     recorded = state.get(f"{prefix}start_time")
     if not _valid_birth(recorded):

@@ -216,38 +216,149 @@ def npm_probe(node_store, monkeypatch):
 
 
 @pytest.fixture
-def npm_consumer(npm_probe):
+def npm_consumers(npm_probe, tmp_path, monkeypatch):
     from agent.lsp.install import _install_npm
+    from gateway.config import PlatformConfig
+    from hermes_cli.main_platform_setup import _whatsapp_install_bridge
+    from hermes_cli.web_routers.messaging import _ensure_whatsapp_bridge_dependencies
+    from plugins.platforms.photon import adapter as photon, cli
+    from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
 
     home, _node, _binary, _publish = npm_probe
-    return lambda: _install_npm("test-pkg", "test-server"), home / "lsp"
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    (bridge / "package.json").write_text('{"name":"test-bridge"}', encoding="utf-8")
+    adapter = WhatsAppAdapter(PlatformConfig(extra={"bridge_script": str(bridge / "bridge.js")}))
+    monkeypatch.setattr(photon, "_sidecar_dir", lambda: bridge)
+    monkeypatch.setattr(cli, "_sidecar_dir", lambda: bridge)
+    return {
+        "lsp": (lambda: _install_npm("test-pkg", "test-server"), home / "lsp"),
+        "whatsapp": (lambda: adapter._ensure_bridge_deps(bridge), bridge),
+        "photon": (photon._reinstall_sidecar_deps, bridge),
+        "photon-cli": (cli._install_sidecar, bridge),
+        "cli": (lambda: _whatsapp_install_bridge(bridge), bridge),
+        "dashboard": (lambda: _ensure_whatsapp_bridge_dependencies(bridge), bridge),
+    }
 
 
 @pytest.mark.platforms("posix")
-def test_lsp_npm_install_executes_with_pm_node(npm_probe, npm_consumer):
+@pytest.mark.parametrize("consumer", ["lsp", "whatsapp", "photon", "photon-cli", "cli", "dashboard"])
+def test_npm_consumers_execute_with_pm_node(npm_probe, npm_consumers, consumer):
     _home, node, binary, publish = npm_probe
     publish()
-    call, output_dir = npm_consumer
+    call, output_dir = npm_consumers[consumer]
     call()
     result = json.loads((output_dir / "called.json").read_text())
     assert Path(result["argv"][1]) == binary
     assert shutil.which("node", path=result["env"]["PATH"]) == str(node)
-    assert result["argv"][2:] == [
-        "install", "--prefix", str(output_dir), "--silent", "--no-fund", "--no-audit", "test-pkg",
-    ]
+    if consumer == "lsp":
+        assert result["argv"][2:] == [
+            "install", "--prefix", str(output_dir), "--silent", "--no-fund", "--no-audit", "test-pkg",
+        ]
 
 
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("surface", ["cli", "dashboard", "whatsapp", "photon", "photon-cli"])
+def test_missing_npm_acquires_npm_closure_at_install_boundary(npm_probe, npm_consumers, monkeypatch, surface):
+    _home, node, binary, publish = npm_probe
+    calls = []
+
+    def ensure(name, **kwargs):
+        calls.append((name, kwargs.get("explicit", False)))
+        assert name == "npm"
+        return publish()
+
+    monkeypatch.setattr(pm, "ensure", ensure)
+    call, bridge = npm_consumers[surface]
+    call()
+    assert calls == [("npm", surface in {"cli", "dashboard", "photon-cli"})]
+    result = json.loads((bridge / "called.json").read_text())
+    assert Path(result["argv"][1]) == binary
+    assert shutil.which("node", path=result["env"]["PATH"]) == str(node)
 
 
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("surface", ["whatsapp", "photon"])
+def test_runtime_npm_refusal_never_falls_back_to_literal_npm(npm_probe, npm_consumers, monkeypatch, surface):
+    call, bridge = npm_consumers[surface]
+    spawns = []
+    run = subprocess.run
+
+    def forbidden_spawn(*args, **kwargs):
+        if args[0][0] == "git":  # Fatal-status reporting may read the code revision.
+            return run(*args, **kwargs)
+        spawns.append(args)
+        raise AssertionError("refused PM preparation must not spawn npm")
+
+    monkeypatch.setattr(subprocess, "run", forbidden_spawn)
+    call()
+    assert spawns == []
+    assert not (bridge / "called.json").exists()
+    assert pm.installed_package("npm") is None
 
 
+@pytest.mark.parametrize("allowed", [False, True])
+def test_adapter_availability_never_provisions_missing_node(tmp_path, monkeypatch, allowed):
+    from plugins.platforms.photon import adapter as photon
+    from plugins.platforms.whatsapp import adapter as whatsapp
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_RUNTIME_DIR", str(tmp_path / "missing-tools"))
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.delenv("PHOTON_NODE_BIN", raising=False)
+    monkeypatch.setattr(photon, "_sidecar_dir", lambda: tmp_path)
+    monkeypatch.setattr(photon, "HTTPX_AVAILABLE", True)
+    monkeypatch.setattr(pm, "lazy_installs_allowed", lambda: allowed)
+    installs = []
+
+    def forbidden_ensure(*args, **kwargs):
+        installs.append(args)
+        raise AssertionError("availability must not install")
+
+    monkeypatch.setattr(pm, "ensure", forbidden_ensure)
+    assert whatsapp.check_whatsapp_requirements() is allowed
+    assert photon.check_requirements() is allowed
+    assert installs == []
+    assert not (tmp_path / "missing-tools").exists()
 
 
+@pytest.mark.platforms("posix")
+def test_dashboard_pairing_prepares_npm_before_node_lookup(npm_probe, tmp_path, monkeypatch):
+    from gateway.platforms import whatsapp_common
+    from hermes_cli.web_routers.messaging import _spawn_whatsapp_pairing_process
+
+    _home, node, _npm, publish = npm_probe
+    node_facts = paths.facts_path().read_bytes()
+    paths.facts_path().unlink()
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    (bridge / "bridge.js").write_text('console.log(JSON.stringify({argv:process.argv, path:process.env.PATH}));\n')
+    monkeypatch.setattr(whatsapp_common, "resolve_whatsapp_bridge_dir", lambda: bridge)
+    installs = []
+
+    def ensure(name, **kwargs):
+        installs.append((name, kwargs.get("explicit", False)))
+        paths.facts_path().write_bytes(node_facts)
+        return publish()
+
+    monkeypatch.setattr(pm, "ensure", ensure)
+    child = _spawn_whatsapp_pairing_process(tmp_path / "session", "bot")
+    try:
+        output, _ = child.communicate(timeout=10)
+        assert child.returncode == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=10)
+    assert installs == [("npm", True)]
+    result = json.loads(output)
+    assert "--pair-json" in result["argv"]
+    assert shutil.which("node", path=result["path"]) == str(node)
 
 
 @pytest.mark.platforms("posix")
 def test_lsp_node_server_inherits_pm_runtime_and_preserves_overrides(node_store, tmp_path, monkeypatch):
-    from agent.lsp.servers import ServerContext, find_server_for_file
+    from agent.lsp.servers import SERVERS, ServerContext
 
     _home, node, _external = node_store
     script = tmp_path / "language-server"
@@ -259,8 +370,7 @@ def test_lsp_node_server_inherits_pm_runtime_and_preserves_overrides(node_store,
         binary_overrides={"typescript": [str(script)]},
         env_overrides={"typescript": {"LSP_FLAG": "project-value"}},
     )
-    server = find_server_for_file(str(tmp_path / "test.ts"))
-    assert server is not None
+    server = next(s for s in SERVERS if s.server_id == "typescript")
     spec = server.build_spawn(str(tmp_path), ctx)
     assert spec is not None
     child = subprocess.run(spec.command, env=spec.env, capture_output=True, text=True, timeout=10, check=False)

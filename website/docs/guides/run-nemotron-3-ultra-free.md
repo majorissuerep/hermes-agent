@@ -12,11 +12,9 @@ Nous Research has been inducted into the **Nemotron Coalition** of leading AI la
 The `nvidia/nemotron-3-ultra:free` tier is available from **June 4th to June 18th**. The `:free` tag is what keeps it on the no-cost plan — pick that exact variant.
 :::
 
-This walkthrough describes an upstream promotion. The Desktop download installs upstream Hermes; the CLI commands below install this fork and require [encrypted-state setup](../getting-started/installation.md#initialize-encrypted-state).
-
 Pick whichever install fits you. The **desktop app** is the easiest — no terminal required. If you live in a terminal, the **command-line** install is right below it.
 
-## Option A — Upstream Desktop app
+## Option A — Desktop app (recommended)
 
 The simplest path: a one-click installer with a guided, point-and-click setup. No terminal needed.
 
@@ -51,12 +49,16 @@ Prefer the terminal?
 On macOS/Linux/WSL2/Android, run
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/majorissuerep/hermes-agent/main/scripts/install.sh | bash
+curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash
 ```
 
 On Windows, run
 
-Prefer to review first? Download [`install.sh`](https://raw.githubusercontent.com/majorissuerep/hermes-agent/main/scripts/install.sh), inspect it, then run it.
+```powershell
+iex (irm https://hermes-agent.nousresearch.com/install.ps1)
+```
+
+Prefer to review first? Download [`install.sh`](https://hermes-agent.nousresearch.com/install.sh), inspect it, then run it.
 
 After it finishes, reload your shell:
 
@@ -64,13 +66,13 @@ After it finishes, reload your shell:
 source ~/.bashrc   # or source ~/.zshrc
 ```
 
-### 2. Run Quick Setup
+### 2. Run setup
 
 ```bash
 hermes setup
 ```
 
-Select **Quick Setup**. Hermes opens a browser tab and waits for you to finish the next steps.
+At **How do you want to power Hermes?**, select **Sign in to Nous Portal**. Hermes opens a browser tab and waits for you to finish the next steps.
 
 ### 3. Create a Nous Portal account
 
@@ -92,7 +94,7 @@ The `:free` tag is what keeps it on the no-cost tier, so make sure you pick that
 
 ### 6. Start chatting
 
-Complete the remaining Quick Setup prompts, then run:
+Setup finishes with a short list of next steps. Then run:
 
 ```bash
 hermes

@@ -9,7 +9,7 @@ all three, while an operator-driven stop still reaches it.
 import pytest
 from unittest.mock import MagicMock, patch
 
-from tools.process_registry import ProcessRegistry, ProcessSession, _CHECKPOINT_FIELDS
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession, _CHECKPOINT_FIELDS
 
 
 def _make_session(sid="proc_test123", task_id="t1", persist=False) -> ProcessSession:
@@ -71,7 +71,7 @@ def test_agent_close_owned_loop_skips_persisted_sessions(registry, monkeypatch):
     from types import SimpleNamespace
 
     from agent.client_lifecycle import ClientLifecycleMixin
-    import tools.process_registry as registry_module
+    import terminal_backends.process_registry as registry_module
 
     persisted = _make_session(sid="proc_persisted", task_id="turn-1", persist=True)
     volatile = _make_session(sid="proc_volatile", task_id="turn-1")
@@ -123,34 +123,22 @@ def test_list_sessions_flags_persist_on_release(registry):
 def test_spawn_local_stamps_persist_on_release(registry, monkeypatch, tmp_path):
     """spawn_local(persist_on_release=True) stamps the flag onto the minted
     ProcessSession so every kill filter can see it (#41225)."""
-    from tools import terminal_tool_sudo
+    import os
+
+    from terminal_backends import sudo as terminal_tool_sudo
 
     # Stay off the real hermes home: the spawn-path env sanitizer resolves the
     # real console-script install (_resolve_hermes_bin_dir), which the test
     # suite's HomeIOGuard forbids. None == "no managed install found".
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    from tools.environments import local as local_env
+    from terminal_backends import local as local_env
     monkeypatch.setattr(local_env, "_resolve_hermes_bin_dir", lambda: None)
     monkeypatch.setattr(registry, "_track_started", lambda *a, **k: None)
     monkeypatch.setattr(terminal_tool_sudo, "_rewrite_compound_background", lambda c: c)
     monkeypatch.setattr(ProcessRegistry, "_scope_argv", lambda *a, **k: None)
-    fake_process = MagicMock(pid=4242)
-    from types import SimpleNamespace
-    import subprocess
-
-    monkeypatch.setattr(
-        "tools.process_registry.subprocess",
-        SimpleNamespace(Popen=lambda *args, **kwargs: fake_process, PIPE=subprocess.PIPE,
-                        STDOUT=subprocess.STDOUT, DEVNULL=subprocess.DEVNULL),
-    )
-    monkeypatch.setattr(registry, "_safe_host_start_time", lambda pid: 123.0)
-    monkeypatch.setattr(
-        "tools.process_registry.background_output_log", lambda session_id: tmp_path / f"{session_id}.log",
-    )
-    monkeypatch.setattr(
-        "tools.process_registry.spawn_output_worker",
-        lambda *args, **kwargs: (fake_process, 123.0),
-    )
+    fake_popen = MagicMock()
+    fake_popen.pid = 4242
+    monkeypatch.setattr("subprocess.Popen", MagicMock(return_value=fake_popen))
 
     session = registry.spawn_local(
         "python -c 'import time; time.sleep(60)'", task_id="t1", persist_on_release=True)

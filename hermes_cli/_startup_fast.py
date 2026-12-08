@@ -24,7 +24,6 @@ toward the slow path, which then does the authoritative parse).
 
 from __future__ import annotations
 
-
 import os
 import sys
 
@@ -33,6 +32,7 @@ __all__ = [
     "container_mode_may_be_active",
     "ensure_project_root_on_path",
     "is_container_startup_environment",
+    "is_desktop_ssh_backend_argv",
     "is_global_fast_version_argv",
     "normalize_hermes_home_env",
     "print_fast_version_info",
@@ -41,41 +41,6 @@ __all__ = [
     "read_openai_version",
     "try_fast_version",
 ]
-
-
-def try_management(argv: list[str]) -> None:
-    """Dispatch JSON management before dotenv/profile gates can emit non-JSON errors."""
-    if argv[:1] == ["manage"]:
-        args = argv[1:]
-    elif len(argv) >= 3 and argv[0] in {"-p", "--profile"} and argv[2] == "manage":
-        args = ["--profile", argv[1], *argv[3:]]
-    elif len(argv) >= 2 and argv[0].startswith("--profile=") and argv[1] == "manage":
-        args = [argv[0], *argv[2:]]
-    else:
-        return
-    from hermes_cli.management import main
-    raise SystemExit(main(args))
-
-
-def try_session_proxy(argv: list[str]) -> None:
-    """An inherited operation grant forwards native work before any vault read."""
-    if not os.environ.get("HERMES_SESSION_VAULT") or os.environ.get("HERMES_VAULT_KEY_FD"):
-        return
-    # Pre-PM vault admission also calls this helper. An absent module cannot
-    # hold an unlocked cache; do not load crypto merely to forward operations.
-    vault = sys.modules.get("hermes_security.vault")
-    if vault is not None:
-        from hermes_constants import get_hermes_home
-        from hermes_security.session_authority import _vault_home
-        owner = _vault_home(get_hermes_home().resolve())
-        if owner is not None and vault.is_unlocked(owner):
-            return  # a trusted native owner may import this CLI backend after consuming its FD
-    if (argv[:1] == ["manage"]
-            or len(argv) >= 3 and argv[0] in {"-p", "--profile"} and argv[2] == "manage"
-            or len(argv) >= 2 and argv[0].startswith("--profile=") and argv[1] == "manage"):
-        return  # JSON operations use their existing operation-specific dispatcher.
-    from hermes_cli.session_proxy import main
-    raise SystemExit(main(argv))
 
 
 def _read_text(path: str) -> str | None:
@@ -88,8 +53,16 @@ def _read_text(path: str) -> str | None:
 
 
 def project_root_str() -> str:
-    """Repo root as a str — the single source for main.py's PROJECT_ROOT."""
-    return os.path.realpath(os.path.join(os.path.dirname(__file__), os.pardir))
+    """Repo root as a str — the single source for main.py's PROJECT_ROOT.
+
+    The root is the folder that holds ``hermes_agent/``: this package's parent today, one level higher
+    once this package moves into ``hermes_agent/``. Stdlib only: it also runs from its file (-I -S).
+    """
+    parent = os.path.dirname(os.path.realpath(os.path.dirname(__file__)))
+    for folder in (parent, os.path.dirname(parent)):
+        if os.path.isdir(os.path.join(folder, "hermes_agent", "compat")):
+            return folder
+    return parent
 
 
 def normalize_hermes_home_env() -> None:
@@ -136,6 +109,17 @@ def ensure_project_root_on_path() -> None:
 
 def is_global_fast_version_argv(argv: list[str]) -> bool:
     return argv in (["--version"], ["-V"])
+
+
+def is_desktop_ssh_backend_argv(argv: list[str]) -> bool:
+    """Is ``argv`` the Desktop client's SSH backend spawn (``serve --ssh-session-token-file``)?
+
+    That child has a fixed identity: Desktop names the remote profile explicitly (or none for
+    the root home) and hands its session token through a 0600 FILE, never the
+    ``HERMES_DASHBOARD_SESSION_TOKEN`` env var the local pool spawn uses. Every reader of
+    "is this process Desktop's backend" needs both shapes; this is the argv half.
+    """
+    return "--ssh-session-token-file" in argv
 
 
 def is_container_startup_environment() -> bool:
@@ -245,6 +229,8 @@ def print_fast_version_info(*, check_updates: bool = True) -> None:
         return
     # Synchronous update status — bounded by check_for_updates' own subprocess/network timeouts
     # and its 6-hour cache; any failure prints nothing.
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
     try:
         from hermes_cli.source_check import UPDATE_AVAILABLE_NO_COUNT, check_for_updates
         from hermes_cli.config import recommended_update_command
@@ -261,7 +247,7 @@ def print_fast_version_info(*, check_updates: bool = True) -> None:
             print(f"Update available: {behind} {commits_word} behind — run '{recommended_update_command()}'")
         elif behind == 0:
             print("Up to date")
-    except Exception:
+    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 S110 -- status is optional here (the outage is a SystemExit)
         pass
 
 

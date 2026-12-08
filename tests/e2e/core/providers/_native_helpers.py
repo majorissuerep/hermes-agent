@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -21,16 +22,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 import hermes_yaml as yaml
-from hermes_cli.config_defaults import DEFAULT_CONFIG
-
-from tests.e2e.vault_home import connect_state, run_unlocked, prepare_fixture_runtime
+from hermes_cli.observability.shared_metrics_consent import OFFER_VERSION
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 TURN_TIMEOUT = 180.0
 
 _SECRET_ENV_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_ACCESS_KEY", "_SESSION_TOKEN")
 _PASSTHROUGH_ENV = frozenset({
-    "PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ", "HERMES_DISABLE_LAZY_INSTALLS",
+    "PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ",
     "SYSTEMROOT", "SystemRoot", "COMSPEC", "PATHEXT", "WINDIR", "TEMP", "TMP",
 })
 
@@ -90,7 +89,6 @@ def make_home(root: Path, model: dict[str, Any], *, env_file: dict[str, str] | N
     for d in (nh.hermes_home, nh.project):
         d.mkdir(parents=True, exist_ok=True)
     cfg: dict[str, Any] = {
-        "_config_version": DEFAULT_CONFIG["_config_version"],
         "model": model,
         "agent": {"api_max_retries": 2},
         "updates": {"check": False},
@@ -98,7 +96,7 @@ def make_home(root: Path, model: dict[str, Any], *, env_file: dict[str, str] | N
         "memory": {"memory_enabled": False, "user_profile_enabled": False},
         # Answered at the current offer version (as write_hermes_home does), so an interactive
         # chat never stops on the shared-metrics offer before the UI takes the terminal.
-        "telemetry": {"shared_metrics": {"enabled": False, "send": False}},
+        "telemetry": {"shared_metrics": {"enabled": False, "send": False, "offer_version": OFFER_VERSION}},
     }
     for key, value in (extra_config or {}).items():
         if isinstance(value, dict) and isinstance(cfg.get(key), dict):
@@ -108,14 +106,6 @@ def make_home(root: Path, model: dict[str, Any], *, env_file: dict[str, str] | N
     (nh.hermes_home / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
     lines = [f"{k}={v}" for k, v in (env_file or {}).items()]
     (nh.hermes_home / ".env").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-    routes = [model, *cfg.get("fallback_providers", [])]
-    needs_anthropic = any(
-        route.get("provider") == "anthropic"
-        or cfg.get("providers", {}).get(route.get("provider"), {}).get("transport") == "anthropic_messages"
-        for route in routes
-    )
-    extras = ("all", "anthropic") if needs_anthropic else ("all",)
-    prepare_fixture_runtime(nh.hermes_home, REPO_ROOT, extras=extras)
     return nh
 
 
@@ -138,13 +128,15 @@ def run_chat(nh: NativeHome, prompt: str, *, resume: str | None = None, env: dic
     if resume:
         argv += ["--resume", resume]
     started = time.monotonic()
-    proc = run_unlocked(argv, cwd=nh.project, env=nh.env(env), capture_output=True, text=True,
+    proc = subprocess.run(argv, cwd=nh.project, env=nh.env(env), capture_output=True, text=True,
                           timeout=timeout, stdin=subprocess.DEVNULL, check=False)
     return ChatResult(proc.returncode, proc.stdout, proc.stderr, time.monotonic() - started)
 
 
-def _connect(nh: NativeHome) -> Any:
-    return connect_state(nh.db_path)
+def _connect(nh: NativeHome) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"file:{nh.db_path}?mode=ro", uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def session_ids(nh: NativeHome) -> list[str]:

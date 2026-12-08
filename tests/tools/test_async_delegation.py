@@ -1,4 +1,4 @@
-"""Tests for async (background) delegation — tools/async_delegation.py.
+"""Tests for async (background) delegation — agent/subagents/background.py.
 
 Covers the dispatch handle, non-blocking behavior, completion-event delivery
 onto the shared process_registry.completion_queue, the rich re-injection block
@@ -12,12 +12,13 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 
 import pytest
 
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
-from tools.process_registry_notifications import format_process_notification
+from agent.subagents import background as ad
+from terminal_backends.process_registry import process_registry
+from agent.completion_notices.rendering import format_process_notification
 
 
 @pytest.fixture(autouse=True)
@@ -66,61 +67,48 @@ def _drain_for(delegation_id, timeout=5.0):
     return None
 
 
-def test_schema_init_preserves_shared_state_db_journal_mode(tmp_path):
-    """The delegation ledger is a guest in state.db, not its mode owner."""
-    conn = sqlite3.connect(tmp_path / "state.db")
-    try:
-        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+@pytest.mark.parametrize("mode", ["delete", "wal"])
+def test_ledger_write_keeps_configured_state_db_journal_mode(tmp_path, monkeypatch, mode):
+    """The ledger opens state.db through its store owner, which keeps the configured journal mode."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(f"database:\n  journal_mode: {mode}\n", encoding="utf-8")
+    with closing(sqlite3.connect(tmp_path / "state.db")) as conn:
+        assert conn.execute(f"PRAGMA journal_mode={mode}").fetchone()[0] == mode
+        conn.execute("CREATE TABLE seed (x)")
 
-        ad._initialize_schema(conn)
+    ad.claim_completion_delivery("nope", "claim-1")
 
-        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    with closing(sqlite3.connect(tmp_path / "state.db")) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == mode
         assert conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' "
             "AND name='async_delegations'"
         ).fetchone() == ("async_delegations",)
-    finally:
-        conn.close()
-
-
-def test_schema_init_preserves_shared_state_db_wal_mode(tmp_path):
-    """Schema initialization must not replace an existing WAL mode."""
-    conn = sqlite3.connect(tmp_path / "state.db")
-    try:
-        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
-
-        ad._initialize_schema(conn)
-
-        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-        assert conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' "
-            "AND name='async_delegations'"
-        ).fetchone() == ("async_delegations",)
-    finally:
-        conn.close()
 
 
 @pytest.mark.platforms("macos")
-def test_connect_preserves_wal_and_applies_macos_durability_barriers(
+def test_ledger_store_preserves_wal_and_applies_macos_durability_barriers(
     tmp_path, monkeypatch
 ):
-    """Each ledger connection must carry the macOS write barriers."""
+    """The ledger's state.db connection must carry the macOS write barriers."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    seed = sqlite3.connect(tmp_path / "state.db")
-    try:
+    with closing(sqlite3.connect(tmp_path / "state.db")) as seed:
         assert seed.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
-    finally:
-        seed.close()
+    opened, real_connect = [], sqlite3.connect
 
-    conn = ad._connect()
-    try:
+    def tracking_connect(database, *args, **kwargs):
+        conn = real_connect(database, *args, **kwargs)
+        if str(database) != ":memory:":
+            opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", tracking_connect)
+    with ad._DB_LOCK, ad._ledger() as store:
+        store.ready()
+        (conn,) = opened
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
         assert conn.execute("PRAGMA checkpoint_fullfsync").fetchone()[0] == 1
-    finally:
-        conn.close()
-
-
 
 
 def test_async_executor_workers_are_daemon_threads():
@@ -496,70 +484,44 @@ def test_in_tool_stall_uses_higher_threshold(monkeypatch):
     assert evt["status"] == "completed"
 
 
-@pytest.fixture
-def encrypted_restart_probe(tmp_path):
-    """Fresh native processes own one encrypted home; cold startup has a separate budget."""
-    from hermes_security import vault
-    from tests.e2e.vault_home import run_unlocked, seal_fixture_home
-
+def test_real_process_restart_restores_owned_completion_once(tmp_path):
+    """Real-import E2E: the owning runtime, in a fresh interpreter, restores a prior process's
+    result exactly once. Importing the tools graph alone restores nothing (client fence)."""
     repo = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-    home = tmp_path / "restart-home"
-    home.mkdir()
-    (home / "config.yaml").write_text("{}", encoding="utf-8")
-    seal_fixture_home(home)
-    env = {**os.environ, "HERMES_HOME": str(home), "PYTHONPATH": repo}
-    env.pop("HERMES_ALLOW_NO_VAULT", None)
-    bootstrap = (
-        "import faulthandler\n"
-        "faulthandler.dump_traceback_later(40)\n"
-        "from hermes_security.handoff import adopt_inherited_key\n"
-        "assert adopt_inherited_key(), 'restart probe requires its owning key FD'\n"
-    )
-
-    def run(script):
-        # The functional contract is completion/replay, not a 15-second cold-import SLA.
-        return run_unlocked([sys.executable, "-c", bootstrap + script], cwd=repo, env=env,
-                            text=True, capture_output=True, timeout=60, check=True)
-
-    try:
-        yield run, home
-    finally:
-        vault.lock_now(home)
-
-
-def test_real_process_restart_restores_owned_completion_once(encrypted_restart_probe):
-    """A fresh owning interpreter restores the encrypted prior result exactly once;
-    importing the tools graph alone restores nothing (client fence)."""
-    run, home = encrypted_restart_probe
+    env = {**os.environ, "HERMES_HOME": str(tmp_path), "PYTHONPATH": repo}
     producer = r'''
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
+import time
+from agent.subagents import background as ad
 r = ad.dispatch_async_delegation(
     goal="restart", context=None, toolsets=None, role="leaf", model="m",
     session_key="owner-session", parent_session_id="durable-parent",
     runner=lambda: {"status": "completed", "summary": "after restart"},
 )
-event = process_registry.completion_queue.get(timeout=5)
-assert event["delegation_id"] == r["delegation_id"]
-assert event["status"] == "completed"
+deadline = time.time() + 5
+while ad.active_count() and time.time() < deadline:
+    time.sleep(.01)
 print(r["delegation_id"])
 '''
-    first = run(producer)
+    first = subprocess.run(
+        [sys.executable, "-c", producer], cwd=repo, env=env,
+        text=True, capture_output=True, timeout=15, check=True,
+    )
     delegation_id = first.stdout.strip().splitlines()[-1]
-    header = (home / "state.db").read_bytes()[:16]
-    assert header and not header.startswith(b"SQLite format 3"), "ledger must stay encrypted"
 
     # The ledger replays on the first consumer, not at import (#123265).
     consumer = r'''
 import json
-from tools.process_registry import process_registry
-from tools.async_delegation import restore_undelivered_completions
+from terminal_backends.process_registry import process_registry
+from agent.subagents.background import restore_undelivered_completions
 assert process_registry.completion_queue.empty(), "import must not restore"
 restore_undelivered_completions(process_registry.completion_queue)
 evt = process_registry.completion_queue.get_nowait()
 print(json.dumps(evt, sort_keys=True))
 '''
-    second = run(consumer)
+    second = subprocess.run(
+        [sys.executable, "-c", consumer], cwd=repo, env=env,
+        text=True, capture_output=True, timeout=15, check=True,
+    )
     evt = json.loads(second.stdout.strip().splitlines()[-1])
     assert evt["delegation_id"] == delegation_id
     assert evt["session_key"] == "owner-session"
@@ -567,11 +529,18 @@ print(json.dumps(evt, sort_keys=True))
     assert evt["summary"] == "after restart"
 
     acker = f'''
-from tools import async_delegation as ad
-assert ad.mark_completion_delivered({delegation_id!r})
+from agent.subagents import background as ad
+assert ad.claim_completion_delivery({delegation_id!r}, 'acker')
+assert ad.complete_completion_delivery({delegation_id!r}, 'acker')
 '''
-    run(acker)
-    probe = run("from tools.process_registry import process_registry; process_registry.restore_completions(); print(process_registry.completion_queue.qsize())")
+    subprocess.run(
+        [sys.executable, "-c", acker], cwd=repo, env=env,
+        text=True, capture_output=True, timeout=15, check=True,
+    )
+    probe = subprocess.run(
+        [sys.executable, "-c", "from terminal_backends.process_registry import process_registry; process_registry.restore_completions(); print(process_registry.completion_queue.qsize())"],
+        cwd=repo, env=env, text=True, capture_output=True, timeout=15, check=True,
+    )
     assert probe.stdout.strip().splitlines()[-1] == "0"
 
 
@@ -584,7 +553,7 @@ def test_delegate_task_background_routes_async_and_does_not_block(monkeypatch):
     child synchronously, and the child completes on the background thread.
     A single task is dispatched as a one-item background batch unit."""
     from unittest.mock import MagicMock
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     parent = MagicMock()
     parent._delegate_depth = 0
@@ -614,7 +583,7 @@ def test_delegate_task_background_routes_async_and_does_not_block(monkeypatch):
     # remain active while the background worker runs.
     monkeypatch.setattr(dt, "_build_child_agent", lambda **kw: fake_child)
     monkeypatch.setattr(dt, "_run_single_child", slow_child)
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
     out = dt.delegate_task(
         goal="the real task", context="ctx",
         background=True, parent_agent=parent,
@@ -652,9 +621,9 @@ def test_delegate_task_background_uses_live_tui_agent_session_id(monkeypatch):
     """
     import json
     from unittest.mock import MagicMock
-    import tools.delegate_tool as dt
-    from agent.session_context import clear_session_vars, set_session_vars
-    from tools.approval_context import reset_current_session_key, set_current_session_key
+    import agent.subagents.spawn as dt
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from approval.context import reset_current_session_key, set_current_session_key
 
     parent = MagicMock()
     parent._delegate_depth = 0
@@ -670,7 +639,7 @@ def test_delegate_task_background_uses_live_tui_agent_session_id(monkeypatch):
         "api_mode": None, "command": None, "args": None,
     }
     monkeypatch.setattr(dt, "_build_child_agent", lambda **kw: fake_child)
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
     monkeypatch.setattr(
         dt,
         "_run_single_child",
@@ -762,8 +731,24 @@ def _make_async_evt(**over):
     return evt
 
 
+def test_gateway_formatter_renders_async_block():
+    from gateway.run import _format_gateway_process_notification
+
+    txt = _format_gateway_process_notification(_make_async_evt())
+    assert txt is not None
+    assert "ASYNC DELEGATION COMPLETE" in txt
+    assert "Found the bug in test_foo" in txt
+    assert "Investigate flaky test" in txt
 
 
+def test_gateway_cli_origin_event_left_unrouted():
+    """An empty session_key (CLI origin) is left without routing fields."""
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    evt = _make_async_evt(session_key="")
+    runner._enrich_async_delegation_routing(evt)
+    assert "platform" not in evt
 
 
 def test_single_task_truncation_banner_when_max_iterations():
@@ -833,7 +818,7 @@ def _patch_delegation_cfg(monkeypatch, model="upstage/solar-pro-4", provider="op
     """Pin the delegation config the notice renderer reads (adapts the
     #97667 tests to the shipped implementation, which reads the configured
     model from config rather than the event's model field)."""
-    import tools.process_registry_notifications as _prn
+    import agent.completion_notices.rendering as _prn
 
     monkeypatch.setattr(
         _prn, "_delegation_config", lambda: {"model": model, "provider": provider}
@@ -934,7 +919,7 @@ def test_batch_model_rejection_notice_requires_configured_model_in_text(monkeypa
 def _grouped_fanout(monkeypatch, tasks, gates):
     """delegate_task(tasks) in the background with gated fake children; returns the parsed handle."""
     from unittest.mock import MagicMock
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     parent = MagicMock()
     parent._delegate_depth = 0
@@ -958,15 +943,15 @@ def _grouped_fanout(monkeypatch, tasks, gates):
              "args": None}
     monkeypatch.setattr(dt, "_build_child_agent", build)
     monkeypatch.setattr(dt, "_run_single_child", child)
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
     return json.loads(dt.delegate_task(tasks=tasks, background=True, parent_agent=parent))
 
 
 def test_ungrouped_task_completes_alone_and_group_completes_together(monkeypatch):
     """With delegation.independent_completions on, a finished ungrouped task must not wait for its siblings;
     tasks sharing a `group` must."""
-    import tools.delegate_tool as dt
-    monkeypatch.setattr(dt, "_load_config", lambda: {"independent_completions": True, "max_concurrent_children": 4})
+    import agent.subagents.spawn as dt
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {"independent_completions": True})
     gates = [threading.Event() for _ in range(4)]
     tasks = [
         {"goal": "review PR 1 thoroughly and report"},
@@ -1016,8 +1001,8 @@ def test_units_of_one_call_share_a_single_capacity_slot():
 def test_multi_task_call_is_one_completion_unless_independent_completions(monkeypatch):
     """Default: a background fan-out returns as ONE message when every task is done, so an orchestrator
     is not woken N times per call; `group` is inert until delegation.independent_completions is on."""
-    import tools.delegate_tool as dt
-    monkeypatch.setattr(dt, "_load_config", lambda: {"max_concurrent_children": 3})
+    import agent.subagents.spawn as dt
+    monkeypatch.setattr("agent.subagents.config._load_config", dict)
     gates = [threading.Event() for _ in range(3)]
     tasks = [{"goal": "review PR 1 thoroughly and report"}, {"goal": "review PR 2 thoroughly and report", "group": "g"},
              {"goal": "review PR 3 thoroughly and report", "group": "g"}]
@@ -1064,16 +1049,16 @@ def test_units_beyond_slot_count_still_start_and_are_not_stalled_while_queued(mo
     release.set()
 
 
-def test_child_finished_before_crash_is_recovered_with_its_result(encrypted_restart_probe):
+def test_child_finished_before_crash_is_recovered_with_its_result(tmp_path):
     """Real-import E2E: a 2-task group unit whose owner dies mid-run replays the finished child's real result
     and marks only the unfinished sibling unknown — a crash costs the stragglers, never the finished work."""
-    run, _ = encrypted_restart_probe
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+    env = {**os.environ, "HERMES_HOME": str(tmp_path), "PYTHONPATH": repo}
     producer = r'''
-import json, os, threading, time
+import os, sys, time
 from unittest.mock import MagicMock
-import tools.delegate_tool as dt
-import tools.delegate_tool_dispatch as dispatch
-from tools import async_delegation as ad
+import agent.subagents.spawn as dt
+from agent.subagents import routes
 parent = MagicMock(); parent._delegate_depth = 0; parent.session_id = "sess"; parent._interrupt_requested = False
 parent._active_children = []; parent._active_children_lock = None
 def child(task_index, goal, child=None, parent_agent=None, **kw):
@@ -1084,28 +1069,21 @@ def child(task_index, goal, child=None, parent_agent=None, **kw):
 def build(**kw):
     c = MagicMock(); c._delegate_role = "leaf"; c._subagent_id = f"s{kw['task_index']}"; return c
 creds = {"model": "m", "provider": None, "base_url": None, "api_key": None, "api_mode": None, "command": None, "args": None}
-dt._build_child_agent = build; dt._run_single_child = child; dt._resolve_delegation_credentials = lambda *a, **k: creds
-dt._load_config = lambda: {"max_concurrent_children": 2, "independent_completions": True}
-recorded = threading.Event()
-def observe_record(delegation_id, entry):
-    ad.record_unit_child(delegation_id, entry)
-    recorded.set()
-dispatch.record_unit_child = observe_record
-result = json.loads(dt.delegate_task(tasks=[{"goal": "fast member of the group task", "group": "g"},
-                                           {"goal": "slow member of the group task", "group": "g"}],
-                                     background=True, parent_agent=parent))
-assert result["status"] == "dispatched", result
-assert recorded.wait(15), "finished child did not reach durable accounting"
-os._exit(0)
+dt._build_child_agent = build; dt._run_single_child = child; routes._resolve_delegation_credentials = lambda *a, **k: creds
+dt.delegate_task(tasks=[{"goal": "fast member of the group task", "group": "g"},
+                        {"goal": "slow member of the group task", "group": "g"}], background=True, parent_agent=parent)
+time.sleep(2.0)
+sys.stdout.flush(); os._exit(1)
 '''
-    run(producer)
+    subprocess.run([sys.executable, "-c", producer], cwd=repo, env=env, text=True, capture_output=True, timeout=30, check=False)
     consumer = r'''
 import json, queue
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 q = queue.Queue(); ad.restore_undelivered_completions(q)
 print(json.dumps(q.get_nowait(), sort_keys=True))
 '''
-    second = run(consumer)
+    second = subprocess.run([sys.executable, "-c", consumer], cwd=repo, env=env, text=True, capture_output=True,
+                            timeout=15, check=True)
     evt = json.loads(second.stdout.strip().splitlines()[-1])
     by_index = {r["task_index"]: r for r in evt["results"]}
     assert by_index[0]["status"] == "completed" and by_index[0]["summary"] == "done: fast member of the group task"
@@ -1127,8 +1105,9 @@ def test_one_child_unit_keeps_its_finished_child_when_the_owner_dies(tmp_path):
     producer = r'''
 import os, sys, time
 from unittest.mock import MagicMock
-import tools.delegate_tool as dt
-import tools.delegate_tool_dispatch as dtd
+import agent.subagents.spawn as dt
+from agent.subagents import routes
+import agent.subagents.batch as dtd
 parent = MagicMock(); parent._delegate_depth = 0; parent.session_id = "sess"; parent._interrupt_requested = False
 parent._active_children = []; parent._active_children_lock = None
 def child(task_index, goal, child=None, parent_agent=None, **kw):
@@ -1137,7 +1116,7 @@ def child(task_index, goal, child=None, parent_agent=None, **kw):
 def build(**kw):
     c = MagicMock(); c._delegate_role = "leaf"; c._subagent_id = f"s{kw['task_index']}"; return c
 creds = {"model": "m", "provider": None, "base_url": None, "api_key": None, "api_mode": None, "command": None, "args": None}
-dt._build_child_agent = build; dt._run_single_child = child; dt._resolve_delegation_credentials = lambda *a, **k: creds
+dt._build_child_agent = build; dt._run_single_child = child; routes._resolve_delegation_credentials = lambda *a, **k: creds
 def held_finalize(*a, **k):
     # The child's result exists; the owner still has host-owned finalize + transcripts + manifest + the durable
     # write to do. Block HERE so the driver kills the owner inside that window: deterministic, no race.
@@ -1160,7 +1139,7 @@ time.sleep(600)
         time.sleep(0.3)  # let the OS reap the owner before recovery asks whether its pid is alive
     consumer = r'''
 import json, queue
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 q = queue.Queue(); ad.restore_undelivered_completions(q)
 print(json.dumps(q.get_nowait(), sort_keys=True))
 '''
@@ -1174,17 +1153,16 @@ print(json.dumps(q.get_nowait(), sort_keys=True))
 
 
 @pytest.mark.platforms("posix")  # POSIX mode bits not enforced on Windows
-def test_connect_creates_state_db_0o600_under_permissive_umask(tmp_path, monkeypatch):
-    """``_connect`` shares state.db with hermes_state.SessionDB -- a fresh
+def test_ledger_write_creates_state_db_0o600_under_permissive_umask(tmp_path, monkeypatch):
+    """The ledger shares state.db with every other store user -- a fresh
     HERMES_HOME must land the file (and its WAL sidecar, if created) at 0o600
-    even under a permissive process umask, not the SessionDB-only path."""
+    after a ledger write, even under a permissive process umask."""
     import stat
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     old_umask = os.umask(0o022)
     try:
-        conn = ad._connect()
-        conn.close()
+        ad.claim_completion_delivery("nope", "claim-1")
     finally:
         os.umask(old_umask)
 
@@ -1236,18 +1214,3 @@ def test_prune_never_evicts_live_records():
 
     assert {"live-stalling", "live-finalizing", "live-running"} <= survivors
     assert "done-0" not in survivors and len(survivors - {"live-stalling", "live-finalizing", "live-running"}) == ad._MAX_RETAINED_COMPLETED
-
-
-def test_dispatch_rejected_at_capacity_uses_low_cost_default_and_respects_opt_in(monkeypatch):
-    from hermes_cli.config_defaults import DEFAULT_CONFIG
-    from tools import delegate_tool_config as config
-
-    monkeypatch.delenv("DELEGATION_MAX_CONCURRENT_CHILDREN", raising=False)
-    monkeypatch.setattr(config, "_cfg", dict)
-    assert config._get_max_concurrent_children() == 1
-    assert DEFAULT_CONFIG["delegation"]["max_concurrent_children"] == config._get_max_concurrent_children()
-    assert config._get_oneshot_max_children() == 2
-    monkeypatch.setenv("DELEGATION_MAX_CONCURRENT_CHILDREN", "3")
-    assert config._get_max_concurrent_children() == 3
-    monkeypatch.setattr(config, "_cfg", lambda: {"max_concurrent_children": 2})
-    assert config._get_max_concurrent_children() == 2

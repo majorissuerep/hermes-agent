@@ -136,7 +136,8 @@ else
   mkdir -p "$tmp/tree"
   case "$archive" in
     *.zip) unzip -q "$archive" -d "$tmp/tree" ;;
-    *) tar -xzf "$archive" -C "$tmp/tree" ;;
+    # -o: never adopt the archive's recorded uid (1001) when run as root.
+    *) tar -o -xzf "$archive" -C "$tmp/tree" ;;
   esac
   # flatten a single wrapping dir (uv tarballs ship uv-<triple>/uv).
   # BSD find lacks GNU's -mindepth/-maxdepth flags, so enumerate children in
@@ -192,8 +193,8 @@ fi
 # ============================================================================
 
 if [ ! -f ".env" ]; then
-    if [ -f "hermes_cli/data/env.example" ]; then
-        cp hermes_cli/data/env.example .env
+    if [ -f ".env.example" ]; then
+        cp .env.example .env
         # .env holds API keys — restrict to owner-only access (matches
         # scripts/install.sh which already chmods 600 after creation).
         chmod 600 .env 2>/dev/null || true

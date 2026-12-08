@@ -2,10 +2,16 @@
 /**
  * Generate the icon assets on demand for the pipeline that needs them.
  *
- * Default website icons are committed; CI regenerates and verifies that set.
+ * Generated icons are NOT committed (see scripts/generate_icons.py) — every
+ * consuming pipeline regenerates them before building:
+ *   - website:  website/scripts/prebuild.mjs (docusaurus prebuild)
+ *   - desktop:  apps/desktop/package.json prebuild + predev
+ *   - installer: apps/bootstrap-installer/package.json prebuild
+ *   - web:       web/package.json prebuild
  *
  * The renderer runs on the Hermes runtime interpreter (HERMES_PYTHON, else
- * `python` on PATH) with the declared `icons` extra selected.
+ * `python` on PATH): Pillow and resvg-py are core dependencies, so every
+ * runtime environment can draw its own icons.
  */
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'

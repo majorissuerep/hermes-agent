@@ -2,8 +2,8 @@
 
 Build the real image and verify the actual runtime behavior:
 
-  1. Root-owned top-level state files (auth.json, state.db, processes.json,
-     response_store.db) are chowned to hermes on boot
+  1. Root-owned top-level state files (auth.json, state.db, gateway.lock,
+     gateway_state.json) are chowned to hermes on boot
   2. Non-allowlisted host-owned files are NOT touched (targeted, not
      blanket find -user root sweep)
   3. Symlinked allowlisted files are NOT chowned through the symlink
@@ -27,7 +27,7 @@ from tests.docker.conftest import (
 
 # The files the stage2 hook should repair (mirrors the allowlist in
 # stage2-hook.sh). We test a representative subset.
-ALLOWLISTED_FILES = ("auth.json", "state.db", "processes.json", "response_store.db")
+ALLOWLISTED_FILES = ("auth.json", "state.db", "gateway.lock", "gateway_state.json")
 
 
 def test_root_owned_state_files_repaired_on_boot(
@@ -65,6 +65,54 @@ def test_root_owned_state_files_repaired_on_boot(
         assert line == "hermes", (
             f"expected hermes-owned after restart, got: {line}"
         )
+
+
+def test_root_written_install_state_repaired_on_boot(
+    built_image: str, container_name: str,
+) -> None:
+    """A Hermes command run as root takes the dependency install lock root-owned; the supervised
+    services (uid hermes) must still be able to take it after the next boot (#159960)."""
+    start_container(built_image, container_name)
+    take_lock = (
+        "import shutil, sys; from pathlib import Path; "
+        "from hermes_cli.runtime_state import install_lock_paths, runtime_lock; "
+        "from pm.environments import install_state_dir; root = Path('/opt/hermes')\n"
+        "state = install_state_dir(root)\n"
+        "if sys.argv[1:] == ['fresh']: shutil.rmtree(state, ignore_errors=True); assert not state.exists()\n"
+        "with runtime_lock(root, timeout=10) as held: assert held\n"
+        "print(install_lock_paths(state)[1])"
+    )
+    # As a root `docker exec`/`docker run --entrypoint` Hermes command finds a fresh install state.
+    r = docker_exec(container_name, "/opt/hermes/.venv/bin/python", "-c", take_lock, "fresh",
+                    user="root", timeout=60)
+    assert r.returncode == 0, r.stderr
+    lock = r.stdout.strip().splitlines()[-1]
+    assert docker_exec_sh(container_name, f"stat -c %U {lock}", timeout=5).stdout.strip() == "root"
+
+    restart_container(container_name)
+
+    r = docker_exec(container_name, "/opt/hermes/.venv/bin/python", "-c", take_lock, timeout=60)
+    assert r.returncode == 0, f"hermes cannot take the install lock after a reboot: {r.stderr}"
+
+
+def test_root_written_uv_cache_repaired_on_boot(
+    built_image: str, container_name: str,
+) -> None:
+    """A root dependency build leaves PM's uv cache root-owned; uv run as hermes must still be
+    able to create its lock and temporary files there after the next boot."""
+    start_container(built_image, container_name)
+    r = docker_exec_sh(container_name, "mkdir -p /opt/data/cache/uv/wheels-v5 && "
+                       "touch /opt/data/cache/uv/.lock && chown -R root:root /opt/data/cache/uv && "
+                       "chmod 0755 /opt/data/cache/uv /opt/data/cache/uv/wheels-v5 && "
+                       "chmod 0644 /opt/data/cache/uv/.lock",
+                       user="root", timeout=10)
+    assert r.returncode == 0, r.stderr
+
+    restart_container(container_name)
+
+    r = docker_exec_sh(container_name, "touch /opt/data/cache/uv/.tmp-probe /opt/data/cache/uv/wheels-v5/x "
+                       "&& : >> /opt/data/cache/uv/.lock", timeout=10)
+    assert r.returncode == 0, f"hermes cannot write the uv cache after a reboot: {r.stderr}"
 
 
 def test_non_allowlisted_host_file_not_touched(
@@ -166,7 +214,7 @@ def test_symlinked_allowlisted_file_not_chowned(
         # Clean up root/hermes-owned files left by stage2 chown
         if host_data is not None:
             subprocess.run(
-                ["docker", "rm", "-f", container_name],
+                ["docker", "rm", "-f", "-v", container_name],
                 capture_output=True, timeout=10,
                 check=False,
             )

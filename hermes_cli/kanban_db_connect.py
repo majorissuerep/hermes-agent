@@ -18,22 +18,11 @@ import threading
 import time
 from dataclasses import dataclass
 from dataclasses import field
+from agent.deadline import poll_until
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
-from hermes_security.errors import VaultKeyMismatchError
 from pathlib import Path
 from typing import Any
 from typing import Optional
-
-def _vault_maybe_connect(db_path, **kwargs):
-    """Fork: sqlite3.connect that routes vaulted-home databases to SQLCipher."""
-    try:
-        from hermes_security import sqlite as _hsql
-
-        return _hsql.maybe_connect(db_path, **kwargs)
-    except ImportError:
-        import sqlite3
-
-        return sqlite3.connect(str(db_path), **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -41,6 +30,9 @@ def _vault_maybe_connect(db_path, **kwargs):
 # ---------------------------------------------------------------------------
 
 _INITIALIZED_PATHS: set[str] = set()
+# resolved path -> (st_dev, st_ino, PRAGMA schema_version) of the file the init pass ran on. A
+# backup restored at the same path is a different file (or schema) and must be migrated again.
+_INITIALIZED_FILES: dict[str, tuple[int, int, int]] = {}
 _INIT_LOCK = threading.RLock()
 _SQLITE_HEADER = b"SQLite format 3\x00"
 DEFAULT_BUSY_TIMEOUT_MS = 120_000
@@ -69,26 +61,15 @@ def _resolve_busy_timeout_ms() -> int:
 def _sqlite_connect(path: Path) -> sqlite3.Connection:
     """Open a Kanban SQLite connection via ``connect_tracked``: while registered,
     byte-level probes of the file are refused because an ``open()``/``close()``
-    would cancel this process's POSIX advisory locks (see ``sqlite_safe_read``).
-    Fork: vaulted-home boards are SQLCipher — the connect shim applies the key
-    and the matching Connection/Row classes."""
+    would cancel this process's POSIX advisory locks (see ``sqlite_safe_read``)."""
     from hermes_cli.sqlite_safe_read import connect_tracked
 
     busy_timeout_ms = _resolve_busy_timeout_ms()
-    connect_fn = sqlite3.connect
-    connect_kwargs: dict = {"isolation_level": None, "timeout": busy_timeout_ms / 1000.0}
-    try:
-        from hermes_security import sqlite as _hsql
-
-        if _hsql.is_vaulted(path):
-            connect_fn = _hsql.connect
-            connect_kwargs["factory"] = _hsql.connection_class()
-    except Exception:
-        pass
     conn = connect_tracked(
         path,
-        connect_fn=connect_fn,
-        **connect_kwargs,
+        connect_fn=sqlite3.connect,
+        isolation_level=None,
+        timeout=busy_timeout_ms / 1000.0,
     )
     try:
         # Explicit PRAGMA (besides connect(timeout=)) so it is observable and
@@ -154,15 +135,13 @@ def _cross_process_init_lock(path: Path):
     handle = lock_path.open("a+b")
     acquired = False
     try:
-        deadline = time.monotonic() + _INIT_LOCK_TIMEOUT_SECONDS
-        while True:
+        def _try_lock() -> bool:
             try:
-                acquired = _try_lock_nb(handle)
+                return _try_lock_nb(handle)
             except OSError:
-                acquired = False
-            if acquired or time.monotonic() >= deadline:
-                break
-            time.sleep(_INIT_LOCK_POLL_SECONDS)
+                return False
+
+        acquired = poll_until(_try_lock, _INIT_LOCK_TIMEOUT_SECONDS, _INIT_LOCK_POLL_SECONDS)
         if not acquired:
             _kb._log.warning(
                 "kanban init lock for %s not acquired within %.0fs — proceeding "
@@ -287,7 +266,7 @@ def _looks_like_tls_record_at(data: bytes, offset: int) -> bool:
 
 def _validate_sqlite_header(path: Path) -> None:
     """Fail early with an actionable error for non-SQLite Kanban DB files.
-    ``_vault_maybe_connect()`` creates missing and zero-byte files, so those pass;
+    ``sqlite3.connect()`` creates missing and zero-byte files, so those pass;
     non-empty files must carry the SQLite header, so a corrupt page 0 isn't
     collapsed into a generic PRAGMA error and the gateway's corrupt-board
     handling can identify the board by fingerprint."""
@@ -296,16 +275,6 @@ def _validate_sqlite_header(path: Path) -> None:
             return
     except OSError:
         return
-    # Fork: a vaulted-home board is SQLCipher — page 1 is ciphertext and must NOT
-    # be byte-probed for the plaintext SQLite header (the probe condemned every
-    # sealed board as "not a valid SQLite database" and quarantined dispatch).
-    try:
-        from hermes_security import sqlite as _hsql
-
-        if _hsql.is_vaulted(path):
-            return
-    except ImportError:
-        pass
     # Byte-level probe: must run BEFORE any connection to this path exists
     # (read_header_bytes_preopen refuses once one is live, because the close()
     # would cancel this process's POSIX locks).
@@ -530,10 +499,6 @@ def _probe_for_corruption(resolved: Path) -> tuple[Optional[list[str]], Optional
         messages = _probe_integrity(resolved)
     except sqlite3.OperationalError:
         raise
-    except VaultKeyMismatchError:
-        # Fork: wrong vault key (profile home opening the shared default-root
-        # board) — the DB is healthy; NEVER classify or quarantine as corrupt.
-        raise
     except sqlite3.DatabaseError as exc:
         return None, f"sqlite refused to open file: {exc}"
     if _integrity_messages_ok(messages):
@@ -667,17 +632,22 @@ def _schema_is_present(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
-def _vaulted_row_factory(db_path) -> sqlite3.Row:
-    """Fork: SQLCipher's Row for vaulted-home boards (stdlib Row rejects
-    sqlcipher3 cursors); stdlib Row otherwise."""
+def _file_identity(path: Path, conn: sqlite3.Connection) -> Optional[tuple[int, int, int]]:
+    """Which file, at which schema, ``conn`` has open. ``None`` when unreadable."""
     try:
-        from hermes_security import sqlite as _hsql
+        st = path.stat()
+        (schema_version,) = conn.execute("PRAGMA schema_version").fetchone()
+    except (OSError, sqlite3.DatabaseError):
+        return None
+    return st.st_dev, st.st_ino, schema_version
 
-        if _hsql.is_vaulted(db_path):
-            return _hsql.row_class()
-    except Exception:
-        pass
-    return sqlite3.Row
+
+def _is_initialized_file(path: Path, resolved: str, conn: sqlite3.Connection) -> bool:
+    """Whether ``conn`` sees the same file, at the same schema, this process initialized.
+    A swapped file (backup restore, external re-create) gets a new inode; one rewritten in
+    place or migrated by another process gets a new schema cookie."""
+    identity = _INITIALIZED_FILES.get(resolved)
+    return identity is not None and identity == _file_identity(path, conn) and _schema_is_present(conn)
 
 
 def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
@@ -688,12 +658,12 @@ def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
     ``_INITIALIZED_PATHS`` is populated. Closed if anything raises."""
     conn = _sqlite_connect(path)
     try:
-        conn.row_factory = _vaulted_row_factory(path)
+        conn.row_factory = sqlite3.Row
         conn.text_factory = _kb._lossy_text
         with _INIT_LOCK:
             # WAL doesn't work on network filesystems; the helper falls back to
-            # DELETE with one ERROR log (see hermes_state.wal._WAL_INCOMPAT_MARKERS).
-            from hermes_state.wal import apply_wal_with_fallback
+            # DELETE with one ERROR log (see sqlite_support._WAL_INCOMPAT_MARKERS).
+            from sqlite_support import apply_wal_with_fallback
             apply_wal_with_fallback(conn, db_label=f"kanban.db ({path.name})")
             # FULL (not NORMAL): fsync before each checkpoint to narrow the
             # crash window that can leave a b-tree page header torn.
@@ -775,8 +745,8 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
     if kanban_path_is_fenced(path):
         # Reads must not enter schema/backfill write transactions. Never create a
         # missing board or migrate on a descendant's behalf; the owner initializes it.
-        conn = _vault_maybe_connect(path.resolve().as_uri() + "?mode=ro", uri=True)
-        conn.row_factory = _vaulted_row_factory(path)
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
         conn.text_factory = _kb._lossy_text
         if not _schema_is_present(conn):
             conn.close()
@@ -792,21 +762,21 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
     # nothing for it to protect (no schema/migration writes).
     resolved = str(path.resolve())
     if resolved in _INITIALIZED_PATHS:
-        conn, schema_present = _open_configured(path, _schema_is_present)
-        if schema_present:
+        conn, same_file = _open_configured(path, lambda c: _is_initialized_file(path, resolved, c))
+        if same_file:
             return conn
-        # Cache says "initialized", file says otherwise: it was deleted or
-        # replaced under a live process and the open silently recreated an empty
-        # DB. Left alone, every query fails with "no such table: tasks" for the
-        # rest of the process's life. Drop the stale entry and re-init.
+        # Cache says "initialized", but the file is not the one this process initialized: it was
+        # deleted, replaced (a backup restore) or migrated externally. Left alone, queries fail with
+        # "no such table: tasks" (empty re-create) or "no such table: task_runs" (an older board)
+        # for the rest of the process's life. Drop the stale entry and re-init.
         conn.close()
         with _INIT_LOCK:
             # Drop the stale cache entry and fall through to the full init path, which re-runs the header
             # and integrity probes and the schema script under the cross-process lock. See #83445.
             _INITIALIZED_PATHS.discard(resolved)
         _kb._log.warning(
-            "kanban DB %s lost its schema after this process initialized it "
-            "(deleted or replaced externally); re-initializing.",
+            "kanban DB %s changed after this process initialized it "
+            "(deleted, replaced or migrated externally); re-initializing.",
             path,
         )
 
@@ -814,7 +784,7 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
         # Read-only file/sidecar preflight first, so a stray read-only kanban.db
         # fails actionably instead of "attempt to write a readonly database".
         # See #12508.
-        from hermes_state import preflight_db_writability
+        from sqlite_support import preflight_db_writability
         preflight_db_writability(path, db_label=f"kanban.db ({path.name})")
         # Cheap byte-level header check before any sqlite connection, then the
         # full integrity probe (cached per path via _INITIALIZED_PATHS).
@@ -828,6 +798,9 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
             if resolved not in _INITIALIZED_PATHS:
                 conn.executescript(_kb.SCHEMA_SQL)
                 _migrate_add_optional_columns(conn)
+                identity = _file_identity(path, conn)
+                if identity is not None:
+                    _INITIALIZED_FILES[resolved] = identity
                 _INITIALIZED_PATHS.add(resolved)
 
         conn, _ = _open_configured(path, _init_if_needed)
@@ -1045,6 +1018,9 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE task_events SET kind = ? WHERE kind = ?", (new, old))
 
     _rebuild_drifted_tables(conn)
+    # Build after the legacy event-table rebuild so upgrades keep this index too.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_non_heartbeat "
+                 "ON task_events(task_id, id) WHERE kind != 'heartbeat'")
 
 
 def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:

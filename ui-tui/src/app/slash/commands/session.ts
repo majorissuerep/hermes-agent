@@ -1,8 +1,5 @@
+import { stripAnsi } from '@hermes/shared/ansi'
 import { compactNumber } from '@hermes/shared/format'
-
-import { usageBarsText } from '../../../components/overlayPrimitives.js'
-import { introMsg, toTranscriptMessages } from '../../../domain/messages.js'
-import { sessionScopedModelArg, TUI_SESSION_MODEL_FLAG } from '../../../domain/slash.js'
 import type {
   BackgroundStartResponse,
   ConfigGetValueResponse,
@@ -12,29 +9,60 @@ import type {
   SessionUsageResponse,
   SlashExecResponse,
   VoiceToggleResponse
-} from '../../../gatewayTypes.js'
+} from '@hermes/shared/gateway-types'
+import { sessionScopedModelArg, TUI_SESSION_MODEL_FLAG } from '@hermes/shared/slash-input'
+
+import { usageBarsText } from '../../../components/overlayPrimitives.js'
+import { introMsg, toTranscriptMessages } from '../../../domain/messages.js'
 import { t } from '../../../i18n/runtime.js'
 import { formatVoiceRecordKey, parseVoiceRecordKey } from '../../../lib/platform.js'
 import type { PanelSection } from '../../../types.js'
 import { applyConfiguredTuiTheme } from '../../createGatewayEventHandler.js'
-import { DEFAULT_INDICATOR_STYLE, INDICATOR_STYLES, type IndicatorStyle } from '../../interfaces.js'
 import { patchOverlayState } from '../../overlayStore.js'
 import { getUiState, patchUiState } from '../../uiStore.js'
+import { canonicalReasoning, canonicalUsage } from '../canonicalSessionCommands.js'
+import { runCanonicalSessionControl } from '../canonicalSessionControls.js'
 import type { SlashCommand, SlashRunCtx } from '../types.js'
 import { usageTotalsSections } from '../usagePanel.js'
+
+import { densityCommand, detailsCommand, focusCommand } from './display.js'
+
+// `/verbose <mode> [args]`: the other "how much detail do I see" controls, run by their own handlers.
+const VERBOSE_DETAIL_MODES: Record<string, SlashCommand> = {
+  density: densityCommand,
+  details: detailsCommand,
+  focus: focusCommand
+}
+
 const TUI_SESSION_MODEL_RE = new RegExp(`(?:^|\\s)${TUI_SESSION_MODEL_FLAG}(?:\\s|$)`)
 const REASONING_SESSION_FLAGS = new Set(['--session'])
 const REASONING_GLOBAL_FLAGS = new Set(['--global'])
 
-function isStaleCompressReply(
-  _reply: SessionCompressResponse,
-  current: ReturnType<typeof getUiState>,
-  ctx: SlashRunCtx
-) {
-  return current.busy !== ctx.ui.busy || current.info?.stored_session_id !== ctx.ui.info?.stored_session_id
+const COMPRESS_AUTHORITY_KEYS = [
+  'stored_session_id',
+  'execution_epoch',
+  'execution_generation',
+  'execution_state',
+  'running'
+] as const
+
+// Compression is not attachment: a delayed reply cannot replace a
+// newer turn/owner, nor replace its transcript with an old snapshot.
+function isStaleCompressReply(r: SessionCompressResponse, current: ReturnType<typeof getUiState>, ctx: SlashRunCtx) {
+  if (current.busy !== ctx.ui.busy || COMPRESS_AUTHORITY_KEYS.some(key => current.info?.[key] !== ctx.ui.info?.[key])) {
+    return true
+  }
+
+  return (
+    current.info?.execution_generation !== undefined &&
+    (r.info?.execution_epoch !== current.info.execution_epoch ||
+      !Number.isSafeInteger(r.info?.execution_generation) ||
+      (r.info?.execution_generation ?? -1) < current.info.execution_generation)
+  )
 }
 
 type FastModeWord = 'fast' | 'normal' | 'ultrafast'
+
 // `config.get/set fast` answer fast | ultrafast | normal (auto/cold windows read as normal here).
 const fastModeWord = (value: unknown): FastModeWord => (value === 'fast' || value === 'ultrafast' ? value : 'normal')
 
@@ -110,6 +138,7 @@ export const sessionCommands: SlashCommand[] = [
       )
     }
   },
+
   {
     help: 'ask a side question about this conversation',
     name: 'btw',
@@ -129,10 +158,11 @@ export const sessionCommands: SlashCommand[] = [
       )
     }
   },
+
   {
     help: 'change or show model',
     name: 'model',
-    run: (arg, ctx) => {
+    run: (arg, ctx, cmd) => {
       // No busy guard here (unlike session switching). A model change is a
       // session-scoped config.set: idle it switches immediately; mid-turn the
       // gateway QUEUES it and applies it at the next turn start (returning
@@ -142,8 +172,20 @@ export const sessionCommands: SlashCommand[] = [
         return patchOverlayState({ modelPicker: true })
       }
 
+      // `/model --runtime [auto|codex_app_server]`: the backend's /model handler runs it.
+      if (/^--runtime(\s|$)/i.test(arg.trim())) {
+        return void ctx.gateway.gw
+          .request<SlashExecResponse>('slash.exec', { command: cmd.slice(1), session_id: ctx.sid })
+          .then(ctx.guarded<SlashExecResponse>(r => ctx.transcript.sys(r.output || '(no output)')))
+          .catch(ctx.guardedErr)
+      }
+
       if (arg.trim() === '--refresh') {
         return patchOverlayState({ modelPicker: { refresh: true } })
+      }
+
+      if (ctx.gateway.gw.isCanonical) {
+        return runCanonicalSessionControl('model', arg, ctx)
       }
 
       const switchModel = (confirmExpensiveModel = false) =>
@@ -181,6 +223,7 @@ export const sessionCommands: SlashCommand[] = [
                   : t('slashCmd.session.model.switched', r.value)
               )
               ctx.local.maybeWarn(r)
+
               patchUiState(state => ({
                 ...state,
                 info: state.info ? { ...state.info, model: r.value! } : { model: r.value!, skills: {}, tools: {} }
@@ -191,10 +234,10 @@ export const sessionCommands: SlashCommand[] = [
       switchModel()
     }
   },
+
   {
-    aliases: ['switch', 'session', 'resume'],
     help: 'browse, switch, or resume sessions',
-    name: 'sessions',
+    name: 'resume',
     run: (arg, ctx) => {
       const trimmed = arg.trim()
 
@@ -205,7 +248,7 @@ export const sessionCommands: SlashCommand[] = [
         return ctx.session.newLiveSession()
       }
 
-      // `/resume <id|title>` (and `/sessions <id>`) load a cold session and
+      // `/resume <id|title>` loads a cold session and
       // CLOSE the current one, so guard it while a turn is in-flight to avoid
       // corrupting streaming/busy state. Bare opens the overlay to browse.
       if (trimmed) {
@@ -219,15 +262,25 @@ export const sessionCommands: SlashCommand[] = [
       patchOverlayState({ sessions: true })
     }
   },
+
   {
     help: 'attach an image',
     name: 'image',
     run: (arg, ctx) => ctx.composer.attachImagePath(arg)
   },
+
   {
     help: 'switch personality for this session',
     name: 'personality',
     run: (arg, ctx) => {
+      // The bare form is the owner's /personality listing (one behaviour on every surface).
+      if (!arg && ctx.gateway.gw?.isCanonical) {
+        return ctx.gateway.gw
+          .request<SlashExecResponse>('slash.exec', { command: 'personality', session_id: ctx.sid })
+          .then(ctx.guarded<SlashExecResponse>(r => r.output && ctx.transcript.sys(r.output)))
+          .catch(ctx.guardedErr)
+      }
+
       if (!arg) {
         return
       }
@@ -249,10 +302,15 @@ export const sessionCommands: SlashCommand[] = [
       )
     }
   },
+
   {
     help: 'compress transcript',
     name: 'compress',
     run: (arg, ctx) => {
+      if (ctx.gateway.gw.isCanonical) {
+        return runCanonicalSessionControl('compress', arg, ctx)
+      }
+
       ctx.gateway
         .rpc<SessionCompressResponse>('session.compress', {
           session_id: ctx.sid,
@@ -270,6 +328,7 @@ export const sessionCommands: SlashCommand[] = [
 
             if (Array.isArray(r.messages)) {
               const rows = toTranscriptMessages(r.messages)
+
               ctx.transcript.setHistoryItems(info ? [introMsg(info), ...rows] : rows)
             }
 
@@ -283,6 +342,7 @@ export const sessionCommands: SlashCommand[] = [
 
             if (r.summary?.headline) {
               const prefix = r.summary.noop ? '' : '✓ '
+
               ctx.transcript.sys(`${prefix}${r.summary.headline}`)
 
               if (r.summary.token_line) {
@@ -303,6 +363,7 @@ export const sessionCommands: SlashCommand[] = [
             const removed = r.removed ?? 0
             const count = String(removed)
             const tok = r.usage?.total ? t('slashCmd.session.compress.tokSuffix', compactNumber(r.usage.total)) : ''
+
             ctx.transcript.sys(
               (removed === 1
                 ? t('slashCmd.session.compress.compressedOne', count)
@@ -313,11 +374,16 @@ export const sessionCommands: SlashCommand[] = [
         .catch(ctx.guardedErr)
     }
   },
+
   {
     aliases: ['fork'],
     help: 'branch the session',
     name: 'branch',
     run: (arg, ctx) => {
+      if (ctx.gateway.gw.isCanonical) {
+        return runCanonicalSessionControl('branch', arg, ctx)
+      }
+
       ctx.gateway.rpc<SessionBranchResponse>('session.branch', { name: arg, session_id: ctx.sid }).then(
         ctx.guarded<SessionBranchResponse>(r => {
           if (!r.session_id) {
@@ -332,6 +398,7 @@ export const sessionCommands: SlashCommand[] = [
       )
     }
   },
+
   {
     help: 'voice mode: [on|off|tts|status]',
     name: 'voice',
@@ -343,10 +410,52 @@ export const sessionCommands: SlashCommand[] = [
           ? normalized
           : 'status'
 
+      // Read-aloud ran in the sidecar's own turn; a shared-gateway turn runs on the owner, which
+      // never speaks a TUI reply, so the toggle would say "on" and stay silent.
+      if (action === 'tts' && ctx.gateway.gw?.isCanonical) {
+        return ctx.transcript.sys(t('canonical.controls.notAvailable', 'voice tts'))
+      }
+
+      // T9: the shared owner holds a session's voice mode (its /voice handler, per session). The
+      // sidecar's voice.toggle flipped the owner's process-global HERMES_VOICE for every chat; run
+      // the owner's handler instead and mirror the mode it reports back.
+      if (ctx.gateway.gw?.isCanonical && ctx.sid) {
+        const sid = ctx.sid
+        const command = normalized === 'on' || normalized === 'off' ? `voice ${normalized}` : 'voice status'
+
+        return void ctx.gateway.gw
+          .request<SlashExecResponse>('slash.exec', { command, session_id: sid })
+          .then(r => {
+            if (ctx.stale()) {
+              return
+            }
+
+            const text = r?.output?.trim()
+
+            if (text) {
+              ctx.transcript.sys(text)
+            }
+
+            return ctx.gateway.rpc<ConfigGetValueResponse>('config.get', { key: 'voice', session_id: sid })
+          })
+          .then(r => {
+            if (!r || ctx.stale()) {
+              return
+            }
+
+            // Local sessions refuse `/voice tts` (the owner never speaks a TUI reply), so speech
+            // output stays off; the mic mode follows the gateway's per-session state.
+            ctx.voice.setVoiceEnabled(r.value === 'voice_only' || r.value === 'all')
+            ctx.voice.setVoiceTts(false)
+          })
+          .catch(ctx.guardedErr)
+      }
+
       ctx.gateway.rpc<VoiceToggleResponse>('voice.toggle', { action }).then(
         ctx.guarded<VoiceToggleResponse>(r => {
           ctx.voice.setVoiceEnabled(!!r.enabled)
           ctx.voice.setVoiceTts(!!r.tts)
+
           // Render the configured record key (config.yaml ``voice.record_key``)
           // instead of hardcoded "Ctrl+B" — the gateway response carries the
           // current value so /voice status and /voice on stay in sync with
@@ -426,8 +535,11 @@ export const sessionCommands: SlashCommand[] = [
       )
     }
   },
+
   {
+    forwardsBare: true,
     help: 'toggle / adopt / resize an animated pet',
+    localArgs: ['list'],
     name: 'pet',
     usage: '/pet [toggle | list | scale <n> | <slug>]',
     run: (arg, ctx, cmd) => {
@@ -450,6 +562,7 @@ export const sessionCommands: SlashCommand[] = [
         .catch(ctx.guardedErr)
     }
   },
+
   {
     help: 'pin light/dark mode or trust auto-detection (usage: /theme [auto|light|dark])',
     name: 'theme',
@@ -471,7 +584,7 @@ export const sessionCommands: SlashCommand[] = [
         return ctx.transcript.sys(t('slashCmd.session.theme.usage'))
       }
 
-      // Apply only after the write is confirmed (mirrors /indicator): a
+      // Apply only after the write is confirmed (mirrors /statusbar indicator): a
       // failed config.set must not leave the session showing a theme that
       // reverts on restart. A few ms later than an optimistic flip, but the
       // env/theme state and config.yaml never disagree.
@@ -490,6 +603,7 @@ export const sessionCommands: SlashCommand[] = [
         .catch(ctx.guardedErr)
     }
   },
+
   {
     help: 'switch theme skin (fires skin.changed)',
     name: 'skin',
@@ -513,42 +627,7 @@ export const sessionCommands: SlashCommand[] = [
         )
     }
   },
-  {
-    help: 'pick the busy indicator: kaomoji (default), emoji, unicode (braille), or ascii',
-    name: 'indicator',
-    usage: `/indicator [${INDICATOR_STYLES.join('|')}]`,
-    run: (arg, ctx) => {
-      const value = arg.trim().toLowerCase()
 
-      if (!value) {
-        return ctx.gateway
-          .rpc<ConfigGetValueResponse>('config.get', { key: 'indicator' })
-          .then(
-            ctx.guarded<ConfigGetValueResponse>(r =>
-              ctx.transcript.sys(t('slashCmd.session.indicator.current', r.value || DEFAULT_INDICATOR_STYLE))
-            )
-          )
-      }
-
-      if (!(INDICATOR_STYLES as readonly string[]).includes(value)) {
-        return ctx.transcript.sys(t('slashCmd.session.indicator.usage', INDICATOR_STYLES.join('|')))
-      }
-
-      ctx.gateway.rpc<ConfigSetResponse>('config.set', { key: 'indicator', value }).then(
-        ctx.guarded<ConfigSetResponse>(r => {
-          if (!r.value) {
-            return
-          }
-
-          // Hot-swap the running TUI immediately so the next render
-          // uses the new style without waiting for the 5s mtime poll
-          // to re-apply config.full.
-          patchUiState({ indicatorStyle: value as IndicatorStyle })
-          ctx.transcript.sys(t('slashCmd.session.indicator.switched', r.value))
-        })
-      )
-    }
-  },
   {
     help: 'toggle yolo mode (per-session approvals)',
     name: 'yolo',
@@ -562,11 +641,14 @@ export const sessionCommands: SlashCommand[] = [
         )
     }
   },
+
   {
     help: 'inspect or set reasoning effort (updates live agent)',
     name: 'reasoning',
     run: (arg, ctx) => {
       if (!arg) {
+        ctx.ran?.()
+
         return ctx.gateway
           .rpc<ConfigGetValueResponse>('config.get', { key: 'reasoning', session_id: ctx.sid })
           .then(
@@ -579,6 +661,13 @@ export const sessionCommands: SlashCommand[] = [
       }
 
       const payload = reasoningConfigPayload(arg, ctx.sid ?? '')
+
+      // The shared owner sets a session level through its frozen-policy mutation; `--global`, `reset`
+      // and the display words are the owner's `/reasoning` handler behind `config.set reasoning`.
+      if (ctx.gateway.gw?.isCanonical && canonicalReasoning(payload, ctx)) {
+        return
+      }
+
       ctx.gateway.rpc<ConfigSetResponse>('config.set', payload).then(
         ctx.guarded<ConfigSetResponse>(r => {
           if (!r.value) {
@@ -604,6 +693,7 @@ export const sessionCommands: SlashCommand[] = [
       )
     }
   },
+
   {
     help: 'toggle fast mode [normal|fast|ultrafast|status|on|off|toggle]',
     name: 'fast',
@@ -647,6 +737,7 @@ export const sessionCommands: SlashCommand[] = [
         .catch(ctx.guardedErr)
     }
   },
+
   {
     help: 'control busy enter mode [queue|steer|interrupt|status]',
     name: 'busy',
@@ -662,7 +753,7 @@ export const sessionCommands: SlashCommand[] = [
         return ctx.gateway
           .rpc<ConfigGetValueResponse>('config.get', {
             key: 'busy',
-            ...{}
+            ...(ctx.gateway.gw.isCanonical ? { session_id: ctx.sid } : {})
           })
           .then(
             ctx.guarded<ConfigGetValueResponse>(r => {
@@ -677,7 +768,7 @@ export const sessionCommands: SlashCommand[] = [
         .rpc<ConfigSetResponse>('config.set', {
           key: 'busy',
           value: mode,
-          ...{}
+          ...(ctx.gateway.gw.isCanonical ? { session_id: ctx.sid } : {})
         })
         .then(
           ctx.guarded<ConfigSetResponse>(r => {
@@ -693,10 +784,21 @@ export const sessionCommands: SlashCommand[] = [
         .catch(ctx.guardedErr)
     }
   },
+
   {
-    help: 'cycle verbose tool-output mode (updates live agent)',
+    help: 'cycle tool-output mode, or set it [off|new|all|verbose]; also focus|details|density [args]',
     name: 'verbose',
     run: (arg, ctx) => {
+      const [word = '', ...rest] = arg.trim().split(/\s+/)
+      const mode = word.toLowerCase()
+
+      if (Object.hasOwn(VERBOSE_DETAIL_MODES, mode)) {
+        const detailMode = VERBOSE_DETAIL_MODES[mode]
+        const modeArg = rest.join(' ')
+
+        return detailMode.run(modeArg, ctx, `/${detailMode.name}${modeArg ? ` ${modeArg}` : ''}`)
+      }
+
       ctx.gateway
         .rpc<ConfigSetResponse>('config.set', { key: 'verbose', session_id: ctx.sid, value: arg || 'cycle' })
         .then(
@@ -706,10 +808,18 @@ export const sessionCommands: SlashCommand[] = [
         )
     }
   },
+
   {
     help: 'session usage + Nous credits',
     name: 'usage',
     run: (_arg, ctx) => {
+      if (ctx.sid && ctx.gateway.gw?.isCanonical) {
+        ctx.ran?.()
+
+        return canonicalUsage(ctx)
+      }
+
+      // health: allow CC -- /usage: appends the plan allowance bars from billing.state for usage-window plans only; this handler was over target on main
       ctx.gateway.rpc<SessionUsageResponse>('session.usage', { session_id: ctx.sid }).then(r => {
         if (ctx.stale()) {
           return
@@ -765,24 +875,39 @@ export const sessionCommands: SlashCommand[] = [
         } else {
           const creditsLines = r?.credits_lines ?? []
 
-          if (creditsLines.length) {
+          if (creditsLines.length && r?.credits_usage_window) {
+            // Usage-window plan: plain stacked bar lines (a panel would re-wrap them).
+            const windowLines = creditsLines
+              .map(line => stripAnsi(String(line)).trimEnd())
+              .filter(line => line.length > 0)
+
+            for (const line of windowLines) {
+              sys(line)
+            }
+
+            showedBalance = windowLines.length > 0
+          } else if (creditsLines.length) {
             ctx.transcript.panel(t('slashCmd.session.usage.nousBalanceTitle'), [{ text: creditsLines.join('\n') }])
             showedBalance = true
           }
         }
+
+        // The /billing topup CTA belongs to a Nous route only (an older backend sends no flag).
+        const cta = () => r?.nous_route !== false && sys(t('slashCmd.session.usage.cta'))
 
         if (!r?.calls) {
           if (!showedBalance) {
             sys(t('slashCmd.session.usage.noCalls'))
           }
 
-          sys(t('slashCmd.session.usage.cta'))
+          cta()
 
           return
         }
 
         ctx.transcript.panel(t('slashCmd.session.usage.usageTitle'), usageTotalsSections(r))
-        sys(t('slashCmd.session.usage.cta'))
+
+        cta()
       })
     }
   }

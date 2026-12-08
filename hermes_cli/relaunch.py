@@ -59,31 +59,6 @@ def _extract_inherited_flags(argv: Sequence[str]) -> list[str]:
     return flags
 
 
-def _python_launcher_escapes_interpreter(path: pathlib.Path) -> bool:
-    """Reject PATH-resolved Python shebangs without resolving venv symlinks."""
-    try:
-        with path.open("rb") as stream:
-            head = stream.read(256)
-    except OSError:
-        return False
-    if not head.startswith(b"#!"):
-        return False
-    shebang = head.decode("utf-8", errors="replace").splitlines()[0]
-    if "python" not in shebang.lower():
-        return False
-    tokens = shebang[2:].strip().split()
-    if not tokens:
-        return True
-    interpreter = pathlib.Path(tokens[0])
-    if interpreter.name in ("env", "env.exe"):
-        targets = [token for token in tokens[1:] if not token.startswith("-")]
-        if not targets or not pathlib.Path(targets[0]).is_absolute():
-            return True
-        interpreter = pathlib.Path(targets[0])
-    running_dir = os.path.dirname(os.path.abspath(sys.executable)).lower()
-    return str(interpreter.parent).lower() != running_dir
-
-
 def resolve_hermes_bin() -> Optional[str]:
     """Hermes entry point: ``sys.argv[0]`` if a real executable, else ``which hermes``, else ``None``
     (caller falls back to ``python -m hermes_cli.main``).
@@ -104,7 +79,9 @@ def resolve_hermes_bin() -> Optional[str]:
             return _is_python_script(p)
         # A console script pinned to the running venv (``#!<venv>/bin/python``) keeps the venv and
         # stays exec-able; a shebang that resolves elsewhere (``env python3``) loses it.
-        return _python_launcher_escapes_interpreter(pathlib.Path(p))
+        from hermes_cli.linux_desktop_entry import _needs_interpreter
+
+        return _needs_interpreter(pathlib.Path(p))
 
     # Absolute executable (nix store, venv wrappers, …), then relative-to-CWD, then PATH.
     if (
@@ -143,8 +120,31 @@ def relaunch(
     POSIX: ``os.execvp`` in place (same PID, no double-fork). Windows has no real exec — its
     ``execvp`` emulation only works for a real Win32 executable, so spawn + exit instead.
     """
-    new_argv = build_relaunch_argv(extra_args, preserve_inherited=preserve_inherited, original_argv=original_argv)
-    from hermes_cli.observability.shared_metrics_startup import mark_in_place_relaunch
+    from hermes_cli.terminal_notify import restore_osc7577_token
 
-    mark_in_place_relaunch()
-    os.execvp(new_argv[0], new_argv)
+    new_argv = build_relaunch_argv(extra_args, preserve_inherited=preserve_inherited, original_argv=original_argv)
+    restore_osc7577_token()
+    if sys.platform == "win32":
+        import subprocess
+        try:
+            result = subprocess.run(new_argv, check=False)
+            sys.exit(result.returncode)
+        except KeyboardInterrupt:
+            sys.exit(130)
+        except OSError as exc:
+            # Raw ``[Errno 8] Exec format error`` is cryptic; usual causes are ``hermes`` not on
+            # PATH yet (install hasn't propagated User PATH into this shell) or a stale shim.
+            print(
+                f"\nHermes relaunch failed: {exc}\n"
+                f"Command: {' '.join(new_argv)}\n"
+                f"Fix: open a new terminal so PATH picks up, then re-run hermes.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    else:
+        from hermes_cli.cpu_profile import write_cpu_profile
+        from hermes_cli.observability.shared_metrics_startup import mark_in_place_relaunch
+
+        mark_in_place_relaunch()
+        write_cpu_profile()  # exec skips atexit
+        os.execvp(new_argv[0], new_argv)

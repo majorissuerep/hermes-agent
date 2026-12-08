@@ -144,8 +144,7 @@ def _cmd_show(args) -> int:
     scale = float(args.scale or cfg.get("scale", DEFAULT_SCALE) or DEFAULT_SCALE)
     cols = resolve_cols(scale, cfg.get("unicode_cols", 0))
 
-    renderer = build_renderer(pet.spritesheet, configured_mode=mode_cfg, scale=scale,
-                              unicode_cols=cols, private_custody=pet._private_custody)
+    renderer = build_renderer(pet.spritesheet, configured_mode=mode_cfg, scale=scale, unicode_cols=cols)
     if not renderer.available:
         _err(f"✗ cannot render here (no TTY / graphics disabled). Effective mode: {renderer.mode}.")
         return 1
@@ -209,7 +208,8 @@ def _cmd_show(args) -> int:
 def _cmd_doctor(args) -> int:
     """Report install state, active pet, config, and terminal capability."""
     from agent.pet import store
-    from agent.pet.render import detect_terminal_graphics, resolve_mode
+    from agent.pet.render import resolve_mode
+    from agent.terminal_image import detect_terminal_graphics
 
     cfg = _pet_config()
     enabled = _pet_enabled(cfg)

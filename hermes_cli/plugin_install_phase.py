@@ -1,5 +1,5 @@
 """The slow steps of a plugin install, as ids. A leaf module (stdlib only) so the gateway wire contract
-(``tui_runtime/contracts/connectors_operation.py``) can type them without importing the installer."""
+(``tui_gateway/contracts/connectors_operation.py``) can type them without importing the installer."""
 
 from enum import StrEnum
 

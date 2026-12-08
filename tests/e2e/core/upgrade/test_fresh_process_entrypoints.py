@@ -20,17 +20,20 @@ interpreter, or the restart phase of a pre-hand-off updater imports new code int
 * **Entrypoints** – ``python -m hermes_cli.main`` and every ``[project.scripts]`` console
   script run as real sandboxed processes (isolated HOME, only a loopback fake provider)
   with shared invariants: bounded termination, documented rc, no traceback, no
-  service-manager calls, no model call unless the command is a turn. ``-z`` must persist
-  exactly what was sent and rendered through the encrypted home and SQLCipher store.
+  service-manager calls (``doctor`` may issue local read-only ``systemctl`` queries only),
+  no model call unless the command is a turn. ``-z`` must persist
+  exactly what was sent and rendered.
 """
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tomllib
@@ -40,6 +43,7 @@ from pathlib import Path
 
 import pytest
 
+from hermes_agent.compat.paths import current_module
 from tests.e2e.core.upgrade._helpers import (
     WORKTREE,
     describe,
@@ -50,11 +54,10 @@ from tests.e2e.core.upgrade._helpers import (
     sandbox_required_reason,
 )
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text, write_hermes_home
-from tests.e2e.vault_home import connect_state, prepare_fixture_runtime, prepare_fixture_tui
-from hermes_security import vault
-from hermes_security.handoff import prepare_child_key
 
-pytestmark = [pytest.mark.platforms("linux")]
+pytestmark = [
+    pytest.mark.skipif(sys.platform != "linux", reason="fork()-based import isolation and bwrap sandbox are Linux-only"),
+]
 
 PY = sys.executable
 PYPROJECT = tomllib.loads((WORKTREE / "pyproject.toml").read_text(encoding="utf-8"))
@@ -66,35 +69,26 @@ TRACEBACK = "Traceback (most recent call last)"
 # requirement whose environment marker excludes this platform) — the table is re-validated
 # against pyproject.toml, so it cannot be used to hide a missing core dependency.
 _OPTIONAL_IMPORTS = {
-    "anthropic": "anthropic",
-    "azure": "azure-identity",
-    "boto3": "boto3",
-    "botocore": "boto3",
-    "daytona": "daytona",
-    "edge_tts": "edge-tts",
-    "elevenlabs": "elevenlabs",
-    "exa_py": "exa-py",
-    "fal_client": "fal-client",
-    "faster_whisper": "faster-whisper",
-    "firecrawl": "firecrawl-py",
-    "google": "google-auth",
-    "google_auth_oauthlib": "google-auth-oauthlib",
-    "googleapiclient": "google-api-python-client",
-    "httplib2": "httplib2",
-    "mcp": "mcp",
-    "mistralai": "mistralai",
-    "modal": "modal",
-    "numpy": "numpy",
-    "pyopen_wakeword": "pyopen-wakeword",
-    "opentelemetry": "opentelemetry-sdk",
-    "parallel": "parallel-web",
-    "pvporcupine": "pvporcupine",
-    "pyasn1": "pyasn1",
-    "sentencepiece": "sentencepiece",
-    "sherpa_onnx": "sherpa-onnx",
-    "sounddevice": "sounddevice",
-    "vercel": "vercel",
-    "youtube_transcript_api": "youtube-transcript-api",
+    "aiohttp_socks": "aiohttp-socks",
+    "aiosqlite": "aiosqlite", "anthropic": "anthropic",
+    "asyncpg": "asyncpg", "azure": "azure-identity", "boto3": "boto3", "botocore": "boto3",
+    "brotlicffi": "brotlicffi", "daytona": "daytona",
+    "discord": "discord.py", "edge_tts": "edge-tts",
+    "elevenlabs": "elevenlabs", "exa_py": "exa-py", "fal_client": "fal-client",
+    "faster_whisper": "faster-whisper", "firecrawl": "firecrawl-py", "google": "google-auth",
+    "google_auth_oauthlib": "google-auth-oauthlib", "googleapiclient": "google-api-python-client",
+    "httplib2": "httplib2", "lark_oapi": "lark-oapi", "mautrix": "mautrix",
+    "mcp": "mcp", "microsoft_teams": "microsoft-teams-apps", "mistralai": "mistralai",
+    "modal": "modal", "numpy": "numpy", "pyopen_wakeword": "pyopen-wakeword",
+    "opentelemetry": "opentelemetry-sdk", "parallel": "parallel-web", "pvporcupine": "pvporcupine",
+    "pyasn1": "pyasn1", "sentencepiece": "sentencepiece", "sherpa_onnx": "sherpa-onnx",
+    "slack_bolt": "slack-bolt", "slack_sdk": "slack-sdk", "sounddevice": "sounddevice",
+    "telegram": "python-telegram-bot", "uvloop": "uvloop",
+    "vercel": "vercel", "youtube_transcript_api": "youtube-transcript-api",
+    # Windows-only core requirements (their markers exclude Linux).
+    "pywintypes": "pywin32", "win32api": "pywin32", "win32con": "pywin32", "win32event": "pywin32",
+    "win32file": "pywin32", "win32job": "pywin32", "win32process": "pywin32", "win32security": "pywin32",
+    "winerror": "pywin32", "winpty": "pywinpty",
 }
 
 # Shipped modules that cannot import on this platform for a reason other than a missing
@@ -104,44 +98,21 @@ _PLATFORM_ALLOWLIST: dict[str, str] = {}
 # Third-party modules imported in the parent BEFORE forking, purely to amortise their import
 # cost across ~1.8k children. Never first-party (the runner refuses to fork if any is loaded).
 _PRELOAD = (
-    "openai",
-    "httpx",
-    "pydantic",
-    "rich",
-    "prompt_toolkit",
-    "yaml",
-    "ruamel.yaml",
-    "requests",
-    "jinja2",
-    "anthropic",
-    "cryptography",
-    "psutil",
-    "websockets",
-    "dotenv",
-    "tenacity",
-    "fire",
-    "croniter",
-    "jwt",
-    "packaging",
-    "PIL",
+    "openai", "httpx", "pydantic", "rich", "prompt_toolkit", "yaml", "ruamel.yaml", "requests", "jinja2",
+    "fastapi", "starlette", "uvicorn", "anthropic", "cryptography", "psutil", "websockets", "dotenv",
+    "fire", "croniter", "markdown", "jwt", "packaging", "PIL",
 )
 
 # Import sites the pre-hand-off updater (v2026.9.14 update_cmd_fleet/_maint) reaches AFTER
 # its purge in the pre-pull interpreter: the restart phase (``hermes_cli.gateway`` and what
-# it pulled historically), the maintenance/summary steps, and browser cleanup that re-imports
+# it pulls), the maintenance/summary steps, and the atexit browser cleanup that re-imports
 # ``tools.browser_tool`` -> ``hermes_cli.config`` (#112522). Entry points that only ever start
-# in a NEW process (tui_runtime.entry, cron.scheduler) are covered by the
+# in a NEW process (gateway.run, tui_gateway.entry, cron.scheduler) are covered by the
 # fresh-interpreter smoke instead.
 _POST_PURGE_IMPORTS = (
-    "hermes_cli.config",
-    "hermes_cli.managed_scope",
-    "hermes_cli.profiles",
-    "hermes_cli.backup",
-    "hermes_cli.model_catalog",
-    "hermes_cli.plugin_compat",
-    "agent.curator",
-    "tools.skills_sync",
-    "tools.browser_tool",
+    "hermes_cli.config", "hermes_cli.managed_scope", "hermes_cli.gateway", "gateway.status",
+    "hermes_cli.gateway_migrate", "hermes_cli.profiles", "hermes_cli.backup", "hermes_cli.model_catalog",
+    "hermes_cli.plugin_compat", "agent.curator", "tools.skills_sync", "tools.browser_tool",
 )
 # What the pre-hand-off ``hermes update`` process had imported before the pull.
 _OLD_UPDATER_GRAPH = ("hermes_cli.main", "hermes_cli.update_cmd", "hermes_cli.config", "hermes_cli.gateway")
@@ -228,10 +199,6 @@ def _shipped_modules() -> tuple[list[dict], set[str]]:
         for f in sorted(pdir.glob("*.py")):
             rel = f.relative_to(WORKTREE).as_posix()
             if f.name.startswith("test_") or f.name == "conftest.py" or f.stem == "__main__":
-                continue
-            # This frozen old-updater shim exits at import time to force a relaunch.
-            # Importing it is neither safe nor an import-graph smoke test.
-            if rel == "hermes_cli/psutil_android.py":
                 continue
             if tracked is not None and rel not in tracked:
                 continue
@@ -478,67 +445,37 @@ def test_every_shipped_module_imports_from_a_clean_first_party_graph(tmp_path):
     ids = [e["id"] for e in entries]
     # Non-vacuous: the list really is the packaging config (every root module, every package).
     assert len(ids) == len(set(ids)), "duplicate module ids in the enumeration"
-    assert {
-        "hermes_cli.main",
-        "run_agent",
-        "tui_runtime.entry",
-        "cron.scheduler",
-    } <= set(ids)
-    find_tops = {
-        p.split(".")[0]
-        for p in PYPROJECT["tool"]["setuptools"]["packages"]["find"]["include"]
-    }
-    covered_tops = {
-        i.split(".")[0] if not i.endswith(".py") else i.split("/")[0] for i in ids
-    }
-    assert find_tops <= covered_tops, (
-        f"packages.find tops with no module enumerated: {find_tops - covered_tops}"
-    )
+    entry_points = ("hermes_cli.main", "run_agent", "gateway.run", "tui_gateway.entry")
+    assert {current_module(name) for name in entry_points} <= set(ids)
+    find_tops = {p.split(".")[0] for p in PYPROJECT["tool"]["setuptools"]["packages"]["find"]["include"]}
+    covered_tops = {i.split(".")[0] if not i.endswith(".py") else i.split("/")[0] for i in ids}
+    assert find_tops <= covered_tops, f"packages.find tops with no module enumerated: {find_tops - covered_tops}"
 
     runner = _write_script(tmp_path / "runner", "import_runner.py", _IMPORT_RUNNER)
     out = tmp_path / "results.json"
     spec = {
-        "tree": str(WORKTREE),
-        "first_party": sorted(first_party),
-        "modules": entries,
-        "workers": max(2, min(8, (os.cpu_count() or 4) // 2)),
-        "timeout": 180,
-        "out": str(out),
-        "preload": list(_PRELOAD),
+        "tree": str(WORKTREE), "first_party": sorted(first_party), "modules": entries,
+        "workers": max(2, min(8, (os.cpu_count() or 4) // 2)), "timeout": 180,
+        "out": str(out), "preload": list(_PRELOAD),
     }
     spec_path = tmp_path / "spec.json"
     spec_path.write_text(json.dumps(spec), encoding="utf-8")
     env = isolated_env(tmp_path / "sbx")
-    cp = run(
-        [PY, str(runner), str(spec_path)],
-        env=env,
-        cwd=tmp_path,
-        writable=[tmp_path],
-        timeout=900,
-    )
+    cp = run([PY, str(runner), str(spec_path)], env=env, cwd=tmp_path, writable=[tmp_path], timeout=900)
     assert cp.returncode == 0 and out.exists(), describe(cp)
     results = {r["id"]: r for r in json.loads(out.read_text(encoding="utf-8"))}
-    assert set(results) == set(ids), (
-        f"runner lost modules: {sorted(set(ids) - set(results))[:10]}"
-    )
+    assert set(results) == set(ids), f"runner lost modules: {sorted(set(ids) - set(results))[:10]}"
 
     failures, tolerated = {}, {}
     for mid, res in sorted(results.items()):
         if res["ok"]:
             if mid in _PLATFORM_ALLOWLIST:
-                failures[mid] = (
-                    "stale _PLATFORM_ALLOWLIST entry: module imports fine here"
-                )
+                failures[mid] = "stale _PLATFORM_ALLOWLIST entry: module imports fine here"
             continue
         missing_top = (res.get("missing") or "").split(".")[0]
-        if (
-            res["type"] == "ModuleNotFoundError"
-            and missing_top
-            and missing_top not in first_party
-            and missing_top not in sys.stdlib_module_names
-            and missing_top in _OPTIONAL_IMPORTS
-            and _dist_is_optional_here(_OPTIONAL_IMPORTS[missing_top])
-        ):
+        if (res["type"] == "ModuleNotFoundError" and missing_top
+                and missing_top not in first_party and missing_top not in sys.stdlib_module_names
+                and missing_top in _OPTIONAL_IMPORTS and _dist_is_optional_here(_OPTIONAL_IMPORTS[missing_top])):
             tolerated[mid] = missing_top
             continue
         if mid in _PLATFORM_ALLOWLIST:
@@ -553,14 +490,13 @@ def test_every_shipped_module_imports_from_a_clean_first_party_graph(tmp_path):
 
 def _pre_handoff_tag() -> tuple[str, str] | None:
     """Newest release tag whose updater still ran post-pull phases in the pre-pull interpreter."""
-    cp = _git("for-each-ref", "--merged=HEAD", "--sort=-version:refname",
-              "--format=%(refname:short)", "refs/tags/v20*")
-    for tag in cp.stdout.split()[:15] if cp.returncode == 0 else []:
-        if _git("cat-file", "-e", f"{tag}:hermes_cli/update_handoff.py").returncode == 0:
-            continue
-        grep = _git("grep", "-l", "def _purge_stale_hermes_modules", tag, "--", "hermes_cli")
-        return (tag, grep.stdout.strip()) if grep.returncode == 0 and grep.stdout.strip() else None
-    return None
+    from tests.e2e.core.upgrade import _install_helpers as I
+
+    tag = next((t for t in I.release_tags() if I.updater_generation(t) == "pre-handoff"), None)
+    if tag is None:
+        return None
+    grep = _git("grep", "-l", "def _purge_stale_hermes_modules", tag, "--", "hermes_cli")
+    return (tag, grep.stdout.strip()) if grep.returncode == 0 and grep.stdout.strip() else None
 
 
 def _copy_tree(src: Path, dst: Path, names: list[str]) -> None:
@@ -579,6 +515,7 @@ def _copy_tree(src: Path, dst: Path, names: list[str]) -> None:
             _link_or_copy(s, dst / name)
 
 
+@pytest.mark.allow_network  # the old updater's requirements export provisions the PM toolchain
 def test_pre_handoff_updater_stale_graph_imports_post_update_modules(tmp_path):
     """#114616 / #112522 shape: v2026.9.14's updater purges package prefixes only, keeps root
     modules (``utils``, ``hermes_constants``) cached, then imports new restart-phase code.
@@ -590,24 +527,26 @@ def test_pre_handoff_updater_stale_graph_imports_post_update_modules(tmp_path):
     tag, _purge_file = found
     old_manifest = _git("show", f"{tag}:pyproject.toml")
     assert old_manifest.returncode == 0, old_manifest.stderr
-    old_project = tomllib.loads(old_manifest.stdout)
-    old_deps = old_project["project"]["dependencies"]
+    old_deps = tomllib.loads(old_manifest.stdout)["project"]["dependencies"]
     # The old updater starts under its installed dependencies, then switches code in place.
     # The current test environment deliberately lacks PyYAML; provision the legacy direct
     # requirement in an isolated PM environment rather than mutating the test interpreter.
+    # Core's set comes from uv.lock, overrides included: re-resolving the bare dependency
+    # list cannot satisfy core's [tool.uv] override-dependencies (Pillow over browser-harness).
     from packaging.requirements import Requirement
-    from pm import ensure_environment
+    from pm import build_requirements_environment, export_requirements
 
     legacy_yaml = [r for r in old_deps if Requirement(r).name.lower() == "pyyaml"]
     assert len(legacy_yaml) == 1, f"{tag} no longer declares exactly one PyYAML requirement"
-    legacy_python = ensure_environment(
-        "pre-handoff-updater", [*PYPROJECT["project"]["dependencies"], *legacy_yaml],
-        root=tmp_path / "legacy-deps", explicit=True,
+    exported = tmp_path / "core-requirements.txt"
+    export_requirements(WORKTREE, exported, explicit=True)
+    legacy_python = build_requirements_environment(
+        [*exported.read_text(encoding="utf-8").splitlines(), *legacy_yaml],
+        out=tmp_path / "legacy-deps", lock=WORKTREE / "uv.lock", explicit=True,
     )
     pkg_tops = sorted({p.split(".")[0] for p in PYPROJECT["tool"]["setuptools"]["packages"]["find"]["include"]})
-    old_pkg_tops = {p.split(".")[0] for p in old_project["tool"]["setuptools"]["packages"]["find"]["include"]}
     old_entries = [n for n in _git("ls-tree", "--name-only", tag).stdout.split()
-                   if n.endswith(".py") or n in old_pkg_tops]
+                   if n.endswith(".py") or n in pkg_tops]
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     archive = subprocess.run(["git", "archive", "--format=tar", tag, "--", *old_entries], cwd=str(WORKTREE),
@@ -660,69 +599,66 @@ class Entry:
     prints_version: bool = False
     turn: bool = False
     tty: bool = False        # interactive: run on a pseudo-terminal and leave with EOF (Ctrl-D)
+    allows_readonly_service_probes: bool = False
 
 
 _ENTRIES = {
-    "module-version": Entry(
-        "module", ("--version",), frozenset({0}), prints_version=True
-    ),
-    "module-doctor": Entry(
-        "module", ("doctor",), frozenset({0, 1})
-    ),  # docs: 1 when problems remain
-    "module-finite-chat": Entry("module", ("chat", "-q"), frozenset({0}), turn=True),
+    "module-version": Entry("module", ("--version",), frozenset({0}), prints_version=True),
+    "module-doctor": Entry("module", ("doctor",), frozenset({0, 1}), allows_readonly_service_probes=True),
     "module-oneshot": Entry("module", ("-z",), frozenset({0}), turn=True),
     # The #111942 symptom: the interactive CLI died at startup whenever config.yaml existed.
     "module-interactive-cli": Entry("module", (), frozenset({0}), tty=True),
-    "hermes-version": Entry(
-        "hermes", ("--version",), frozenset({0}), prints_version=True
-    ),
+    "hermes-version": Entry("hermes", ("--version",), frozenset({0}), prints_version=True),
     "hermes-help": Entry("hermes", ("--help",), frozenset({0})),
     "hermes-agent-help": Entry("hermes-agent", ("--help",), frozenset({0})),
 }
 
-
-def _spawn_native_entrypoint(argv, *, env, cwd, writable, **kwargs):
-    """Keep the one-use vault FD through the optional real bubblewrap boundary."""
-    inherited = prepare_child_key(env["HERMES_HOME"])
-    assert inherited is not None
-    fd, additions = inherited
-    try:
-        command = sandbox_argv(argv, writable=writable)
-        return subprocess.Popen(
-            command, env={**env, **additions}, cwd=str(cwd), pass_fds=(fd,), **kwargs
-        )
-    finally:
-        os.close(fd)
+_SYSTEMCTL_LEADING_FLAGS = frozenset({
+    "--user", "--system", "--no-pager", "--no-legend", "--plain", "--quiet", "-q",
+})
+_SYSTEMCTL_READONLY_VERBS = frozenset({
+    "list-unit-files", "list-units", "show", "show-environment", "is-active", "is-enabled", "is-system-running",
+})
+_SYSTEMCTL_FORBIDDEN_FLAGS = frozenset({"--host", "--machine", "--root", "--now"})
+_SYSTEMCTL_FORBIDDEN_PREFIXES = ("--host=", "--machine=", "--root=")
 
 
-def _run_native_entrypoint(argv, *, env, cwd, writable, timeout):
-    with _spawn_native_entrypoint(
-        argv,
-        env=env,
-        cwd=cwd,
-        writable=writable,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    ) as proc:
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            kill_tree(proc)
-            raise
-        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+def _is_forbidden_systemctl_arg(arg: str) -> bool:
+    if arg in _SYSTEMCTL_FORBIDDEN_FLAGS or arg.startswith(_SYSTEMCTL_FORBIDDEN_PREFIXES):
+        return True
+    if arg.startswith("-") and not arg.startswith("--"):
+        for ch in arg[1:]:
+            if ch in "HM":
+                return True
+            if ch in "pPtno":
+                return False
+    return False
 
 
-def _run_on_tty(
-    argv: list[str],
-    *,
-    env: dict[str, str],
-    cwd: Path,
-    writable: list[Path],
-    timeout: float,
-) -> subprocess.CompletedProcess:
+def _is_readonly_service_probe(call: str) -> bool:
+    """True only for local read-only ``systemctl`` queries."""
+    tokens = call.split()
+    if not tokens or tokens[0] != "systemctl":
+        return False
+    idx = 1
+    while idx < len(tokens) and tokens[idx] in _SYSTEMCTL_LEADING_FLAGS:
+        idx += 1
+    if idx >= len(tokens) or tokens[idx] not in _SYSTEMCTL_READONLY_VERBS:
+        return False
+    return not any(_is_forbidden_systemctl_arg(arg) for arg in tokens[idx + 1 :])
+
+
+def _unexpected_service_calls(shim_log: Path, *, allow_readonly_probes: bool) -> list[str]:
+    if not shim_log.exists():
+        return []
+    calls = [line.strip() for line in shim_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not allow_readonly_probes:
+        return calls
+    return [call for call in calls if not _is_readonly_service_probe(call)]
+
+
+def _run_on_tty(argv: list[str], *, env: dict[str, str], cwd: Path, writable: list[Path],
+                timeout: float) -> subprocess.CompletedProcess:
     """Run ``argv`` on a pty; once it has drawn anything, send EOF every second until it exits.
 
     EOF typed before the line editor switched the tty to raw mode can be swallowed, so it is
@@ -733,25 +669,15 @@ def _run_on_tty(
     import time
 
     master, slave = pty.openpty()
-    proc = _spawn_native_entrypoint(
-        argv,
-        env=env,
-        cwd=cwd,
-        writable=writable,
-        stdin=slave,
-        stdout=slave,
-        stderr=slave,
-        start_new_session=True,
-    )
+    proc = subprocess.Popen(sandbox_argv(argv, writable=writable), env=env, cwd=str(cwd),
+                            stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     os.close(slave)
     buf, last_eof, deadline = b"", 0.0, time.monotonic() + timeout
     try:
         while proc.poll() is None:
             if time.monotonic() > deadline:
-                raise AssertionError(
-                    f"{argv} still running after {timeout}s on a tty:\n"
-                    f"{buf.decode(errors='replace')[-4000:]}"
-                )
+                raise AssertionError(f"{argv} still running after {timeout}s on a tty:\n"
+                                     f"{buf.decode(errors='replace')[-4000:]}")
             if select.select([master], [], [], 0.2)[0]:
                 try:
                     buf += os.read(master, 65536)
@@ -771,52 +697,95 @@ def _run_on_tty(
     finally:
         kill_tree(proc)
         os.close(master)
-    return subprocess.CompletedProcess(
-        argv, proc.returncode, buf.decode(errors="replace"), ""
-    )
+    return subprocess.CompletedProcess(argv, proc.returncode, buf.decode(errors="replace"), "")
 
 
 def test_every_console_script_is_in_the_entrypoint_matrix():
     assert set(PYPROJECT["project"]["scripts"]) <= {e.via for e in _ENTRIES.values()}
 
 
+def test_only_doctor_entrypoint_allows_readonly_service_probes():
+    assert {k for k, e in _ENTRIES.items() if e.allows_readonly_service_probes} == {"module-doctor"}
+
+
+def test_service_manager_fence_allows_only_local_readonly_systemctl_probes(tmp_path):
+    allowed = [
+        "systemctl --user list-unit-files --no-legend --no-pager --plain hermes-serve* hermes-dashboard* hermes-backend*",
+        "systemctl list-unit-files --no-legend --no-pager --plain hermes-serve* hermes-dashboard* hermes-backend*",
+        "systemctl --user list-units hermes-gateway-f1a93186 --plain --no-legend --no-pager",
+        "systemctl list-units hermes-gateway-f1a93186 --plain --no-legend --no-pager",
+        "systemctl --user show hermes-dashboard.service --no-pager --property=FragmentPath --property=Environment",
+        "systemctl --user show hermes-gateway -pMainPID --value",
+        "systemctl --user show hermes-gateway -PMainPID",
+        "systemctl --user show-environment",
+        "systemctl --user is-active hermes-gateway",
+        "systemctl is-enabled hermes-dashboard.service",
+        "systemctl is-system-running",
+    ]
+    rejected = [
+        "systemctl --user restart hermes-gateway",
+        "systemctl --user stop hermes-gateway",
+        "systemctl --user start hermes-gateway",
+        "systemctl --user reload hermes-gateway",
+        "systemctl --user enable --now hermes-gateway",
+        "systemctl --user disable hermes-gateway",
+        "systemctl --user daemon-reload",
+        "systemctl --user kill hermes-gateway",
+        "systemctl --user reset-failed hermes-gateway",
+        "systemctl --user set-property hermes-gateway CPUQuota=10%",
+        "systemctl -H show restart hermes-gateway",
+        "systemctl --host show list-units",
+        "systemctl --user show --host=remote hermes-gateway",
+        "systemctl --user show -H remote hermes-gateway",
+        "systemctl --user show -qM ctr hermes-gateway",
+        "systemctl --user list-unit-files --root /other",
+        "systemctl --user list-units --now",
+        "systemctl --user",
+        "systemctl -- list-units",
+        "sudo systemctl list-unit-files",
+        "loginctl enable-linger alice",
+        "loginctl show-user alice --property=Linger --value",
+        "launchctl print gui/1000/ai.hermes.gateway",
+        "journalctl --user -u hermes-gateway",
+    ]
+    log = tmp_path / "shim-calls.log"
+    assert _unexpected_service_calls(log, allow_readonly_probes=False) == []
+    assert _unexpected_service_calls(log, allow_readonly_probes=True) == []
+
+    log.write_text("\n".join(allowed) + "\n", encoding="utf-8")
+    assert _unexpected_service_calls(log, allow_readonly_probes=True) == []
+    assert _unexpected_service_calls(log, allow_readonly_probes=False) == allowed
+
+    log.write_text("\n".join(allowed + rejected) + "\n", encoding="utf-8")
+    assert _unexpected_service_calls(log, allow_readonly_probes=True) == rejected
+
+
 def _db_rows(db: Path, sql: str) -> list[tuple]:
-    conn = connect_state(db)
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
-        return [tuple(row) for row in conn.execute(sql)]
+        return conn.execute(sql).fetchall()
     finally:
         conn.close()
 
 
 @pytest.mark.parametrize("case", list(_ENTRIES))
-def test_entrypoint_in_a_fresh_process(case, tmp_path, request):
+def test_entrypoint_in_a_fresh_process(case, tmp_path):
     _sandbox_or_skip()
     entry = _ENTRIES[case]
     canary = f"C6-{uuid.uuid4().hex[:12]}"
     reply = f"FAKE-REPLY-{uuid.uuid4().hex[:12]}"
-    env = isolated_env(
-        tmp_path,
-        pythonpath=WORKTREE,
-        extra={"TERM": "xterm-256color", "COLUMNS": "120", "LINES": "40"}
-        if entry.tty
-        else None,
-    )
+    env = isolated_env(tmp_path, pythonpath=WORKTREE,
+                       extra={"TERM": "xterm-256color", "COLUMNS": "120", "LINES": "40"} if entry.tty else None)
     hermes_home = Path(env["HERMES_HOME"])
     with FakeLLMServer([Text(reply)]) as srv:
         write_hermes_home(hermes_home, srv.base_url)
-        request.addfinalizer(lambda: vault.lock_now(hermes_home))
-        prepare = prepare_fixture_tui if entry.tty else prepare_fixture_runtime
-        prepare(hermes_home, WORKTREE)
-        env.pop("HERMES_ALLOW_NO_VAULT", None)
         config_before = (hermes_home / "config.yaml").read_bytes()
         args = [*entry.args, canary] if entry.turn else list(entry.args)
-        if case == "module-finite-chat":
-            args.append("-Q")
         if entry.via == "module":
             argv = [PY, "-m", "hermes_cli.main", *args]
         else:
             argv = [PY, str(_console_script(tmp_path / "bin", entry.via)), *args]
-        launcher = _run_on_tty if entry.tty else _run_native_entrypoint
+        launcher = _run_on_tty if entry.tty else run
         cp = launcher(argv, env=env, cwd=WORKTREE, writable=[tmp_path], timeout=300)
         main_requests = srv.main_requests()
 
@@ -824,24 +793,21 @@ def test_entrypoint_in_a_fresh_process(case, tmp_path, request):
     assert cp.returncode in entry.rcs, describe(cp)
     assert TRACEBACK not in out, describe(cp)
     shim_log = tmp_path / "shims" / "shim-calls.log"
-    assert not shim_log.exists() or not shim_log.read_text(encoding="utf-8").strip(), (
-        f"{case} called a service manager: {shim_log.read_text(encoding='utf-8')}"
+    unexpected_calls = _unexpected_service_calls(
+        shim_log, allow_readonly_probes=entry.allows_readonly_service_probes
     )
+    assert not unexpected_calls, f"{case} called a service manager:\n" + "\n".join(unexpected_calls)
     if entry.prints_version:
         from hermes_cli.version_info import get_version_info
-
         commit = get_version_info().commit
         assert commit and commit[:7] in cp.stdout, describe(cp)
     db = hermes_home / "state.db"
     if db.exists():
-        assert _db_rows(db, "PRAGMA integrity_check") == [("ok",)], (
-            f"{case} left a corrupt state.db"
-        )
+        assert _db_rows(db, "PRAGMA integrity_check") == [("ok",)], f"{case} left a corrupt state.db"
     if case == "module-doctor":
         assert cp.stdout.strip(), describe(cp)
-        assert (hermes_home / "config.yaml").read_bytes() == config_before, (
-            "doctor without --fix rewrote config.yaml"
-        )
+        assert "Web Surface & Sessions" in cp.stdout, describe(cp)
+        assert (hermes_home / "config.yaml").read_bytes() == config_before, "doctor without --fix rewrote config.yaml"
     if not entry.turn:
         assert main_requests == [], f"{case} made {len(main_requests)} model call(s)"
         return
@@ -854,8 +820,5 @@ def test_entrypoint_in_a_fresh_process(case, tmp_path, request):
     assert db.exists(), "the one-shot turn persisted nothing"
     sessions = _db_rows(db, "SELECT id FROM sessions")
     assert len(sessions) == 1, sessions
-    rows = _db_rows(
-        db,
-        f"SELECT role, content FROM messages WHERE session_id = '{sessions[0][0]}' ORDER BY id",
-    )
+    rows = _db_rows(db, f"SELECT role, content FROM messages WHERE session_id = '{sessions[0][0]}' ORDER BY id")
     assert ("user", canary) in rows and ("assistant", reply) in rows, rows

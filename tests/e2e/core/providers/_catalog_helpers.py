@@ -16,6 +16,7 @@ import contextlib
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -30,9 +31,8 @@ import pytest
 import hermes_yaml as yaml
 
 from tests.e2e.core._pending_fixes import known_failure
+from tests.e2e.core._pm_dependencies import select_test_dependencies
 from tests.fakes.providers.catalog_fake import USAGE_IN, USAGE_OUT, CatalogFake, Recorded
-
-from tests.e2e.vault_home import connect_state, prepare_fixture_runtime, seal_fixture_home, spawn_unlocked
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 # Hard bound per child. A row that talks to its vendor host instead of the fake ends on its own:
@@ -64,8 +64,8 @@ UNREDIRECTABLE_AUTH = {
     "vertex": "Google ADC/OAuth2 token minting is required before any request",
     "external_process": "speaks ACP to a local vendor CLI subprocess, not HTTP",
     "copilot": "the GitHub token exchange URL is hardcoded (api.github.com/copilot_internal/v2/token)",
-    "oauth_device_code": "provider-specific OAuth refresh is covered by the Anthropic/Codex suites",
-    "oauth_external": "provider-specific OAuth refresh is covered by the Anthropic/Codex suites",
+    "oauth_device_code": "login + refresh covered by test_catalog_oauth.py",
+    "oauth_external": "login + refresh covered by test_catalog_oauth.py (where redirectable)",
 }
 KEYLESS_PROVIDERS = {
     "custom": "user-defined endpoint keyed by config api_key; covered by test_chat_custom_endpoint.py",
@@ -74,7 +74,7 @@ KEYLESS_PROVIDERS = {
 CREDENTIAL_FREE_HOSTS = frozenset({"models.dev:443"})
 
 _SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_ACCESS_KEY", "_KEY")
-_PASSTHROUGH = frozenset({"PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ", "HERMES_DISABLE_LAZY_INSTALLS"})
+_PASSTHROUGH = frozenset({"PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ"})
 
 
 class CatalogGap(AssertionError):
@@ -112,6 +112,9 @@ class Row:
     # The declared transport is mandated by the provider's OWN host (e.g. a Responses-native
     # endpoint); at a foreign base URL the product speaks plain chat completions instead.
     host_mandated: bool = False
+    # Bundled plugin directory under ``plugins/model-providers/`` that registered this profile
+    # (multi-profile plugins such as ``google/`` register multiple profiles from one dir).
+    plugin_dir: str | None = None
 
     @property
     def dialect(self) -> str | None:
@@ -156,15 +159,43 @@ class Row:
 _CATALOG: list[Row] | None = None
 
 _DISCOVER = """
-import json, providers
+import inspect, json, providers
+from pathlib import Path
+from hermes_agent.compat.paths import current_path
 from hermes_cli.providers import host_mandated_api_mode
+
+root = (Path.cwd() / current_path("plugins") / "model-providers").resolve()
+plugin_dir_of = {}
+orig_register = providers.register_provider
+
+def _observe_register(profile):
+    frame = inspect.currentframe()
+    try:
+        frame = frame.f_back if frame is not None else None
+        while frame is not None:
+            filename = frame.f_globals.get("__file__")
+            if filename:
+                try:
+                    rel = Path(filename).resolve().relative_to(root)
+                except ValueError:
+                    rel = None
+                if rel is not None and rel.parts:
+                    plugin_dir_of[profile.name] = rel.parts[0]
+                    break
+            frame = frame.f_back
+    finally:
+        del frame
+    return orig_register(profile)
+
+providers.register_provider = _observe_register
 out = []
 for p in providers.list_providers():
     key = next((e for e in p.env_vars if not e.endswith("_BASE_URL")), None)
     out.append(dict(name=p.name, api_mode=p.api_mode, auth_type=p.auth_type, key_env=key,
                     base_url=p.base_url, aliases=list(p.aliases),
                     supports_model_listing=bool(p.supports_model_listing),
-                    host_mandated=host_mandated_api_mode(p.base_url) is not None))
+                    host_mandated=host_mandated_api_mode(p.base_url) is not None,
+                    plugin_dir=plugin_dir_of.get(p.name)))
 print("CATALOG=" + json.dumps(out))
 """
 
@@ -207,8 +238,7 @@ def hermetic_env(home: Path, extra: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def write_home(root: Path, model: dict[str, Any], extra_cfg: dict[str, Any] | None = None, *,
-               prepare_runtime: bool = True) -> Path:
+def write_home(root: Path, model: dict[str, Any], extra_cfg: dict[str, Any] | None = None) -> Path:
     home = root / "home"
     (home / ".hermes").mkdir(parents=True, exist_ok=True)
     cfg = {"model": {"default": "catalog-model-a", "context_length": 128000, **model},
@@ -217,19 +247,7 @@ def write_home(root: Path, model: dict[str, Any], extra_cfg: dict[str, Any] | No
            "agent": {"api_max_retries": 1, "auto_recovery_cycles": 0}, "updates": {"check": False},
            **(extra_cfg or {})}
     (home / ".hermes" / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
-    routes = [model, *cfg.get("fallback_providers", [])]
-    needs_anthropic = any(
-        route.get("provider") == "anthropic"
-        or cfg.get("providers", {}).get(route.get("provider"), {}).get("transport") == "anthropic_messages"
-        for route in routes
-    )
-    extras = ("all", "anthropic") if needs_anthropic else ("all",)
-    if prepare_runtime:
-        prepare_fixture_runtime(home / ".hermes", REPO_ROOT, extras=extras)
-    else:
-        # Direct source-import catalog probes use the owning test interpreter;
-        # public inference/matrix children still prepare their actual PM runtime.
-        seal_fixture_home(home / ".hermes")
+    select_test_dependencies(home / ".hermes", REPO_ROOT)
     return home
 
 
@@ -237,7 +255,7 @@ def run_hermes(home: Path, cwd: Path, env_extra: dict[str, str], *args: str,
                timeout: float = TURN_TIMEOUT) -> subprocess.CompletedProcess:
     """Run the real CLI; a child that outlives ``timeout`` is killed (rc -9, reason in stderr)."""
     with tempfile.TemporaryFile("w+", encoding="utf-8") as out, tempfile.TemporaryFile("w+", encoding="utf-8") as err:
-        proc = spawn_unlocked([sys.executable, "-m", "hermes_cli.main", *args], cwd=cwd,
+        proc = subprocess.Popen([sys.executable, "-m", "hermes_cli.main", *args], cwd=cwd,
                                 env=hermetic_env(home, env_extra), stdout=out, stderr=err, text=True,
                                 stdin=subprocess.DEVNULL)
         try:
@@ -255,8 +273,9 @@ def session_usage(home: Path) -> dict[str, Any] | None:
     db = home / ".hermes" / "state.db"
     if not db.exists():
         return None
-    con = connect_state(db)
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
+        con.row_factory = sqlite3.Row
         row = con.execute("SELECT input_tokens, output_tokens, estimated_cost_usd, cost_status "
                           "FROM sessions ORDER BY started_at DESC LIMIT 1").fetchone()
         return dict(row) if row else None

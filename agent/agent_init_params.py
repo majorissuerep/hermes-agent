@@ -12,7 +12,7 @@ _PASSTHROUGH_PARAMS = (
     "enabled_toolsets", "disabled_toolsets",
     # Model response configuration (None = provider/model default)
     "max_tokens", "reasoning_config", "service_tier",
-    "side_agent",
+    "side_agent", "memory_agent_context",
 )
 # Gateway identity params stored as ``agent._<name>``. gateway_session_key is the stable
 # per-chat key (e.g. agent:main:telegram:dm:123).
@@ -24,10 +24,9 @@ _CALLBACK_PARAMS = (
     "tool_progress_callback", "tool_start_callback", "tool_complete_callback",
     "tool_result_metadata_callback",
     "thinking_callback", "reasoning_callback", "clarify_callback",
-    "connection_callback",
-
-
-    "step_callback", "stream_delta_callback",
+    "read_terminal_callback", "read_preview_callback", "drive_preview_callback",
+    "read_window_below_callback", "connection_callback", "tour_callback", "theme_callback",
+    "setup_beat_callback", "step_callback", "stream_delta_callback",
     "interim_assistant_callback",
     "status_callback", "notice_callback", "notice_clear_callback",
     "event_callback", "reaction_callback", "tool_gen_callback",

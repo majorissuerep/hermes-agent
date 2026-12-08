@@ -8,13 +8,13 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.auxiliary_client import AuxiliaryExplicitCancellation
 
-logger = logging.getLogger(__name__)
-
 if TYPE_CHECKING:
     from agent.context_compressor import _HandoffScan
 
+logger = logging.getLogger(__name__)
 
-def _accepts_keyword_argument(callable_obj: Any, name: str) -> bool:
+
+def accepts_keyword_argument(callable_obj: Any, name: str) -> bool:
     """Return whether an inspectable callable accepts ``name`` as a keyword."""
     try:
         parameters = inspect.signature(callable_obj).parameters
@@ -30,73 +30,32 @@ def _accepts_keyword_argument(callable_obj: Any, name: str) -> bool:
 
 
 class SummaryDispatchMixin:
-    def _compute_summary_budget(self, turns_to_summarize: list[dict[str, Any]]) -> int:
-        from agent.context_compressor import _MIN_SUMMARY_TOKENS, _SUMMARY_RATIO
-        from agent.model_metadata import estimate_messages_tokens_rough
+    def adopt_main_credential(self, agent: Any) -> None:
+        """Point the compressor's main-route key at the key ``agent`` sends right now (#138469).
 
-        budget = int(estimate_messages_tokens_rough(turns_to_summarize) * _SUMMARY_RATIO)
-        return max(_MIN_SUMMARY_TOKENS, min(budget, self.max_summary_tokens))
+        The summary call carries a copy of the main route's key (``main_runtime``, and the pinned route
+        once the aux model fell back). Pool rotation and out-of-process refreshes move the agent's key
+        without moving that copy; Anthropic revokes a rotated OAuth token, so the copy 401s every
+        compaction while the main loop keeps working. Only a copy of the SAME provider and endpoint is
+        replaced: a compressor tracking another route keeps its own key.
+        """
+        from hermes_cli.route_identity import normalize_route_base_url
 
-    def _generate_summary(
-        self, turns_to_summarize: list[dict[str, Any]], focus_topic: Optional[str] = None,
-        memory_context: str = "", bypass_cooldown: bool = False,
-    ) -> Optional[str]:
-        from time import monotonic
-        from agent.context_chunked_summary import generate_chunked_summary, requires_chunked_summary
+        anthropic = getattr(agent, "api_mode", None) == "anthropic_messages"
+        live = getattr(agent, "_anthropic_api_key" if anthropic else "api_key", None) or getattr(agent, "api_key", None)
+        if not live or live == self.api_key:
+            return
+        same_provider = str(self.provider or "").strip().lower() == str(getattr(agent, "provider", "") or "").strip().lower()
+        if same_provider and normalize_route_base_url(self.base_url) == normalize_route_base_url(
+                getattr(agent, "base_url", "")):
+            self.api_key = live
 
-        if self._compression_cancelled():
-            raise AuxiliaryExplicitCancellation()
-        if monotonic() < self._summary_failure_cooldown_until and not bypass_cooldown:
-            return None
-        if not requires_chunked_summary(self, turns_to_summarize, memory_context):
-            return self._generate_checkpoint_summary(
-                turns_to_summarize, focus_topic, memory_context, bypass_cooldown,
-            )
-        try:
-            return generate_chunked_summary(self, turns_to_summarize, focus_topic, memory_context)
-        except AuxiliaryExplicitCancellation:
-            raise
-        except Exception as error:
-            logger.debug("Chunked checkpoint generation failed", exc_info=True)
-            result = self._on_summary_failure(error, turns_to_summarize, focus_topic, memory_context)
-            if result is None:
-                from agent.context_chunked_summary import _check_owner
-                _check_owner(self)
-                self._last_summary_selection_failure = True
-            return result
-
-    def _publish_summary(self, summary: str, has_user_turn: bool) -> str:
-        """Publish only a complete checkpoint owned by the current compression attempt."""
-        from agent.context_chunked_summary import _check_owner
-
-        self._validate_summary_user_provenance(summary, has_user_turn)
-        _check_owner(self)
-        self._previous_summary = summary
-        self._clear_compression_failure_cooldown()
-        self._summary_model_fallen_back = False
-        self._last_summary_error = None
-        self._clear_terminal_summary_failures()
-        self._reset_consecutive_overload_aborts()
-        return self._with_summary_prefix(summary)
-
-    def _empty_handoff_result(self, messages, canonical, telemetry, n_messages, spare_pending_images, pruned_count):
-        """An empty summary window must not discard useful, already-approved tool pruning."""
-        from agent.context_compressor import _COMPACTION_TAIL_MARKER, _fresh_compaction_message_copy
-        from agent.model_metadata import estimate_messages_tokens_rough
-
-        if pruned_count and estimate_messages_tokens_rough(messages) < estimate_messages_tokens_rough(canonical):
-            # Keep every user/assistant row and the existing handoff. Only old tool
-            # bodies changed; mark carried rows so durable history supersedes them.
-            candidate = [_fresh_compaction_message_copy(message) for message in messages]
-            for message in candidate:
-                message[_COMPACTION_TAIL_MARKER] = True
-            result = self._finalize_compressed(candidate, canonical, n_messages, spare_pending_images, pruned_count)
-            telemetry.update(method="tool_result_prune", failure_class=None)
-            return result
-        self._structural_no_op_result(
-            telemetry, "empty_post_handoff_window", "window holds only already-summarized handoffs", n_messages,
-        )
-        return canonical
+    def _clear_fallback_latch_after_access_error(self) -> None:
+        """An auth/quota error on the already-pinned main route: drop the latch so the next attempt
+        re-reads ``auxiliary.compression`` instead of re-pinning a dead main route for hours (#138469)."""
+        if getattr(self, "_summary_model_fallen_back", False):
+            self._summary_model_fallen_back = False
+            logger.info("Compression: main-route summary hit an auth/quota error; auxiliary.compression applies again")
 
     def _apply_summary_route(self, call_kwargs: dict, pinned: Optional[dict[str, Any]] = None) -> None:
         """Pin the summary route onto ``call_kwargs`` for both compression entry points.
@@ -106,6 +65,8 @@ class SummaryDispatchMixin:
         is refused, so every later attempt aborts (#123362). Name the main runtime explicitly.
         A stall-fallback ``pinned`` route replaces the whole route: merged over the main runtime, the
         main api_key/base_url would ride into the fallback entry's call (to its host, or instead of it).
+        The main route is complete even with empty fields: an authoritative task keeps compression
+        policy but never fills an unset endpoint/key/wire mode from the failed aux route (#130895).
         """
         if pinned:
             # Clear first: a keyless pin (local server) resolves its own credential, never the main one.
@@ -118,6 +79,9 @@ class SummaryDispatchMixin:
             return
         if not getattr(self, "_summary_model_fallen_back", False):
             return
+        from agent.auxiliary_task_config import authoritative_auxiliary_task
+
+        call_kwargs["task"] = authoritative_auxiliary_task(call_kwargs.get("task") or "compression")
         for key, value in (
             ("provider", self.provider),
             ("model", self.model),
@@ -155,7 +119,7 @@ class SummaryDispatchMixin:
             "focus_topic": focus_topic or self._derive_auto_focus_topic(messages),
             "memory_context": memory_context,
         }
-        if _accepts_keyword_argument(self._generate_summary, "bypass_cooldown"):
+        if accepts_keyword_argument(self._generate_summary, "bypass_cooldown"):
             summary_kwargs["bypass_cooldown"] = bypass_cooldown
         try:
             return self._generate_summary(turns_to_summarize, **summary_kwargs)

@@ -7,8 +7,6 @@ re-sent lower/split/background, 251 of them test suites).
 import json
 from unittest.mock import patch, MagicMock
 
-from tests.tools.process_receipt_fixtures import encrypted_process_home as _encrypted_process_home
-
 # ---------------------------------------------------------------------------
 # Shared test config dict — mirrors _get_env_config() return shape.
 # ---------------------------------------------------------------------------
@@ -21,7 +19,6 @@ def _make_env_config(**overrides):
         "host_cwd": None,
         "modal_mode": "auto",
         "docker_image": "",
-        "singularity_image": "",
         "modal_image": "",
         "daytona_image": "",
     }
@@ -31,12 +28,13 @@ def _make_env_config(**overrides):
 class TestForegroundTimeoutCap:
     """FOREGROUND_MAX_TIMEOUT rejects foreground commands that exceed it."""
 
-    def test_foreground_timeout_above_max_is_promoted_to_tracked_background(self, tmp_path):
+    def test_foreground_timeout_above_max_is_promoted_to_tracked_background(self, tmp_path, monkeypatch):
         """Real local backend, real registry: the command runs (once), the result is a background
         session with notify_on_complete and a note naming the requested and cap seconds."""
         import time
         from tools.terminal_tool import terminal_tool, FOREGROUND_MAX_TIMEOUT
 
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hh"))
         marker = tmp_path / "ran"
         with patch("tools.terminal_tool._get_env_config", return_value=_make_env_config(cwd=str(tmp_path))), \
              patch("tools.terminal_tool._start_cleanup_thread"), \
@@ -51,7 +49,7 @@ class TestForegroundTimeoutCap:
         deadline = time.time() + 10
         while not marker.exists() and time.time() < deadline:
             time.sleep(0.05)
-        assert marker.read_text().count("x") == 1  # ran exactly once, in the background
+        assert marker.read_text(encoding="utf-8-sig").count("x") == 1  # ran exactly once, in the background
 
     def test_zero_timeout_rejected(self):
         """timeout=0 must be rejected, not silently coerced to the default."""
@@ -150,7 +148,7 @@ class TestPromotionKeepsTheDetachmentGuard:
 
         with patch("tools.terminal_tool._get_env_config", return_value=_make_env_config()), \
              patch("tools.terminal_tool._start_cleanup_thread"):
-            result = json.loads(terminal_tool(command="sleep 5 &", timeout=9999))
+            result = json.loads(terminal_tool(command="sleep 5 & echo started", timeout=9999))
             result2 = json.loads(terminal_tool(command="nohup make test", timeout=9999))
         assert "'&' backgrounding" in result["error"]
         assert "nohup" in result2["error"]

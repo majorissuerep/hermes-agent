@@ -17,6 +17,7 @@ import os
 import shutil
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,9 @@ _CRASH_CLASSES = (
     (MemoryError, "memory_error"), (ImportError, "import_error"), (OSError, "os_error"),
     (RuntimeError, "runtime_error"),
 )
+#: Ceiling on ``flush_before_hard_exit``: a wedged flush costs its pending rows, never the exit.
+EXIT_FLUSH_TIMEOUT_S = 3.0
+_DRAIN_MARGIN_S = 0.1
 _STATE: dict[str, Any] = {}
 _STATE_LOCK = threading.Lock()
 
@@ -62,6 +66,43 @@ def stamp_exit(exit_kind: str, crash: str = "none") -> None:
         logger.debug("Process exit marker not stamped", exc_info=True)
 
 
+def flush_before_hard_exit(timeout_s: float = EXIT_FLUSH_TIMEOUT_S) -> bool:
+    """For a graceful stop about to ``os._exit``: run the shared-metrics exit flush its skipped atexit
+    hooks would have run (close each live runtime's sessions under its own profile, write queued rows,
+    and write every store's deferred rows, the root profile's host-level store included, each into
+    the store that deferred it).
+
+    Bounded by ``timeout_s`` on a daemon thread, because the Relay flush waits on every managed call
+    still in flight and a wedged one must not hold the exit. Never imports the runtime module:
+    collection off (or never started) means nothing to flush and nothing created. Never raises; True
+    when the flush finished in time."""
+    runtimes = sys.modules.get("hermes_cli.observability.relay_shared_metrics")
+    stores = sys.modules.get("hermes_cli.observability.shared_metrics")
+    if runtimes is None and stores is None:
+        return True
+    deadline = time.monotonic() + max(0.0, timeout_s)
+
+    def _flush() -> None:
+        if runtimes is not None:
+            runtimes.shutdown_runtimes()
+        if stores is not None:  # every store that deferred a write, root/Desktop ones included
+            stores.drain_deferring_stores(deadline - _DRAIN_MARGIN_S)  # done before the join gives up
+
+    try:
+        from agent.memory_provider import spawn_context_thread
+
+        worker = spawn_context_thread(_flush, name="hermes-shared-metrics-exit-flush")
+        worker.start()
+        worker.join(max(0.0, deadline - time.monotonic()))
+    except Exception:
+        logger.debug("Shared-metrics exit flush not started", exc_info=True)
+        return False
+    if worker.is_alive():
+        logger.warning("Shared-metrics exit flush still running after %.1fs; exiting without it", timeout_s)
+        return False
+    return True
+
+
 def _excepthook(previous: Any) -> Any:
     def hook(exc_type: type[BaseException], exc: BaseException, tb: Any) -> None:
         if not issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
@@ -90,6 +131,7 @@ def begin_process(kind: str) -> None:
     try:
         from hermes_constants import get_hermes_home
 
+        from .shared_metrics_desktop import ONBOARDING_LATCH_DIRNAME
         from .shared_metrics_setup import markers_dir as setup_markers_dir
         from .shared_metrics_update import _collection_on
 
@@ -99,12 +141,11 @@ def begin_process(kind: str) -> None:
         if not _collection_on():
             home = get_hermes_home()
             purge_pending_receipts(home)  # parked while on / left by the installer, never counted once off
-            # Opt-out also erases legacy Desktop markers; no retired producer is loaded.
-            for directory in (markers_dir(home), setup_markers_dir(home),
-                              home / "telemetry" / "shared_metrics" / "desktop_onboarding"):
+            latches = home / "telemetry" / "shared_metrics" / ONBOARDING_LATCH_DIRNAME  # an opt-out outside Desktop
+            for directory in (markers_dir(home), setup_markers_dir(home), latches):  # likewise pending exits/setups
                 shutil.rmtree(directory, ignore_errors=True)
             return
-        from hermes_platform.processes import get_process_start_time
+        from gateway.status import get_process_start_time
 
         home = get_hermes_home()
         directory = markers_dir(home)
@@ -129,18 +170,18 @@ def current_process_kind() -> str:
 
 
 def _claimer_alive(path: Path) -> bool:
-    from hermes_platform.processes import process_record_is_live
+    from gateway.status import runtime_status_pid_is_live
 
     try:
         claimer = int(path.name.rsplit(".", 2)[-2])
     except (IndexError, ValueError):
         return False
-    return process_record_is_live({"pid": claimer})
+    return runtime_status_pid_is_live({"pid": claimer})
 
 
 def _claim(path: Path) -> Path | None:
     """Rename a reportable marker so exactly one reporter owns it; None when not reportable."""
-    from hermes_platform.processes import process_record_is_live
+    from gateway.status import runtime_status_pid_is_live
 
     if path.name.endswith(_REPORTING):
         if _claimer_alive(path):
@@ -154,7 +195,7 @@ def _claim(path: Path) -> Path | None:
         return None
     if not isinstance(record, dict):
         return None
-    if record_path is None and record.get("state") == "running" and process_record_is_live(record):
+    if record_path is None and record.get("state") == "running" and runtime_status_pid_is_live(record):
         return None
     claimed = path.with_name(f"{path.name.split('.json')[0]}.json.{os.getpid()}{_REPORTING}")
     try:

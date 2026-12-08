@@ -11,6 +11,7 @@ interpreter before it publishes either command.
 
 from __future__ import annotations
 
+from contextlib import suppress
 import json
 import os
 import shlex
@@ -20,7 +21,7 @@ from pathlib import Path
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pm.environments import owning_home_root, store_root
+from pm.environments import owning_home_root, payload_command_dir, store_root
 
 # ``sys`` attribute a launcher sets before ``import hermes_bootstrap``: pin HERMES_HOME to the
 # install's default root once the launch-time repair ran (``hermes_bootstrap._pin_launcher_home``).
@@ -59,12 +60,11 @@ def runtime_command(repo_root: Path, args=(), *, module: str = "hermes_cli.main"
         settle = ("os.environ.get('HERMES_HOME') or os.environ.__setitem__('HERMES_HOME', "
                   "str(__import__('hermes_constants').get_default_hermes_root())); ")
     bootstrap = (
-        "import os, sys, runpy; import re, contextlib, hashlib, io, pathlib, shutil, subprocess; "
+        "import os, sys, runpy; "
         "os.environ.pop('PYTHONHOME', None); os.environ.pop('PYTHONPATH', None); "
         "os.environ.pop('VIRTUAL_ENV', None); "
         f"sys.path.insert(0, {_inline_string_literal(str(root))}); "
         + pin
-        + f"exec({_inline_string_literal(_closure_repair_script(root))}); _hermes_closure_repair(); "
         + "import hermes_bootstrap; "
         + settle
         + entry
@@ -93,10 +93,35 @@ def installation_command(repo_root: Path, args=(), *, module: str = "hermes_cli.
     the managed Python pin changes.
     """
     root = Path(repo_root)
+    prefix = [] if module == "hermes_cli.main" else ["--run-module", module]
+    if (sealed := sealed_service_launcher(root)) is not None:
+        return [str(sealed), *prefix, *args]
     if resolve_store_python(root) is None:
         return runtime_command(root, args, module=module, python=python, home=home)
-    prefix = [] if module == "hermes_cli.main" else ["--run-module", module]
     return [str(root / ".hermes" / "bin" / "hermes"), *prefix, *args]
+
+
+def sealed_service_launcher(repo_root: Path) -> Path | None:
+    """A macOS bundle's own signed ``bin/hermes``, which its services run; None for other installs.
+
+    Publishing a launcher into the app breaks its code signature, and the next app update deletes
+    it. The app's own launcher keeps its path across updates and caches bytecode outside the app.
+    The canonical name, never a channel's qualified alias: gateway identity checks match ``hermes``.
+    Only macOS: a Linux bundle is an AppImage that mounts at a new path on every launch.
+    """
+    root = Path(repo_root).resolve()
+    if sys.platform != "darwin" or not _is_bundled_payload(root):
+        return None
+    commands = payload_command_dir(root)
+    launcher = commands / "hermes" if commands is not None else None
+    return launcher if launcher is not None and launcher.is_file() else None
+
+
+def publishes_service_launcher(repo_root: Path) -> bool:
+    """Whether service definitions run a store launcher this install must publish first."""
+    return (sealed_service_launcher(repo_root) is None
+            and resolve_store_python(repo_root, publication=True) is not None)
+
 
 #: Launcher command names — keep in lockstep with scripts/install.ps1
 #: Publish-UserCommand and hermes_cli/_install_repair.py.
@@ -166,6 +191,39 @@ def _load_script_maker():
         return None
 
 
+def _store_script_maker(python_exe: Path):
+    """ScriptMaker from the pip that ships with the interpreter being bound.
+
+    A launch activates only the dependency environment, which carries no
+    distlib and drops the store's site-packages, so the update that repins
+    Python could only publish a .cmd and retire hermes.exe -- which Desktop's
+    backend sweep, shortcuts and terminal profiles name. python-build-standalone
+    ships pip (the installer mints the first hermes.exe through it), and its
+    vendored distlib is self-contained. It loads under a private name so the
+    store's pip never answers an ``import pip`` in this process."""
+    package = Path(python_exe).parent / "Lib" / "site-packages" / "pip" / "_vendor" / "distlib"
+    if not (package / "scripts.py").is_file():
+        return None
+    import hashlib
+    import importlib
+    import importlib.util
+
+    # One private package per store copy: a later repin's pip never reuses the first one's.
+    name = f"_hermes_store_distlib_{hashlib.sha256(str(package).encode()).hexdigest()[:12]}"
+    try:
+        if name not in sys.modules:
+            spec = importlib.util.spec_from_file_location(
+                name, package / "__init__.py", submodule_search_locations=[str(package)])
+            if spec is None or spec.loader is None:
+                return None
+            sys.modules[name] = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(sys.modules[name])
+        return importlib.import_module(f"{name}.scripts").ScriptMaker
+    except (ImportError, OSError, SyntaxError, AttributeError):  # a torn or foreign pip: mint a .cmd
+        sys.modules.pop(name, None)
+        return None
+
+
 def exe_is_venv_bound(exe: Path, venv_dir: Path | None) -> bool:
     """True when an existing launcher exe embeds the venv interpreter —
     i.e. it is a copied venv console-script trampoline from the pre-pm
@@ -177,11 +235,9 @@ def exe_is_venv_bound(exe: Path, venv_dir: Path | None) -> bool:
     needles = set()
     for interpreter in (
         venv_dir / "Scripts" / "hermes.exe",
-        venv_dir / "Scripts" / "hermes-acp.exe",
         venv_dir / "Scripts" / "python.exe",
         venv_dir / "bin" / "python3",
         venv_dir / "bin" / "hermes",
-        venv_dir / "bin" / "hermes-acp",
     ):
         for enc in ("utf-8", "utf-16-le"):
             try:
@@ -226,7 +282,7 @@ def mint_launcher(
     if not _is_windows():
         return _mint_shell_launcher(name, out_dir, python_exe, script)
 
-    script_maker_cls = _load_script_maker()
+    script_maker_cls = _load_script_maker() or _store_script_maker(python_exe)
     if script_maker_cls is not None:
         class _PathedScriptMaker(script_maker_cls):  # type: ignore[misc,valid-type]
             def _get_script_text(self, entry):
@@ -319,25 +375,16 @@ def _hermes_closure_repair():
     from pathlib import Path
     root = Path(__ROOT__)
     git = root / '.git'
-
-    def refuse(reason):
-        sys.stderr.write('hermes: interrupted-update recovery could not be verified (%s); '
-                         'the checkout was not started. Preserve the checkout and run the '
-                         'installer repair before trying again.\\n' % reason)
-        raise SystemExit(1)
-
     try:
         if git.is_file():
             text = git.read_text(encoding='utf-8-sig').strip()
             git = root / text[7:].strip() if text.startswith('gitdir:') else git
         fields = dict(line.partition('=')[::2] for line in (git / __MARKER__).read_text(encoding='utf-8-sig').splitlines())
-    except FileNotFoundError:
-        return
     except OSError:
-        refuse('unreadable source-update marker')
+        return
     pre = fields.get('pre', '').strip()
     if not re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', pre):
-        refuse('invalid source-update marker')
+        return
     closure = git / __CLOSURE_DIR__ / pre
     files = (*__CLOSURE__, __INIT__)
 
@@ -359,7 +406,7 @@ def _hermes_closure_repair():
             exe = next((os.path.join(d, n) for d in os.environ.get('PATH', '').split(os.pathsep) if os.path.isabs(d)
                         for n in names if os.path.isfile(os.path.join(d, n))), '')
         if not exe:
-            refuse('Git is unavailable')
+            return
 
         def git_out(*args):
             done = subprocess.run([exe, '--no-replace-objects', '-C', str(root), *args], capture_output=True, timeout=60,
@@ -387,26 +434,23 @@ def _hermes_closure_repair():
             shutil.rmtree(closure, ignore_errors=True)
             os.replace(staging, closure)
         except (OSError, KeyError, subprocess.SubprocessError):
-            refuse('recovery Git objects could not be verified')
+            pass
         finally:
             shutil.rmtree(staging, ignore_errors=True)
         if not verified():
-            refuse('recovery manifest does not match its files')
+            return
     for name in [n for n in sys.modules if n.split('.')[0] in ('hermes_cli', 'hermes_bootstrap', 'hermes_constants', 'pm')]:
         del sys.modules[name]
-    original_path = sys.path[:]
     tree = os.path.normcase(os.path.realpath(root))
     sys.path[:] = [str(closure)] + [p for p in sys.path if p and os.path.normcase(os.path.realpath(p)) != tree
                                     and not os.path.normcase(os.path.realpath(p)).startswith(tree + os.sep)]
     sys.dont_write_bytecode = True
     said = io.StringIO()
     restored = False
-    checked = False
     try:
         with contextlib.redirect_stderr(said):
             from hermes_cli import _early_recovery
             restored = _early_recovery.restore_interrupted_pull(root)
-            checked = True
     except Exception as exc:
         said.write('hermes: the checkout cannot start after an interrupted `hermes update`, and it was not '
                    'repaired: %s\\n' % (exc,))
@@ -414,36 +458,10 @@ def _hermes_closure_repair():
         sys.stderr.write('hermes: the checkout could not start after an interrupted `hermes update`; '
                          'repaired it with the recovery code saved before the update.\\n' + said.getvalue())
         _early_recovery.relaunch_after_restore()
-    if checked and not (git / __MARKER__).exists():
-        # Git completed the move before its updater died: recovery retired the
-        # marker without rewriting the tree. Bootstrap must still finish its tail.
-        for name in [n for n in sys.modules if n.split('.')[0] in ('hermes_cli', 'hermes_bootstrap', 'hermes_constants', 'pm')]:
-            del sys.modules[name]
-        sys.path[:] = original_path
-        return
     sys.stderr.write(said.getvalue() or 'hermes: the checkout cannot start after an interrupted `hermes update`; '
                      'launch again once the update that owns it finishes.\\n')
     raise SystemExit(1)
 """
-
-
-def _closure_repair_script(repo_root: Path) -> str:
-    """Self-contained verified repair shared by public and self-called native launchers."""
-    root = str(Path(repo_root).resolve())
-    from hermes_cli._early_recovery import (
-        INTERRUPTED_PULL_MARKER,
-        RECOVERY_CLOSURE,
-        RECOVERY_CLOSURE_DIR,
-        RECOVERY_CLOSURE_INIT,
-        RECOVERY_CLOSURE_MANIFEST,
-    )
-
-    return (_CLOSURE_REPAIR.replace("__MARKER__", repr(INTERRUPTED_PULL_MARKER))
-                      .replace("__CLOSURE_DIR__", repr(RECOVERY_CLOSURE_DIR))
-                      .replace("__MANIFEST__", repr(RECOVERY_CLOSURE_MANIFEST))
-                      .replace("__INIT__", repr(RECOVERY_CLOSURE_INIT))
-                      .replace("__CLOSURE__", repr(RECOVERY_CLOSURE))
-                      .replace("__ROOT__", repr(root)))  # last: a path is never re-substituted
 
 
 def _launcher_script(name: str, repo_root: Path, dependencies: Path | None) -> str:
@@ -458,7 +476,20 @@ def _launcher_script(name: str, repo_root: Path, dependencies: Path | None) -> s
     # ``hermes_bootstrap`` right after the repair (``_PIN_DEFAULT_HOME``), and here again for a
     # bootstrap that predates that hook.
     root = str(repo_root.resolve())
-    closure_repair = _closure_repair_script(repo_root)
+    from hermes_cli._early_recovery import (
+        INTERRUPTED_PULL_MARKER,
+        RECOVERY_CLOSURE,
+        RECOVERY_CLOSURE_DIR,
+        RECOVERY_CLOSURE_INIT,
+        RECOVERY_CLOSURE_MANIFEST,
+    )
+
+    closure_repair = (_CLOSURE_REPAIR.replace("__MARKER__", repr(INTERRUPTED_PULL_MARKER))
+                      .replace("__CLOSURE_DIR__", repr(RECOVERY_CLOSURE_DIR))
+                      .replace("__MANIFEST__", repr(RECOVERY_CLOSURE_MANIFEST))
+                      .replace("__INIT__", repr(RECOVERY_CLOSURE_INIT))
+                      .replace("__CLOSURE__", repr(RECOVERY_CLOSURE))
+                      .replace("__ROOT__", repr(root)))  # last: a path is never re-substituted
     return (
         # The repair's own stdlib, bound before the checkout root goes on sys.path: a stdlib-named
         # file in the tree must not run in its place ahead of the closure's verification. The first
@@ -469,9 +500,6 @@ def _launcher_script(name: str, repo_root: Path, dependencies: Path | None) -> s
         "os.environ.pop('PYTHONPATH', None)\n"
         f"sys.path.insert(0, {root!r})\n"
         + closure_repair +
-        # A missing module may resolve through another editable install without
-        # raising ImportError. Repair the selected checkout before any import.
-        "_hermes_closure_repair()\n"
         "if sys.argv[1:2] == ['--print-runtime-command']:\n"
         "    sys.dont_write_bytecode = True\n"
         "    from pathlib import Path\n"
@@ -540,20 +568,12 @@ def _owns_launcher(target: Path, root: Path) -> bool:
         return False
     paths = {str(root / p) for p in (
         "hermes", "run_agent.py", "venv/bin/python", "venv/bin/python3",
-        "venv/bin/hermes", ".venv/bin/python", ".venv/bin/python3", ".venv/bin/hermes",
-        ".hermes/bin/hermes", ".hermes/bin/hermes-acp",
+        "venv/bin/hermes",
+        ".hermes/bin/hermes",
     )}
     # Current store launchers pass this Python bootstrap as one shell argument.
     bootstrap = f"sys.path.insert(0, {str(root)!r})"
-    if paths.intersection(tokens) or any(bootstrap in token for token in tokens):
-        return True
-    # The historical updater wrote ACP as a sibling-hermes forwarder. Adopt
-    # it only when that sibling demonstrably belongs to this installation.
-    if target.name == "hermes-acp":
-        sibling = target.with_name("hermes")
-        return (tokens == ["exec", str(sibling), "acp", "$@"]
-                and _owns_launcher(sibling, root))
-    return False
+    return bool(paths.intersection(tokens)) or any(bootstrap in token for token in tokens)
 
 
 def _publish_conveniences(root: Path, out_dir: Path, names, *, create: bool = True) -> dict[Path, bool]:
@@ -562,9 +582,6 @@ def _publish_conveniences(root: Path, out_dir: Path, names, *, create: bool = Tr
         out_dir.mkdir(parents=True, exist_ok=True)
     elif not out_dir.is_dir():
         return {}
-    retired = out_dir / "hermes-acp"
-    if (retired.exists() or retired.is_symlink()) and _owns_launcher(retired, root):
-        retired.unlink()
     published = {}
     for name in names:
         target = out_dir / name
@@ -587,15 +604,50 @@ def stage_launcher(name: str, repo_root: Path, out_dir: Path) -> Path | None:
     store_python = resolve_store_python(repo_root, publication=True)
     if store_python is not None:
         path = mint_launcher(name, repo_root, out_dir, store_python, None)
-        if path is not None and path.suffix == ".cmd":
+        if path is None:
+            return None
+        # Any publication collects copies retired by an earlier one, whatever
+        # launcher form it writes now (distlib may be back since).
+        _collect_retired(Path(out_dir) / f"{name}.exe")
+        if path.suffix == ".cmd":
             # cmd.exe prefers .exe. An older launcher must not shadow the
             # newly published command when distlib is unavailable.
-            try:
-                (Path(out_dir) / f"{name}.exe").unlink(missing_ok=True)
-            except OSError:
+            if not _retire_exe(Path(out_dir) / f"{name}.exe"):
                 return None
         return path
     return None
+
+
+def _collect_retired(exe: Path) -> None:
+    """Delete aside copies of ``exe`` whose process has since exited: ours
+    (``.<pid>.deleteme``) and distlib's own (``.deleteme``)."""
+    for leftover in exe.parent.glob(f"{exe.name}*.deleteme"):
+        with suppress(OSError):
+            leftover.unlink()
+
+
+def _retire_exe(exe: Path) -> bool:
+    """Remove ``exe``; a running one is renamed aside instead.
+
+    Windows refuses to delete a mapped image but allows renaming it, and the
+    launcher a Python repin has to retire is usually the one running
+    ``hermes update`` (or the launch retrying its owed launcher step), so a
+    plain unlink left every repinned update owing launchers -- and the install
+    stamp -- forever. The aside copy goes on the next publication once its
+    process has exited."""
+    try:
+        exe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        pass
+    aside = exe.with_name(f"{exe.name}.{os.getpid()}.deleteme")
+    try:
+        os.replace(exe, aside)
+    except OSError:
+        return False
+    with suppress(OSError):
+        aside.unlink()
+    return True
 
 
 def _first_token(line: str) -> Path | None:
@@ -678,6 +730,71 @@ def _launcher_python(target: Path) -> Path | None:
         return None
 
 
+def _launcher_checkout(target: Path) -> Path | None:
+    """Checkout an existing Windows launcher starts, else None.
+
+    Reads the script ``_launcher_script`` wrote: the ``__main__.py`` of the
+    distlib executable, or the base64 payload of the ``.cmd`` fallback. Its
+    first ``sys.path.insert`` names the checkout.
+    """
+    import ast
+    import base64
+    import re
+    from zipfile import BadZipFile, ZipFile
+
+    try:
+        if Path(target).suffix.lower() == ".exe":
+            with ZipFile(target) as archive:
+                script = archive.read("__main__.py").decode("utf-8")
+        else:
+            encoded = re.search(r"exec\(base64\.b64decode\('([A-Za-z0-9+/=]+)'\)\)",
+                                Path(target).read_text(encoding="utf-8-sig"))
+            if encoded is None:
+                return None
+            script = base64.b64decode(encoded[1], validate=True).decode("utf-8")
+        inserted = re.search(r"""^sys\.path\.insert\(0, ('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")\)\r?$""",
+                             script, re.MULTILINE)
+        return Path(ast.literal_eval(inserted[1])) if inserted else None
+    except (OSError, BadZipFile, KeyError, ValueError, SyntaxError):
+        # binascii.Error and UnicodeDecodeError are ValueErrors.
+        return None
+
+
+def _launcher_of_another_checkout(directory: Path, root: Path) -> Path | None:
+    """A working command in *directory* that starts a checkout other than *root*, else None.
+
+    Only the file Windows runs counts: PATHEXT resolves ``.exe`` before
+    ``.cmd``. A launcher whose checkout or interpreter is gone does not count,
+    and neither does one this module cannot read.
+    """
+    for name in WINDOWS_BIN_LAUNCHERS:
+        try:
+            runs = next((target for target in (directory / f"{name}.exe", directory / f"{name}.cmd")
+                         if target.is_file()), None)
+            if runs is None:
+                continue
+            checkout, python = _launcher_checkout(runs), _launcher_python(runs)
+            if (checkout is not None and python is not None and checkout != root
+                    and checkout.is_dir() and python.is_file()):
+                return runs
+        except OSError:
+            continue
+    return None
+
+
+def _is_home_checkout(root: Path, store: Path) -> bool:
+    """Is *root* the checkout the default data root was installed with?
+
+    That checkout sits at ``<home>/<checkout>`` and runs ``<home>/tools``. The
+    layout alone is not proof: a root that only borrows the checkout can match
+    it through HERMES_RUNTIME_DIR=<home>/tools, so the home must also own it.
+    """
+    from hermes_constants import get_default_hermes_root
+    home = get_default_hermes_root().resolve()
+    return (root.parent == home and store.resolve() == (home / "tools").resolve()
+            and owning_home_root(root) is None)
+
+
 def _kept_shared_launcher(name: str, local: Path, store: Path, own: Path | None) -> Path | None:
     """Existing checkout launcher already bound outside this root's store.
 
@@ -735,15 +852,9 @@ def ensure_install_launchers(repo_root: Path, out_dir: Path) -> list[str]:
     local.mkdir(parents=True, exist_ok=True)
     store = store_root(root)
     own = resolve_store_python(root)
-    from hermes_constants import get_default_hermes_root
-    home = get_default_hermes_root().resolve()
-    # The data root this checkout was installed into (<home>/hermes-agent with
-    # <home>/tools) always republishes, which also heals an install that an
-    # earlier foreign launch already rebound. The layout alone is not proof: a
-    # root that only borrows the checkout can match it through
-    # HERMES_RUNTIME_DIR=<home>/tools, so it must also own the checkout.
-    owner = (root.parent == home and store.resolve() == (home / "tools").resolve()
-             and owning_home_root(root) is None)
+    # The checkout this data root was installed with always republishes, which
+    # also heals an install that an earlier foreign launch already rebound.
+    owner = _is_home_checkout(root, store)
     written = []
     for name in WINDOWS_BIN_LAUNCHERS:
         # ponytail: one guard here covers every caller (launch, sync, repair,
@@ -771,7 +882,8 @@ def expose_cli(project_root: Path | None = None, *, create: bool = True) -> dict
 
     macOS CLI-first launches link the bundle's signed shims directly; Electron
     need not have run. Source installs converge on the store launcher owner.
-    Shell rc/PATH registration remains installer-owned.
+    POSIX shell rc registration remains installer-owned. On Windows the User
+    PATH entry is repaired only for the home new consoles use (owns_user_path).
 
     Before dependency sync succeeds, create=False maintains only commands we
     already own, without loading application config or enabling new exposure.
@@ -824,6 +936,96 @@ def expose_cli(project_root: Path | None = None, *, create: bool = True) -> dict
         return {"ok": True, "written": written}
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
+
+
+_TOKEN_DUPLICATE = 0x0002
+_TOKEN_QUERY = 0x0008
+
+
+def _new_console_environment() -> dict[str, str] | None:
+    """The environment Windows gives a new process of this user, or None.
+
+    CreateEnvironmentBlock builds it from the user's stored variables
+    (HKCU\\Environment, the profile folders, the system variables) and ignores
+    this process's environment. A sandbox that overrides HERMES_HOME or
+    LOCALAPPDATA for its own processes does not change the result. Names are
+    upper-cased because Windows compares them case-insensitively.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    userenv = ctypes.WinDLL("userenv", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    userenv.CreateEnvironmentBlock.argtypes = [ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.BOOL]
+    userenv.DestroyEnvironmentBlock.argtypes = [ctypes.c_void_p]
+
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), _TOKEN_QUERY | _TOKEN_DUPLICATE,
+                                     ctypes.byref(token)):
+        return None
+    block = ctypes.c_void_p()
+    try:
+        if not userenv.CreateEnvironmentBlock(ctypes.byref(block), token, False):
+            return None
+        return _read_environment_block(block.value)
+    finally:
+        if block.value:
+            userenv.DestroyEnvironmentBlock(block)
+        kernel32.CloseHandle(token)
+
+
+def _read_environment_block(address: int) -> dict[str, str]:
+    """Parse a Windows environment block: NUL-terminated UTF-16 ``NAME=value`` entries, then an empty one.
+
+    The cursor advances by UTF-16 code units, not Python characters: a value
+    holding a character outside the Basic Multilingual Plane (an emoji) takes
+    two units and one character.
+    """
+    import ctypes
+
+    environ: dict[str, str] = {}
+    cursor = address
+    while entry := ctypes.wstring_at(cursor):
+        name, _, value = entry.partition("=")
+        if name:  # "=C:=C:\..." entries carry per-drive directories, not variables
+            environ[name.upper()] = value
+        cursor += len(entry.encode("utf-16-le", "surrogatepass")) + ctypes.sizeof(ctypes.c_wchar)
+    return environ
+
+
+def new_console_hermes_root() -> Path | None:
+    """The Hermes root that a newly opened console resolves, or None when Windows cannot say."""
+    from hermes_constants import hermes_root_for_environment
+
+    environ = _new_console_environment()
+    return None if environ is None else hermes_root_for_environment(environ)
+
+
+def owns_user_path(root: Path) -> bool:
+    """May ``root`` put its commands on the User PATH?
+
+    Every console the user opens reads the User PATH, so only the root that
+    new consoles resolve may register there. A custom root qualifies only when
+    HERMES_HOME is stored as a user variable. A process whose own HERMES_HOME,
+    LOCALAPPDATA or USERPROFILE override selects a different root (a review
+    sandbox, a test home, a suffixed data directory) gets False. So does any
+    root when Windows cannot report the console environment.
+    """
+    console_root = new_console_hermes_root()
+    if console_root is not None and (
+        os.path.normcase(os.path.realpath(root)) == os.path.normcase(os.path.realpath(console_root))
+    ):
+        return True
+    import logging
+
+    logging.getLogger(__name__).info(
+        "User PATH left unchanged: new consoles use %s, not %s",
+        console_root or "an unknown Hermes home", root)
+    return False
 
 
 def _merge_user_path(existing: str, entry: str) -> str | None:
@@ -880,7 +1082,12 @@ def _expose_windows_user_bin(root: Path, *, create: bool) -> dict:
     Stage the user-facing commands into ``$HERMES_HOME\\bin`` and register that
     directory in the User PATH -- the same two things scripts/install.ps1 does --
     so an update converges a machine installed under the older venv\\Scripts
-    convention instead of leaving it there forever.
+    convention instead of leaving it there forever. The registration happens
+    only when new consoles resolve this home (``owns_user_path``).
+
+    Commands there that start another checkout which still exists stay in
+    place unless *root* is the home's own checkout: a review tree or worktree
+    started against the home leaves the installed ``hermes`` alone.
     """
     from hermes_constants import get_default_hermes_root
 
@@ -890,12 +1097,18 @@ def _expose_windows_user_bin(root: Path, *, create: bool) -> dict:
             # Bootstrap: repair only commands we already own, enable nothing new.
             published = _publish_conveniences(root, directory, WINDOWS_BIN_LAUNCHERS, create=False)
             return {"ok": True, "written": [path.name for path, changed in published.items() if changed]}
+        if not _is_home_checkout(root, store_root(root)) and (
+                other := _launcher_of_another_checkout(directory, root)) is not None:
+            return {"ok": True, "skipped": f"{other} starts another checkout"}
         directory.mkdir(parents=True, exist_ok=True)
         written = ensure_install_launchers(root, directory)
         if len(written) != len(WINDOWS_BIN_LAUNCHERS):
             return {"ok": False, "error": "source launcher publication failed"}
-        return {"ok": True, "path": _register_windows_user_path(directory),
-                "written": [Path(path).name for path in written]}
+        names = [Path(path).name for path in written]
+        if not owns_user_path(directory.parent):
+            # New consoles resolve another home; its launchers stay in its own bin.
+            return {"ok": True, "skipped": "User PATH belongs to the home new consoles use", "written": names}
+        return {"ok": True, "path": _register_windows_user_path(directory), "written": names}
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
 

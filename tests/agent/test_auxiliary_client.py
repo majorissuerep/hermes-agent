@@ -21,11 +21,6 @@ from agent.auxiliary_client import (
     async_call_llm,
     _build_call_kwargs,
     _resolve_codex_credential_and_base,
-    _is_payment_error,
-    _is_rate_limit_error,
-    _is_model_not_found_error,
-    _is_model_incompatible_error,
-    _is_statusless_structured_provider_error,
     _refresh_nous_recommended_model,
     _normalize_aux_provider,
     _try_payment_fallback,
@@ -91,7 +86,10 @@ class TestResolveTaskProviderModel:
         "provider",
         [
             "anthropic",
+            "minimax-oauth",
+            "nous",
             "openai-codex",
+            "qwen-oauth",
             "xai-oauth",
         ],
     )
@@ -440,10 +438,8 @@ class TestBuildCallKwargsMaxTokens:
 
 
 class TestNousTagsScoping:
-    def test_tags_injected_when_provider_is_nous(self, monkeypatch):
+    def test_tags_injected_when_provider_is_nous(self):
         import agent.auxiliary_client as aux
-
-        monkeypatch.setattr(aux, "auxiliary_is_nous", False)
 
         kwargs = aux._build_call_kwargs(
             provider="nous",
@@ -453,21 +449,33 @@ class TestNousTagsScoping:
 
         assert kwargs["extra_body"]["tags"] == aux._nous_portal_tags()
 
-    def test_tags_not_injected_for_gemini_when_main_is_nous(self, monkeypatch):
+    def test_tags_not_injected_for_non_nous_provider_when_main_is_nous(self):
         import agent.auxiliary_client as aux
 
-        monkeypatch.setattr(aux, "auxiliary_is_nous", True)
-
-        kwargs = aux._build_call_kwargs(
-            provider="gemini",
-            model="gemini-2.5-flash",
-            messages=[{"role": "user", "content": "hi"}],
-        )
+        with aux.scoped_runtime_main({
+            "provider": "nous", "model": "Hermes-4",
+            "base_url": "https://inference-api.nousresearch.com/v1", "api_key": "nous-key",
+        }):
+            kwargs = aux._build_call_kwargs(
+                provider="gemini",
+                model="gemini-2.5-flash",
+                messages=[{"role": "user", "content": "hi"}],
+            )
 
         assert "extra_body" not in kwargs
 
 
 class TestNormalizeAuxProvider:
+    def test_main_provider_opencode_resolves_an_aux_client(self, monkeypatch):
+        """``model.provider: opencode`` (the alias the main path accepts) must resolve an aux client
+        exactly like ``opencode-zen`` does, instead of ``(None, None)`` (#115006)."""
+        monkeypatch.setenv("OPENCODE_ZEN_API_KEY", "sk-test-not-real")
+        alias_client, alias_model = resolve_provider_client("opencode", model="glm-5.3", task="approval")
+        canon_client, canon_model = resolve_provider_client("opencode-zen", model="glm-5.3", task="approval")
+        assert canon_client is not None
+        assert alias_client is not None
+        assert str(alias_client.base_url) == str(canon_client.base_url)
+        assert alias_model == canon_model
 
     def test_covers_every_alias_the_main_path_resolves(self):
         """Every alias hermes_cli.auth resolves also resolves in aux — drift becomes a red test (#115006)."""
@@ -656,7 +664,7 @@ class TestAnthropicOAuthFlag:
             def has_credentials(self):
                 return True
 
-            def select(self):
+            def select(self, model=None):
                 return _Entry()
 
         with (
@@ -758,7 +766,7 @@ class TestBuildCodexClient:
             def peek(self):
                 return self.entry
 
-            def select(self):
+            def select(self, model=None):
                 return self.entry
 
         pool = _Pool()
@@ -1121,7 +1129,7 @@ class TestGetTextAuxiliaryClient:
             def has_credentials(self):
                 return True
 
-            def select(self):
+            def select(self, model=None):
                 return _Entry()
 
         with (
@@ -1343,118 +1351,6 @@ class TestAuxiliaryPoolAwareness:
 # ── Payment / credit exhaustion fallback ─────────────────────────────────
 
 
-class TestIsPaymentError:
-    """_is_payment_error detects 402 and credit-related errors."""
-
-    def test_402_status_code(self):
-        exc = Exception("Payment Required")
-        exc.status_code = 402
-        assert _is_payment_error(exc) is True
-
-
-
-
-    @pytest.mark.parametrize("spelling", ["RESOURCE_EXHAUSTED", "ResourceExhausted", "resource-exhausted"])
-    @pytest.mark.parametrize("status", [None, 429])
-    def test_resource_exhausted_separator_variants_are_payment(self, spelling, status):
-        """NIM / gRPC wrappers serialize the quota signal without the space; the fallback gate
-        must read every spelling like the literal ``resource exhausted`` (#85649)."""
-        exc = Exception(f"{spelling}: Worker local total request limit reached (32/32)")
-        if status is not None:
-            exc.status_code = status
-        assert _is_payment_error(exc) is True
-
-    def test_403_subscription_required_is_payment(self):
-        exc = Exception(
-            "this model requires a subscription, upgrade for access: "
-            "https://ollama.com/upgrade"
-        )
-        exc.status_code = 403
-        assert _is_payment_error(exc) is True
-
-
-    def test_404_generic_not_found_is_not_payment(self):
-        exc = Exception("Not Found")
-        exc.status_code = 404
-        assert _is_payment_error(exc) is False
-
-
-
-
-
-    # ── Daily / monthly quota exhaustion (#26803) ────────────────────────────
-
-
-class TestIsModelNotFoundError:
-    """_is_model_not_found_error detects stale/invalid model 404s, distinct
-    from payment errors."""
-
-    def test_nous_openrouter_catalog_404(self):
-        """The exact incident error: a Portal-recommended model dropped from
-        the Nous → OpenRouter catalog."""
-        exc = Exception(
-            "Model 'gpt-5.4-mini' not found. The requested model does not "
-            "exist in our configuration or OpenRouter catalog."
-        )
-        exc.status_code = 404
-        assert _is_model_not_found_error(exc) is True
-
-
-
-
-    def test_billing_404_is_not_model_not_found(self):
-        """Free-tier / credit 404s belong to _is_payment_error, not here —
-        the two predicates must not overlap."""
-        exc = Exception(
-            "Model 'gpt-5' is not available on the free tier. Upgrade."
-        )
-        exc.status_code = 404
-        assert _is_model_not_found_error(exc) is False
-        assert _is_payment_error(exc) is True
-
-    def test_out_of_funds_404_is_not_model_not_found(self):
-        exc = Exception(
-            "Your API key is blocked or out of funds. model_not_found"
-        )
-        exc.status_code = 404
-        # billing keyword wins — payment owns it
-        assert _is_model_not_found_error(exc) is False
-
-
-class TestIsModelIncompatibleError:
-    """_is_model_incompatible_error detects 400s where the route cannot run
-    the model at all (capability mismatch), distinct from not-found and
-    payment errors."""
-
-    def test_codex_chatgpt_account_model_gating(self):
-        """The exact incident: an openai-codex/ChatGPT-account fallback asked
-        to compress a glm-5.2 conversation."""
-        exc = Exception(
-            "Error code: 400 - {'detail': \"The 'glm-5.2' model is not "
-            "supported when using Codex with a ChatGPT account.\"}"
-        )
-        exc.status_code = 400
-        assert _is_model_incompatible_error(exc) is True
-
-
-
-    def test_not_found_is_not_incompatible(self):
-        """A model-does-not-exist 400 belongs to _is_model_not_found_error —
-        the two predicates must not overlap."""
-        exc = Exception("openrouter/foo/bar is not a valid model ID")
-        exc.status_code = 400
-        assert _is_model_incompatible_error(exc) is False
-        assert _is_model_not_found_error(exc) is True
-
-    def test_payment_400_is_not_incompatible(self):
-        """A billing 400 that also contains capability-ish phrasing must be
-        rejected here — billing keywords win so the payment path owns it and
-        the two buckets don't overlap."""
-        exc = Exception("insufficient credits: model is not supported on free tier")
-        exc.status_code = 400
-        assert _is_model_incompatible_error(exc) is False
-
-
 class TestRefreshNousRecommendedModel:
     """_refresh_nous_recommended_model picks a fresh model after a stale 404."""
 
@@ -1479,30 +1375,6 @@ class TestRefreshNousRecommendedModel:
         out = _refresh_nous_recommended_model(
             vision=False, stale_model=_NOUS_MODEL)
         assert out is None
-
-
-class TestIsRateLimitError:
-    """_is_rate_limit_error detects 429 rate-limit errors warranting fallback."""
-
-    def test_429_with_rate_limit_message(self):
-        exc = Exception("Rate limit exceeded, try again in 2 seconds")
-        exc.status_code = 429
-        assert _is_rate_limit_error(exc) is True
-
-
-
-
-
-
-
-
-    def test_openai_ratelimiterror_classname(self):
-        """OpenAI SDK RateLimitError may omit .status_code — detect by class name."""
-        class RateLimitError(Exception):
-            pass
-        exc = RateLimitError("rate limit exceeded")
-        # No status_code set, but class name matches
-        assert _is_rate_limit_error(exc) is True
 
 
 class TestTryPaymentFallback:
@@ -1579,20 +1451,6 @@ class TestCallLlmPaymentFallback:
                     model="m", messages=[{"role": "user", "content": "hi"}], stream=True):
                 pass
         return caught.value
-
-    def test_statusless_structured_error_detection(self):
-        """A status-less SDK stream error with a non-empty structured body counts (#101538)."""
-        assert _is_statusless_structured_provider_error(
-            self._sdk_stream_error({"type": "server_error", "code": "overloaded", "message": "busy"}))
-        assert _is_statusless_structured_provider_error(self._sdk_stream_error("service unavailable"))
-        assert not _is_statusless_structured_provider_error(self._sdk_stream_error({"metadata": {}}))
-        assert not _is_statusless_structured_provider_error(Exception("stream_error: mid_stream_failure"))
-
-        class _StatusCoded(Exception):
-            status_code = 503
-            body = {"type": "server_error"}
-
-        assert not _is_statusless_structured_provider_error(_StatusCoded("unavailable"))
 
     def test_statusless_structured_error_after_param_strip_triggers_configured_fallback(self):
         """An in-stream error event on an explicit relay reaches the fallback chain, also when it
@@ -1694,8 +1552,8 @@ class TestStaleFallbackCandidateSkip:
     """
 
     def _timeout_err(self):
-        # Class name carries "Timeout" — matches _is_connection_error's
-        # type-name detection, like the real Codex stream-deadline error.
+        # Class name carries "Timeout": the classifier's type-name timeout
+        # detection, like the real Codex stream-deadline error.
         class _AuxStreamTimeoutError(Exception):
             pass
         return _AuxStreamTimeoutError(
@@ -2167,7 +2025,7 @@ def test_resolve_api_key_provider_skips_unconfigured_copilot(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# _is_connection_error coverage
+# transient transport retry coverage
 # ---------------------------------------------------------------------------
 
 
@@ -2178,8 +2036,8 @@ class TestTransientTransportRetry:
     Salvaged from PR #16587 (@ARegalado1). The original fixed only the
     context-compression caller; this lives in call_llm so every auxiliary
     task (compression, memory flush, title-gen, session-search, vision)
-    gets the same same-target retry, and the gate reuses the canonical
-    _is_connection_error detector.
+    gets the same same-target retry, and the gate reads the shared
+    classifier's transport verdict.
     """
 
     def _patches(self, client):
@@ -2442,40 +2300,6 @@ class TestAuxClientNoSdkRetries:
         assert captured.get("max_retries") == 0
 
 
-class TestIsTimeoutError:
-    """_is_timeout_error distinguishes a full-budget timeout from a fast
-    connection drop."""
-
-    def test_timed_out_string(self):
-        from agent.auxiliary_client import _is_timeout_error
-        assert _is_timeout_error(Exception("Request timed out.")) is True
-
-    def test_timeout_typename(self):
-        from agent.auxiliary_client import _is_timeout_error
-
-        class ReadTimeout(Exception):
-            pass
-
-        assert _is_timeout_error(ReadTimeout("slow")) is True
-
-
-class TestIsConnectionError:
-    """Tests for _is_connection_error detection."""
-
-    def test_connection_refused(self):
-        from agent.auxiliary_client import _is_connection_error
-        err = Exception("Connection refused")
-        assert _is_connection_error(err) is True
-
-
-
-    def test_normal_api_error_not_connection(self):
-        from agent.auxiliary_client import _is_connection_error
-        err = Exception("Bad Request: invalid model")
-        err.status_code = 400
-        assert _is_connection_error(err) is False
-
-
 class TestKimiTemperatureOmitted:
     """Kimi/Moonshot models should have temperature OMITTED from API kwargs.
 
@@ -2539,6 +2363,22 @@ class TestKimiTemperatureOmitted:
 
 
 class TestAuxiliaryTaskExtraBody:
+    def test_task_reasoning_disable_uses_deepseek_thinking_wire(self, monkeypatch):
+        """Task-level ``none`` must reach an always-toggle profile as its native disable shape."""
+        import agent.auxiliary_client as aux
+
+        monkeypatch.setattr(aux, "_get_auxiliary_task_config", lambda _task: {"reasoning_effort": "none"})
+
+        kwargs = aux._build_call_kwargs(
+            provider="deepseek",
+            model="deepseek-v4-flash",
+            messages=[{"role": "user", "content": "hello"}],
+            extra_body=aux._get_task_extra_body("compression"),
+            task="compression",
+        )
+
+        assert kwargs["extra_body"]["thinking"] == {"type": "disabled"}
+        assert "reasoning" not in kwargs["extra_body"]
 
     def test_explicit_deepseek_thinking_disable_beats_profile_default(self):
         """An explicit vendor control is authoritative when no normalized config is present."""
@@ -2649,9 +2489,9 @@ class TestAuxiliaryTaskExtraBody:
         seen = {}
         real = aux._project_provider_profile
 
-        def spy(provider, provider_norm, model, effective_base, reasoning_config):
+        def spy(provider, provider_norm, model, effective_base, reasoning_config, *rest):
             seen["config"] = reasoning_config
-            return real(provider, provider_norm, model, effective_base, reasoning_config)
+            return real(provider, provider_norm, model, effective_base, reasoning_config, *rest)
 
         monkeypatch.setattr(aux, "_project_provider_profile", spy)
         kwargs = aux._build_call_kwargs(
@@ -3058,7 +2898,8 @@ class TestAuxiliaryPoolRotationRetry:
             )
 
         assert resp.choices[0].message.content == "rotated-sync"
-        assert stale_client.chat.completions.create.call_count == 2
+        # A bare "usage limit reached" 429 is a spent plan window (billing): no same-key backoff retry.
+        assert stale_client.chat.completions.create.call_count == 1
         assert fresh_client.chat.completions.create.call_count == 1
         assert len(pool.rotate_calls) == 1
         assert pool.rotate_calls[0]["status_code"] == 429
@@ -3134,51 +2975,51 @@ class TestAnthropicAuxiliaryReasoningTranslation:
         assert "_reasoning_config" not in openai_wire_kwargs
 
     def test_anthropic_messages_profile_keeps_reasoning_reachable(self):
-        # anthropic: OpenAI-shaped URL, anthropic_messages api_mode, and a profile
+        # commandcode-anthropic: OpenAI-shaped URL, anthropic_messages api_mode, and a profile
         # class that overrides build_api_kwargs_extras (so the generic extra_body.reasoning
         # fallback the adapter used to read is suppressed). The adapter must still be told.
         import model_tools
         import providers
 
-        assert providers.get_provider_profile("anthropic") is not None
+        assert providers.get_provider_profile("commandcode-anthropic") is not None
         rc = {"enabled": False}
         kwargs = _build_call_kwargs(
-            "anthropic", "claude-haiku-4-5-20251001", [{"role": "user", "content": "hi"}],
-            reasoning_config=rc, base_url="https://custom.example.test/v1",
+            "commandcode-anthropic", "claude-haiku-4-5-20251001", [{"role": "user", "content": "hi"}],
+            reasoning_config=rc, base_url="https://api.commandcode.ai/provider/v1",
         )
         assert kwargs["_reasoning_config"] == rc
         chat_kwargs = _build_call_kwargs(
-            "custom", "Qwen/Qwen3.7-Max", [{"role": "user", "content": "hi"}],
-            reasoning_config=rc, base_url="https://custom.example.test/v1",
+            "commandcode", "Qwen/Qwen3.7-Max", [{"role": "user", "content": "hi"}],
+            reasoning_config=rc, base_url="https://api.commandcode.ai/provider/v1",
         )
         assert "_reasoning_config" not in chat_kwargs
 
     def test_anthropic_messages_profile_resolves_to_messages_adapter(self, monkeypatch):
-        # Bare ``provider: anthropic`` (no api_mode) must wrap the client on the
+        # Bare ``provider: commandcode-anthropic`` (no api_mode) must wrap the client on the
         # profile's declared wire, or the ``_reasoning_config`` kwarg above would reach a plain
         # OpenAI client and TypeError.
         import model_tools
         from agent.auxiliary_client import AnthropicAuxiliaryClient, resolve_provider_client
 
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-" + "x" * 20)
-        client, _ = resolve_provider_client("anthropic", model="claude-haiku-4-5-20251001")
+        monkeypatch.setenv("COMMANDCODE_API_KEY", "sk-test-" + "x" * 20)
+        client, _ = resolve_provider_client("commandcode-anthropic", model="claude-haiku-4-5-20251001")
         assert isinstance(client, AnthropicAuxiliaryClient)
 
 
 class TestAuxiliaryProviderProfileReasoning:
     """Auxiliary calls must reuse provider-profile reasoning wire shapes."""
 
-    def test_custom_reasoning_uses_top_level_effort(self):
+    def test_kimi_reasoning_uses_top_level_effort(self):
         kwargs = _build_call_kwargs(
-            "custom",
-            "acceptance-model",
+            "kimi-coding",
+            "kimi-k2-turbo-preview",
             [{"role": "user", "content": "hi"}],
             reasoning_config={"enabled": True, "effort": "medium"},
             base_url="https://api.moonshot.ai/v1",
         )
 
-        # Custom OpenAI-compatible routes retain the requested effort.
-        assert kwargs["reasoning_effort"] == "medium"
+        # K3 maps medium → high (ref: K3 model docs)
+        assert kwargs["reasoning_effort"] == "high"
         assert "reasoning" not in kwargs.get("extra_body", {})
         assert "thinking" not in kwargs.get("extra_body", {})
 
@@ -3200,19 +3041,19 @@ class TestAuxiliaryProviderProfileReasoning:
         with patch(
             "agent.auxiliary_client._resolve_task_provider_model",
             return_value=(
-                "custom",
-                "acceptance-model",
+                "kimi-coding",
+                "kimi-k2-turbo-preview",
                 "https://api.moonshot.ai/v1",
                 "test-key",
                 None,
             ),
         ), patch(
             "agent.auxiliary_client._get_cached_client",
-            return_value=(client, "acceptance-model"),
+            return_value=(client, "kimi-k2-turbo-preview"),
         ):
             result = await async_call_llm(
-                provider="custom",
-                model="acceptance-model",
+                provider="kimi-coding",
+                model="kimi-k2-turbo-preview",
                 messages=[{"role": "user", "content": "hi"}],
                 reasoning_config={"enabled": True, "effort": "high"},
             )
@@ -3565,50 +3406,39 @@ class TestCodexAdapterGithubResponsesMessageIdDrop:
             {"role": "user", "content": "continue"},
         ]
 
-    def test_drops_message_id_for_github_copilot_host(self):
-        adapter, captured = self._build_adapter(base_url="https://api.githubcopilot.com")
-        adapter.create(messages=self._replay_messages())
-        message_item = next(
-            item for item in captured["input"] if item.get("type") == "message"
-        )
+    def test_drops_message_id_for_connection_scoped_id_host(self):
+        from providers.base import ProviderProfile
+        acme = ProviderProfile(name="acme-replay", hostnames=("api.acme-replay.test",), responses_replay_item_ids=False)
+        adapter, captured = self._build_adapter(base_url="https://api.acme-replay.test")
+        with patch("providers.profile_for_host", side_effect=lambda url, **_kw: acme if "acme-replay" in str(url) else None):
+            adapter.create(messages=self._replay_messages())
+        message_item = next(item for item in captured["input"] if item.get("type") == "message")
         assert "id" not in message_item
         assert message_item["phase"] == "final_answer"
         assert message_item["status"] == "in_progress"
-        assert message_item["content"] == [{"type": "output_text", "text": "pong", "annotations": []}]
+        assert message_item["content"] == [{"type": "output_text", "text": "pong"}]
 
     def test_keeps_message_id_for_codex_backend_host(self):
-        adapter, captured = self._build_adapter(
-            base_url="https://chatgpt.com/backend-api/codex"
-        )
+        adapter, captured = self._build_adapter(base_url="https://chatgpt.com/backend-api/codex")
         adapter.create(messages=self._replay_messages())
-        message_item = next(
-            item for item in captured["input"] if item.get("type") == "message"
-        )
+        message_item = next(item for item in captured["input"] if item.get("type") == "message")
         assert message_item["id"] == "msg_short_but_connection_scoped"
 
 
-class TestVisionAutoSkipsKimiCoding:
-    """_resolve_auto_route vision branch skips providers that have no vision on
-    their main endpoint (e.g. Kimi Coding Plan /coding) and falls through
-    to the aggregator chain instead of handing back a client that will 404
-    on every request (#17076).
-    """
+class TestVisionAutoSkipsKimiCodingCn:
+    """kimi-coding-cn stays on _PROVIDERS_WITHOUT_VISION: vision auto falls through to the aggregators."""
 
-    def test_kimi_coding_skipped_falls_through_to_openrouter(self, monkeypatch):
-        """kimi-coding as main + vision auto → OpenRouter (not kimi)."""
+    def test_kimi_coding_cn_skipped_falls_through_to_openrouter(self, monkeypatch):
         fake_or_client = MagicMock(name="openrouter_client")
 
         monkeypatch.setattr(
-            "agent.auxiliary_client._read_main_provider", lambda: "kimi-coding",
+            "agent.auxiliary_client._read_main_provider", lambda: "kimi-coding-cn",
         )
         monkeypatch.setattr(
-            "agent.auxiliary_client._read_main_model", lambda: "kimi-code",
+            "agent.auxiliary_client._read_main_model", lambda: "k3",
         )
-        # Guard: if the skip doesn't fire, _resolve_strict_vision_backend
-        # and resolve_provider_client both would try kimi-coding — detect
-        # either via the main-provider call and fail loud.
         rpc_mock = MagicMock(side_effect=AssertionError(
-            "resolve_provider_client should NOT be called for kimi-coding "
+            "resolve_provider_client should NOT be called for kimi-coding-cn "
             "on the vision auto path"))
         monkeypatch.setattr(
             "agent.auxiliary_client.resolve_provider_client", rpc_mock,
@@ -3621,7 +3451,7 @@ class TestVisionAutoSkipsKimiCoding:
                 return None, None
             raise AssertionError(
                 f"strict vision backend should not be called for {provider!r} "
-                "when main provider is kimi-coding"
+                "when main provider is kimi-coding-cn"
             )
         monkeypatch.setattr(
             "agent.auxiliary_client._resolve_strict_vision_backend",
@@ -4242,6 +4072,44 @@ class TestBuildCallKwargsToolDedup:
         assert len(result_tools) == 3  # lcm_grep, lcm_describe, lcm_expand
 
 
+class TestNvidiaBillingHeaders:
+    """NVIDIA NIM billing-origin headers are scoped to NVIDIA cloud."""
+
+    def test_resolve_provider_client_cloud_adds_billing_origin_header(self, monkeypatch):
+        monkeypatch.setenv("NVIDIA_API_KEY", "nvidia-key")
+        monkeypatch.delenv("NVIDIA_BASE_URL", raising=False)
+        mock_openai = MagicMock()
+        mock_openai.return_value = MagicMock(name="nvidia-client")
+
+        with patch("agent.auxiliary_client.OpenAI", mock_openai):
+            client, model = resolve_provider_client(
+                provider="nvidia",
+                model="nvidia/test-model",
+            )
+
+        assert client is not None
+        assert model == "nvidia/test-model"
+        call_kwargs = mock_openai.call_args[1]
+        headers = call_kwargs["default_headers"]
+        assert headers["X-BILLING-INVOKE-ORIGIN"] == "HermesAgent"
+
+    def test_resolve_provider_client_local_nim_skips_billing_origin_header(self, monkeypatch):
+        monkeypatch.setenv("NVIDIA_API_KEY", "nvidia-key")
+        monkeypatch.setenv("NVIDIA_BASE_URL", "http://localhost:8000/v1")
+        mock_openai = MagicMock()
+        mock_openai.return_value = MagicMock(name="nvidia-local-client")
+
+        with patch("agent.auxiliary_client.OpenAI", mock_openai):
+            client, model = resolve_provider_client(
+                provider="nvidia",
+                model="nvidia/test-model",
+            )
+
+        assert client is not None
+        assert model == "nvidia/test-model"
+        call_kwargs = mock_openai.call_args[1]
+        headers = call_kwargs.get("default_headers", {})
+        assert "X-BILLING-INVOKE-ORIGIN" not in headers
 
 
 class TestOpenRouterExplicitApiKey:
@@ -4341,6 +4209,19 @@ class TestAuxUnhealthyCache:
         _reset_aux_unhealthy_cache()
 
 
+    def test_ttl_expiry_evicts(self):
+        from agent.auxiliary_client import (
+            _mark_provider_unhealthy,
+            _is_provider_unhealthy,
+            _aux_unhealthy_until,
+        )
+        _mark_provider_unhealthy("openrouter", ttl=0.01)
+        assert _is_provider_unhealthy("openrouter") is True
+        import time
+        time.sleep(0.02)
+        # Lazy eviction: first lookup after expiry returns False AND removes the entry.
+        assert _is_provider_unhealthy("openrouter") is False
+        assert "openrouter" not in _aux_unhealthy_until
 
 
 
@@ -4426,7 +4307,7 @@ class TestAuxUnhealthyCache:
         from agent.auxiliary_client import call_llm, _is_provider_unhealthy
 
         hosted_url = "https://hosted.example/v1"
-        local_url = "http://127.0.0.1:1/v1"
+        local_url = "http://127.0.0.1:8080/v1"
         payment_error = Exception("Payment Required: weekly usage limit")
         payment_error.status_code = 402
 
@@ -4471,7 +4352,7 @@ class TestAuxUnhealthyCache:
         )
 
         hosted_url = "https://hosted.example/v1"
-        local_url = "http://127.0.0.1:1/v1"
+        local_url = "http://127.0.0.1:8080/v1"
         hosted_client = MagicMock(base_url=hosted_url)
         hosted_client.chat.completions.create.side_effect = _AuxAuth401("expired hosted key")
 
@@ -4753,8 +4634,8 @@ class TestCustomEndpointApiKeyInheritance:
 
 
     def test_runtime_override_key_is_used(self, monkeypatch):
-        """When _RUNTIME_MAIN_API_KEY is set (by set_runtime_main), it takes
-        precedence over config.yaml for the custom endpoint key."""
+        """A key bound by set_runtime_main takes precedence over config.yaml
+        for the custom endpoint key."""
         import agent.auxiliary_client as ac
 
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -4765,8 +4646,7 @@ class TestCustomEndpointApiKeyInheritance:
             captured.update(kwargs)
             return MagicMock()
 
-        with patch.object(ac, "_RUNTIME_MAIN_API_KEY", "sk-runtime-key"), \
-             patch.object(ac, "_RUNTIME_MAIN_BASE_URL", "https://gw.example.com/v1"), \
+        with ac.scoped_runtime_main({"base_url": "https://gw.example.com/v1", "api_key": "sk-runtime-key"}), \
              patch("hermes_cli.config.load_config", return_value={"model": {}}), patch("hermes_cli.config.load_config_readonly", return_value={"model": {}}), \
              patch.object(ac, "_create_openai_client", side_effect=_capture_create):
             _client, _model = resolve_provider_client(
@@ -4814,8 +4694,8 @@ class TestCustomEndpointApiKeyInheritance:
         ("https://gw.example.com:443/v2", None, True),
         ("http://gw.example.com/v1", None, False),
         ("https://gw.example.com:8443/v1", None, False),
-        ("http://127.0.0.1:1/v1", "", False),
-        ("http://127.0.0.1:1/v1", lambda: "sk-live-cmd-key", False),
+        ("http://127.0.0.1:8080/v1", "", False),
+        ("http://127.0.0.1:8080/v1", lambda: "sk-live-cmd-key", False),
     ], ids=["same-origin", "http-downgrade", "other-port", "live-keyless", "live-key_cmd"])
     def test_main_key_goes_only_to_its_own_origin(self, tmp_path, monkeypatch, aux_base_url, live_key, inherits):
         """Same hostname is not the same endpoint: a different scheme or port must not receive
@@ -4837,7 +4717,7 @@ class TestCustomEndpointApiKeyInheritance:
         }))
         monkeypatch.setenv("HERMES_HOME", str(home))
         token = (None if live_key is None else
-                 set_runtime_main("custom", "local-model", base_url="http://127.0.0.1:1/v1", api_key=live_key))
+                 set_runtime_main("custom", "local-model", base_url="http://127.0.0.1:8080/v1", api_key=live_key))
         try:
             client, model = get_text_auxiliary_client("compression")
         finally:
@@ -5151,6 +5031,7 @@ class TestAsynchronousFallbackCachePlans:
             effective_timeout=30.0,
             effective_extra_body={},
             reasoning_config=None,
+            classify_as="anthropic",
         )
 
         wire_tools = client.chat.completions.create.call_args.kwargs["tools"]

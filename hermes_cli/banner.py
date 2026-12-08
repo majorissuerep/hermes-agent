@@ -8,10 +8,12 @@ import sys
 import threading
 from pathlib import Path
 from hermes_cli import source_check
+from hermes_cli.distribution import RELEASES_URL
 # Historical updater import (tests/compat/old_updater_surface.json). In-tree callers use the owner.
 from hermes_cli.source_check import _github_compare_behind
 from hermes_constants import get_hermes_home
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from hermes_cli._startup_fast import project_root_str
 
 # rich and prompt_toolkit are imported lazily: this module sits on the TUI gateway's critical
 # startup path purely for the lightweight update-check helpers, and eager rich/prompt_toolkit
@@ -128,8 +130,8 @@ def get_available_skills() -> dict[str, list[str]]:
     ``prefetch_banner_data()`` pays it off-thread. A failed scan yields ``{}`` and is not cached.
     """
     def _scan():
-        from tools.skills_tool import _find_all_skills
-        return _find_all_skills()  # already filtered
+        from tools.skills_tool import find_all_skills
+        return find_all_skills()  # already filtered
 
     def _compute():
         all_skills = _quiet(_scan)
@@ -149,7 +151,7 @@ def _resolve_repo_dir() -> Optional[Path]:
     Prefers the running code's location: ``$HERMES_HOME/hermes-agent/`` may be a stale copy
     carried over by ``--clone-all``.
     """
-    repo_dir = Path(__file__).parent.parent.resolve()
+    repo_dir = Path(project_root_str())
     if not (repo_dir / ".git").exists():
         repo_dir = get_hermes_home() / "hermes-agent"
     return repo_dir if (repo_dir / ".git").exists() else None
@@ -187,13 +189,13 @@ def _compute_git_banner_state(repo_dir: Optional[Path] = None) -> Optional[dict]
     return {"upstream": upstream, "local": local, "ahead": max(ahead, 0)}
 
 
-_RELEASE_URL_BASE = "https://github.com/majorissuerep/hermes-agent/releases/tag"
+_RELEASE_URL_BASE = f"{RELEASES_URL}/tag"
 
 
 def get_latest_release_tag(repo_dir: Optional[Path] = None) -> Optional[tuple]:
     """Return ``(tag, release_url)`` for the latest local git tag, or None (a miss is cached too).
 
-    Release URL always points at the majorissuerep/hermes-agent fork.
+    Release URL always points at the fork's GitHub mirror (hermes_cli.distribution).
     """
     def _compute():
         rd = repo_dir or _resolve_repo_dir()
@@ -224,10 +226,15 @@ def format_banner_version_label() -> str:
         return label
 
     base = f"Hermes Agent v{get_version_info().derived_version} ({RELEASE_DATE})"
-    from hermes_cli.config import load_config
-    from hermes_cli.update_channel import resolve_update_channel
+    from hermes_cli.config_backend import ConfigBackendUnavailable, user_config_ignored
+    from hermes_cli.update_channel import read_channel_config, resolve_update_channel
 
-    channel = resolve_update_channel(_quiet(load_config), get_project_root())
+    if user_config_ignored():
+        return base  # this run reads no config.yaml (and refuses `hermes update`): no track to name
+    try:
+        channel = resolve_update_channel(read_channel_config(), get_project_root())
+    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- display only: no label beats a false one (the outage is a SystemExit)
+        return base
     if channel != "main":
         head = source_check._git_stdout(["rev-parse", "HEAD"], cwd=get_project_root())
         return f"{base} · {channel}" + (f" · local {head[:12]}" if head else "")
@@ -260,8 +267,8 @@ def _skip_background_prefetch() -> bool:
     import, and any test that patches the process-wide ``subprocess`` singleton
     (``patch("subprocess.run")`` / ``patch("subprocess.Popen")``) can record
     that stray spawn in place of the call it meant to pin.  Importing
-    ``tui_runtime.server`` starts this prefetch, which is what flaked
-    tests/tui_runtime/test_bot_relay_methods.py.
+    ``tui_gateway.server`` starts this prefetch, which is what flaked
+    tests/tui_gateway/test_bot_relay_methods.py.
     Nothing under pytest needs a live update check; tests that exercise the
     prefetch itself monkeypatch this predicate to False.
 
@@ -472,7 +479,7 @@ def compute_toolset_availability(enabled_toolsets: list[str] | None = None) -> d
 
     Split out so the result can be snapshotted and replayed without importing ``model_tools``.
     """
-    from model_tools import check_tool_availability, TOOLSET_REQUIREMENTS
+    from tools.schemas import check_tool_availability, TOOLSET_REQUIREMENTS
     enabled_toolsets = enabled_toolsets or []
     _, unavailable_toolsets = check_tool_availability(quiet=True)
     # The availability check walks the GLOBAL registry, so it includes toolsets outside this
@@ -580,7 +587,7 @@ def _mcp_configured() -> bool:
 
 
 def _probe_mcp_status() -> list:
-    from tools.mcp_tool_discovery import get_mcp_status
+    from tools.mcp.manager import get_mcp_status
     return get_mcp_status()
 
 
@@ -597,13 +604,15 @@ def _active_profile_name() -> Optional[str]:
 
 
 def _banner_left_lines(model: str, cwd: str, session_id, context_length, provider, *, accent: str, dim: str,
-                       context_pinned: bool = False) -> list:
+                       context_pinned: bool = False, context_marker: str = "") -> list:
     """Model / cwd / session lines under the hero art. ``context_pinned`` marks a
-    ``model.context_length`` pin so the user can tell it apart from provider metadata (#66168)."""
+    ``model.context_length`` pin so the user can tell it apart from provider metadata (#66168);
+    ``context_marker`` (``"pinned"`` / ``"fallback"``, agent.context_pin) also marks a defaulted window."""
     def _dim_sep(label: str) -> str:
         return f" [dim {dim}]·[/] [dim {dim}]{label}[/]"
     lines = []
-    pin = " (pinned)" if context_pinned else ""
+    marker = context_marker or ("pinned" if context_pinned else "")
+    pin = f" ({marker})" if marker else ""
     ctx_str = _dim_sep(f"{_format_context_length(context_length)} context{pin}") if context_length else ""
     nous_str = _dim_sep("Nous Research")
     if (provider or "").strip().lower() == "moa":
@@ -674,7 +683,7 @@ def build_welcome_banner(
     console: "Console", model: str, cwd: str, tools: list[dict] | None = None, enabled_toolsets: list[str] | None = None,
     session_id: str | None = None, get_toolset_for_tool=None, context_length: int | None = None, provider: str | None = None,
     availability: dict[str, Any] | None = None, skills_by_category: dict[str, list[str]] | None = None,
-    context_pinned: bool = False,
+    context_pinned: bool = False, context_marker: str = "",
 ):
     """Build and print a welcome banner with caduceus on left and info on right.
 
@@ -685,7 +694,7 @@ def build_welcome_banner(
     from rich.panel import Panel
     from rich.table import Table
     if get_toolset_for_tool is None:
-        from model_tools import get_toolset_for_tool
+        from tools.schemas import get_toolset_for_tool
     tools = tools or []
     enabled_toolsets = enabled_toolsets or []
     if availability is None:
@@ -699,7 +708,7 @@ def build_welcome_banner(
     _bskin = _quiet(_active_skin)
     left_lines = ["", getattr(_bskin, "banner_hero", None) or HERMES_CADUCEUS, ""]
     left_lines += _banner_left_lines(model, cwd, session_id, context_length, provider, accent=accent, dim=dim,
-                                     context_pinned=context_pinned)
+                                     context_pinned=context_pinned, context_marker=context_marker)
     right_lines = _banner_tool_lines(
         tools, availability.get("unavailable_toolsets", []), get_toolset_for_tool,
         lazy_tools=set(availability.get("lazy_tools", [])), disabled_tools=set(availability.get("disabled_tools", [])),

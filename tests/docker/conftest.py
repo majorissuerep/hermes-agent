@@ -5,12 +5,12 @@ and exercise it via ``docker run``. They skip when Docker is unavailable
 (e.g. on developer laptops without a daemon).
 
 Override the image with ``HERMES_TEST_IMAGE`` env var to point at a pre-built
-image (faster local iteration); otherwise the ``built_image`` fixture builds
-the repo's Dockerfile once per session.
+image (faster local iteration); otherwise the ``product_image`` fixture builds
+the repo's Dockerfile once per session. ``built_image`` runs on a thin layer of
+it that never fetches catalog plugins at boot.
 
 """
 from __future__ import annotations
-
 
 import os
 import shutil
@@ -20,40 +20,8 @@ from collections.abc import Iterator
 
 import pytest
 
-
-OWNER_KEY_PROGRAM = '''
-import os, pwd, secrets, subprocess, sys
-from pathlib import Path
-owner = pwd.getpwnam("hermes")
-initial_uid, initial_gid = os.geteuid(), os.getegid()
-if initial_uid == 0:
-    os.setegid(owner.pw_gid)
-    os.seteuid(owner.pw_uid)
-from hermes_security import migrate, vault
-home = Path(os.environ["HERMES_HOME"])
-password = secrets.token_urlsafe(24)
-assert migrate.migrate_home(home, password).ok
-vault.unlock(home, password)
-del password
-if initial_uid == 0:
-    os.seteuid(initial_uid)
-    os.setegid(initial_gid)
-from hermes_security.handoff import prepare_child_key
-fd, additions = prepare_child_key()
-try:
-    result = subprocess.run(["/opt/hermes/bin/hermes", *sys.argv[1:]],
-                            env={**os.environ, **additions}, pass_fds=(fd,),
-                            capture_output=True, text=True, timeout=30, check=False)
-finally:
-    os.close(fd)
-    vault.lock_now(home)
-print(result.stdout, end="")
-print(result.stderr, file=sys.stderr, end="")
-raise SystemExit(result.returncode)
-'''
-
-
 IMAGE_TAG = os.environ.get("HERMES_TEST_IMAGE", "hermes-agent-harness:latest")
+HERMETIC_IMAGE_TAG = "hermes-agent-harness-hermetic:latest"
 
 
 def _docker_available() -> bool:
@@ -84,11 +52,11 @@ def pytest_collection_modifyitems(config, items):
 
 
 @pytest.fixture(scope="session")
-def built_image() -> str:
-    """Build the image once per test session.
+def product_image() -> str:
+    """The image as shipped, built once per test session.
 
     Override with ``HERMES_TEST_IMAGE`` env var to point at a pre-built
-    image (faster local iteration).
+    image (faster local iteration). Most tests want :func:`built_image`.
     """
     if os.environ.get("HERMES_TEST_IMAGE"):
         return IMAGE_TAG
@@ -106,6 +74,28 @@ def built_image() -> str:
     return IMAGE_TAG
 
 
+@pytest.fixture(scope="session")
+def built_image(product_image: str) -> str:
+    """:func:`product_image` with unattended plugin fetches turned off.
+
+    Default catalog plugins come from the LIVE catalog, so a container that
+    fetched them at boot would tie every test here to whatever was published
+    last: stage2's foreground default-plugin install (~50 s once Weixin and
+    QQ Bot went default) pushed cont-init past the 30 s readiness window.
+    """
+    # ``docker commit`` of a never-started container, not ``docker build``: CI's buildx builder cannot
+    # see an image that exists only in the local daemon, so a FROM on it would try to pull.
+    holder = f"hermes-hermetic-layer-{os.getpid()}"
+    subprocess.run(["docker", "create", "--name", holder, product_image],
+                   check=True, capture_output=True, timeout=60)
+    try:
+        subprocess.run(["docker", "commit", "--change", "ENV HERMES_DISABLE_LAZY_INSTALLS=1",
+                        holder, HERMETIC_IMAGE_TAG], check=True, capture_output=True, timeout=120)
+    finally:
+        subprocess.run(["docker", "rm", "-f", "-v", holder], capture_output=True, timeout=30, check=False)
+    return HERMETIC_IMAGE_TAG
+
+
 @pytest.fixture
 def container_name(request) -> Iterator[str]:
     """Generate a unique container name and ensure cleanup on test exit."""
@@ -113,7 +103,7 @@ def container_name(request) -> Iterator[str]:
     name = f"hermes-test-{safe}"
     yield name
     subprocess.run(
-        ["docker", "rm", "-f", name],
+        ["docker", "rm", "-f", "-v", name],
         capture_output=True, timeout=10,
         check=False,
     )
@@ -179,14 +169,28 @@ def wait_for_container_ready(
     deadline_s: float = 30.0,
     interval_s: float = 0.25,
 ) -> None:
-    """Wait for this boot's actual terminal bootstrap, not a removed service log."""
-    started = subprocess.run(["docker", "inspect", "--format", "{{.State.StartedAt}}", container],
-                             capture_output=True, text=True, timeout=5, check=True).stdout.strip()
+    """Poll until the container has finished s6 cont-init (stage2 + reconcile).
+
+    The readiness signal is ``profile=default`` appearing in
+    ``/opt/data/logs/container-boot.log``, which the 02-reconcile-profiles
+    cont-init script writes on every boot. That log entry fires AFTER
+    stage2-hook.sh completes, so by the time it appears the full
+    cont-init chain (UID remap, chown, config seeding, skills sync,
+    browser discovery, config migration) has run.
+
+    Raises ``TimeoutError`` if the container never becomes ready — much
+    better than a fixed ``time.sleep()`` that either wastes time on fast
+    machines or flakes on slow ones.
+    """
     end = time.monotonic() + deadline_s
     while time.monotonic() < end:
-        r = subprocess.run(["docker", "logs", "--since", started, container],
-                           capture_output=True, text=True, timeout=5, check=False)
-        if r.returncode == 0 and "Setup complete; starting terminal command" in r.stdout:
+        r = docker_exec(
+            container,
+            "sh", "-c",
+            "cat /opt/data/logs/container-boot.log 2>/dev/null",
+            timeout=5,
+        )
+        if r.returncode == 0 and "profile=default" in r.stdout:
             return
         time.sleep(interval_s)
     raise TimeoutError(
@@ -224,7 +228,20 @@ def start_container(
 
 
 def restart_container(container: str, timeout: int = 60) -> None:
-    """Restart and wait for the new StartedAt-bounded bootstrap output."""
+    """Restart a container and wait for cont-init to finish.
+
+    Equivalent to ``docker restart <container>`` followed by
+    :func:`wait_for_container_ready`.
+
+    The readiness signal (``profile=default`` in
+    ``/opt/data/logs/container-boot.log``) is append-only and persists
+    across restarts, so we truncate it BEFORE restarting — otherwise
+    ``wait_for_container_ready`` would match the stale line from the
+    previous boot and return before cont-init runs on the new boot.
+    """
+    docker_exec(container, "sh", "-c",
+                "truncate -s 0 /opt/data/logs/container-boot.log 2>/dev/null || true",
+                user="root", timeout=5)
     subprocess.run(
         ["docker", "restart", container],
         check=True, capture_output=True, timeout=timeout,
@@ -244,16 +261,29 @@ def poll_container(
     ``deadline_s`` elapses.
 
     Returns ``(success, last_stdout)``. Useful for waiting on a process
-    to appear, a port to open, a file to contain a string, etc.
+    to appear, a port to open, a file to contain a string, etc. Raises
+    ``AssertionError`` when no attempt completed (every ``docker exec``
+    stalled): that is no verdict, so a negative ``assert not ok`` must not pass.
     """
     end = time.monotonic() + deadline_s
     last = ""
-    while time.monotonic() < end:
-        r = docker_exec_sh(container, probe, user=user, timeout=10)
+    completed = False
+    while (remaining := end - time.monotonic()) > 0:
+        try:
+            r = docker_exec_sh(container, probe, user=user, timeout=min(10.0, remaining))
+        except subprocess.TimeoutExpired as exc:
+            # A stalled ``docker exec`` (busy daemon on a loaded runner) is one failed attempt,
+            # not the verdict: keep polling until the deadline. Keep the last real stdout if any.
+            if not completed:
+                last = f"docker exec stalled: {exc}"
+            continue
+        completed = True
         last = r.stdout
         if r.returncode == 0:
             return True, last
-        time.sleep(interval_s)
+        time.sleep(min(interval_s, max(0.0, end - time.monotonic())))
+    if not completed:
+        raise AssertionError(f"No probe of {container} completed within {deadline_s}s; {last}")
     return False, last
 
 
@@ -268,7 +298,8 @@ def wait_for_path(
     """Poll ``test -<kind> <path>`` inside the container until success or timeout.
 
     ``kind`` is the ``test`` flag: ``'f'`` for file, ``'d'`` for directory,
-    ``'e'`` for existence. Returns ``True`` on success, ``False`` on timeout.
+    ``'e'`` for existence. Returns ``True`` on success, ``False`` on timeout;
+    raises ``AssertionError`` if no probe completed.
     """
     return poll_container(
         container, f"test -{kind} {path}",

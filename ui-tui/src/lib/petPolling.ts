@@ -1,6 +1,9 @@
-import type { LocalAgentClient } from '../localAgentClient.js'
+import type { GatewayClient } from '../gatewayClient.js'
 
 import { asRpcResult } from './rpc.js'
+import { detectTerminalGraphics } from './terminalGraphics.js'
+
+const TERMINAL = detectTerminalGraphics()
 
 export interface PetMetaResult {
   enabled?: boolean
@@ -14,7 +17,7 @@ interface PetUpdate<TCells> {
   meta: PetMetaResult
 }
 
-type PetGateway = Pick<LocalAgentClient, 'request'>
+type PetGateway = Pick<GatewayClient, 'request'>
 
 /**
  * Suppress overlapping cosmetic polls so a slow gateway can never accumulate
@@ -64,7 +67,9 @@ export async function requestPetUpdate<TCells>(
       return { cells: null, meta }
     }
 
-    const cells = asRpcResult(await gateway.request('pet.cells', { graphics, state })) as TCells | null
+    const cells = asRpcResult(
+      await gateway.request('pet.cells', { graphics, state, terminal: TERMINAL })
+    ) as TCells | null
 
     return { cells, meta }
   } catch {

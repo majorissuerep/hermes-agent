@@ -228,15 +228,15 @@ class TestPluginEngineDefault:
 
 
 # ---------------------------------------------------------------------------
-# Gateway noise filter: the warning is FAILURE-CLASS and must survive
+# Gateway noise filter: the warning survives DMs and raw surfaces
 # ---------------------------------------------------------------------------
 
 class TestWarningSurvivesNoiseFilter:
     """The blocked-overflow warning is a deliberate carve-out from
-    routine-compression silence (#16775 class). The gateway noise regex
-    (#69550 just widened it) must NOT swallow it, or the fix is dead on
-    every chat platform. Executes the REAL compiled regex — never eyeball
-    a regex (noise-regex salvage rule).
+    routine-compression silence (#16775 class). The general gateway noise
+    regex must not swallow it: destination-aware suppression for multi-user
+    chats is handled separately by ``_prepare_gateway_status_message``.
+    Executes the REAL compiled regex — never eyeball a regex.
     """
 
     def _emitted_warning(self, reason: str) -> str:
@@ -246,4 +246,23 @@ class TestWarningSurvivesNoiseFilter:
 
         return CONTEXT_OVERFLOW_BLOCKED_WARNING_TEMPLATE.format(
             tokens=85_000, threshold=72_000, reason=reason
+        )
+
+    def test_cooldown_warning_not_matched_by_noise_regex(self):
+        from gateway.run import _TELEGRAM_NOISY_STATUS_RE
+
+        assert not _TELEGRAM_NOISY_STATUS_RE.search(
+            self._emitted_warning("cooldown:30")
+        )
+
+
+    def test_warning_delivered_in_chat_platform_dm(self):
+        """End-to-end through the fail-closed gateway status preparer: a DM keeps it (#101003)."""
+        from gateway.config import Platform
+        from gateway.run import _prepare_gateway_status_message
+
+        message = self._emitted_warning("cooldown:30")
+        assert (
+            _prepare_gateway_status_message(Platform.TELEGRAM, "warn", message, "dm")
+            == message
         )

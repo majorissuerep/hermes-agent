@@ -14,8 +14,6 @@ import filecmp
 import importlib.util
 import shutil
 import subprocess
-import json
-import sys
 import tempfile
 from pathlib import Path
 
@@ -28,28 +26,6 @@ prompt_surface = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(prompt_surface)
 
 
-def test_inspection_child_keeps_interpreter_without_triggering_install(tmp_path, monkeypatch):
-    child = tmp_path / "inspection.py"
-    child.write_text(
-        "import json, os, sys\nfrom pathlib import Path\n"
-        "out = Path(sys.argv[2]); out.mkdir()\n"
-        "(out / 'facts.json').write_text(json.dumps({'python': sys.executable, "
-        "'home': os.environ['HERMES_HOME'], "
-        "'lazy': os.environ.get('HERMES_DISABLE_LAZY_INSTALLS'), "
-        "'override': os.environ.get('HERMES_PYTHON')}))\n"
-    )
-    monkeypatch.setattr(prompt_surface, "__file__", str(child))
-    monkeypatch.setenv("HERMES_PYTHON", "/untrusted/caller/python")
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "operator-home"))
-    out = tmp_path / "render"
-    assert prompt_surface.render(out) == 0
-    facts = json.loads((out / "facts.json").read_text())
-    assert facts["python"] == sys.executable
-    assert facts["lazy"] == "1"
-    assert facts["override"] is None
-    assert facts["home"] != str(tmp_path / "operator-home")
-
-
 def _tree_differences(left: Path, right: Path) -> list[str]:
     cmp = filecmp.dircmp(left, right)
     out = [f"only in committed: {n}" for n in cmp.left_only] + [f"not committed: {n}" for n in cmp.right_only]
@@ -60,12 +36,7 @@ def _tree_differences(left: Path, right: Path) -> list[str]:
     return out
 
 
-@pytest.mark.parametrize("ancestor_repo", [False, True])
-def test_committed_prompt_surface_is_current(tmp_path, monkeypatch, ancestor_repo):
-    if ancestor_repo:
-        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-        (tmp_path / "unrelated.py").write_text("# Another job's workspace, not our fixture.\n")
-        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+def test_committed_prompt_surface_is_current(tmp_path):
     rendered = tmp_path / "prompt_surface"
     assert prompt_surface.render(rendered) == 0
     differences = _tree_differences(prompt_surface.SNAPSHOT, rendered)
@@ -74,14 +45,49 @@ def test_committed_prompt_surface_is_current(tmp_path, monkeypatch, ancestor_rep
         "change (merging it needs a hermes-agent-core approval):\n"
         "    scripts/run-in-hermes-env python scripts/ci/prompt_surface.py render\n"
         + "\n".join(differences[:20])
-        + "\n" + prompt_surface.summarize(prompt_surface.SNAPSHOT, rendered)[:12000]
     )
+
+
+def test_render_ignores_workspaces_above_the_throwaway_home(tmp_path, monkeypatch):
+    outer = tmp_path / "project"
+    temp = outer / "tmp"
+    temp.mkdir(parents=True)
+    (outer / "pyproject.toml").write_text('[project]\nname = "outer"\n', encoding="utf-8")
+    (outer / ".git").mkdir()
+    (outer / "outer.py").write_text("", encoding="utf-8")
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+
+    rendered = tmp_path / "snapshot"
+    assert prompt_surface.render(rendered) == 0
+    assert _tree_differences(prompt_surface.SNAPSHOT, rendered) == []
+
+
+# Not "posix" yet: the macOS lane would run it, and the render dies at the sys.platform pin there.
+@pytest.mark.platforms("linux")
+def test_render_is_unchanged_under_a_symlinked_temp_dir(tmp_path, monkeypatch):
+    """macOS temp dirs sit behind a symlink (/tmp, /var/folders); the unresolved path must not reach the snapshot."""
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "link"))
+
+    rendered = tmp_path / "snapshot"
+    assert prompt_surface.render(rendered) == 0
+    assert _tree_differences(prompt_surface.SNAPSHOT, rendered) == []
+
+
+def test_snapshot_is_checked_out_with_the_lf_that_render_writes():
+    """render() writes LF on every host and the check above compares bytes, so a Windows clone with
+    core.autocrlf=true must not check the committed snapshot out as CRLF."""
+    files = "\n".join(p.relative_to(REPO).as_posix() for p in prompt_surface.SNAPSHOT.rglob("*") if p.is_file())
+    attrs = subprocess.run(["git", "check-attr", "--stdin", "eol"], cwd=REPO, input=files,
+                           capture_output=True, text=True, check=True).stdout.splitlines()
+    assert attrs and [line for line in attrs if not line.endswith(": eol: lf")] == []
 
 
 def test_summary_names_the_surface_and_tool_that_changed(tmp_path):
     base = prompt_surface.SNAPSHOT
     head = tmp_path / "head"
-    shutil.copytree(base, head, copy_function=shutil.copyfile)
+    shutil.copytree(base, head)
     prompt = head / "prompts" / "cli.claude.txt"
     text = prompt.read_text(encoding="utf-8-sig")
     prompt.write_text(text.replace("# Finishing the job", "# Finish every job"), encoding="utf-8")
@@ -94,14 +100,3 @@ def test_summary_names_the_surface_and_tool_that_changed(tmp_path):
     assert "| cli.claude |" in summary and "+# Finish every job" in summary
     assert "`write_file`: description +" in summary
     assert prompt_surface.summarize(base, base) == ""
-
-
-def test_host_description_is_not_a_prompt_source_change(tmp_path):
-    import platform
-
-    from agent.prompt_builder import WSL_ENVIRONMENT_HINT
-
-    native = f"Host: {platform.system()} ({platform.release()})\nUser home directory: {tmp_path}"
-    wsl = f"Host: WSL (Windows Subsystem for Linux)\nUser home directory: {tmp_path}\n\n{WSL_ENVIRONMENT_HINT}"
-
-    assert prompt_surface._scrub(native, tmp_path) == prompt_surface._scrub(wsl, tmp_path)

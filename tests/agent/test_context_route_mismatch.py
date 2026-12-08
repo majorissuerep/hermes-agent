@@ -28,7 +28,7 @@ class TestContextRouteMismatchNamedCustomProvider:
                 None,
                 "http://127.0.0.1:8080/v1",
                 "custom-local-agentw",
-                "openai-api",
+                "openrouter",
             )
             is True
         )
@@ -49,8 +49,8 @@ class TestContextRouteMismatchNamedCustomProvider:
             _context_route_mismatch(
                 None,
                 "http://127.0.0.1:8080/v1",
-                "openai-api",
-                "openai-api",
+                "openrouter",
+                "openrouter",
             )
             is True
         )

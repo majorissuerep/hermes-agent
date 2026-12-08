@@ -1,13 +1,15 @@
 import type { MouseTrackingMode } from '@hermes/ink'
+import type { ConfigFullResponse, ConfigMtimeResponse, ReloadMcpResponse } from '@hermes/shared/gateway-types'
 import { useEffect, useRef } from 'react'
 
 import { resolveDetailsMode, resolveSections } from '../domain/details.js'
-import type { ConfigFullResponse, ConfigMtimeResponse, ReloadMcpResponse } from '../gatewayTypes.js'
+import type { GatewayClient } from '../gatewayClient.js'
 import { syncTuiLocale } from '../i18n/loader.js'
 import { t } from '../i18n/runtime.js'
 import { DEFAULT_VOICE_RECORD_KEY, type ParsedVoiceRecordKey, parseVoiceRecordKey } from '../lib/platform.js'
+import { $programResumeEnabled } from '../lib/programResume.js'
+import { $programStatusEnabled } from '../lib/programStatus.js'
 import { asRpcResult } from '../lib/rpc.js'
-import type { LocalAgentClient } from '../localAgentClient.js'
 
 import { applyConfiguredTuiTheme } from './createGatewayEventHandler.js'
 import {
@@ -45,6 +47,7 @@ export const normalizeStatusBarFields = (raw: unknown): null | ReadonlySet<strin
 }
 
 const BUSY_MODES = new Set<BusyInputMode>(['interrupt', 'queue', 'steer'])
+
 // TUI defaults to `queue` even though the framework default
 // (`hermes_cli/config.py`) is `interrupt`.  Rationale: in a full-screen
 // TUI you're typically authoring the next prompt while the agent is
@@ -79,6 +82,13 @@ export const normalizeIndicatorStyle = (raw: unknown): IndicatorStyle => {
 const FALSEY_MOUSE = new Set(['0', 'false', 'no', 'off'])
 const TRUTHY_MOUSE_ALL = new Set(['1', 'true', 'yes', 'on', 'all', 'full', 'any'])
 const hasOwn = (obj: object, key: PropertyKey) => Object.prototype.hasOwnProperty.call(obj, key)
+
+// `display.inline_images`: YAML 1.1 reads a bare `off` as false; the quoted string means the same.
+export const inlineImagesEnabled = (raw: unknown): boolean =>
+  raw !== false &&
+  String(raw ?? '')
+    .trim()
+    .toLowerCase() !== 'off'
 
 // `display.mouse_tracking` accepts boolean (`true` ⇒ all modes, `false` ⇒ off)
 // for back-compat, plus the string presets `off|wheel|buttons|all` (aliases:
@@ -133,7 +143,7 @@ export const normalizeMouseTracking = (display: {
 const MTIME_POLL_MS = 5000
 
 const quietRpc = async <T extends Record<string, any> = Record<string, any>>(
-  gw: LocalAgentClient,
+  gw: GatewayClient,
   method: string,
   params: Record<string, unknown> = {}
 ): Promise<null | T> => {
@@ -153,23 +163,40 @@ const quietRpc = async <T extends Record<string, any> = Record<string, any>>(
 // an unrelated MCP edit. So `accepted` only moves on a confirmed reload —
 // to the server's loaded_rev (what discovery actually read), falling back
 // to the requested rev for older gateways. Retries are decoupled from
-// mtime: every poll re-compares, so a transiently broken server heals on
-// the next tick.
+// mtime: every poll re-compares, so a transiently broken server heals.
+//
+// A refused revision backs off (doubling up to MCP_RETRY_MAX_MS) instead of
+// retrying at poll rate: one parked MCP server made every open TUI re-send
+// reload.mcp every 5 s forever, each a gateway WARNING and a full reconcile
+// (#141769). A new revision retries at once.
+
+const MCP_RETRY_BASE_MS = 5000
+const MCP_RETRY_MAX_MS = 5 * 60_000
+
 export interface McpRevState {
   /** Last revision the server CONFIRMED it loaded (or boot baseline). */
   accepted: string
   /** A reload RPC is outstanding — don't stack another every poll tick. */
   inFlight: boolean
+  /** The revision whose reload was last refused, its consecutive refusals, and when it may retry. */
+  refused?: { failures: number; rev: string; retryAt: number }
 }
 
 export const syncMcpReload = async (
-  gw: LocalAgentClient,
+  gw: GatewayClient,
   sid: string,
   nextMcpRev: string,
   state: McpRevState,
-  onReloaded?: () => void
+  onReloaded?: () => void,
+  now: () => number = Date.now
 ): Promise<void> => {
   if (!nextMcpRev || nextMcpRev === state.accepted || state.inFlight) {
+    return
+  }
+
+  const refused = state.refused?.rev === nextMcpRev ? state.refused : undefined
+
+  if (refused && now() < refused.retryAt) {
     return
   }
 
@@ -184,7 +211,18 @@ export const syncMcpReload = async (
 
     if (r?.status === 'reloaded') {
       state.accepted = String(r.loaded_rev || nextMcpRev)
+      state.refused = undefined
       onReloaded?.()
+    } else {
+      // Failure (null) or confirm_required: leave `accepted` unchanged so the
+      // same revision retries, after a backoff.
+      const failures = (refused?.failures ?? 0) + 1
+
+      state.refused = {
+        failures,
+        rev: nextMcpRev,
+        retryAt: now() + Math.min(MCP_RETRY_BASE_MS * 2 ** failures, MCP_RETRY_MAX_MS)
+      }
     }
   } finally {
     state.inFlight = false
@@ -249,24 +287,28 @@ const _pasteCollapseCharsFromConfig = (cfg: ConfigFullResponse | null): number =
  * helper, so a regression in the fetch/apply plumbing now fails the
  * useConfigSync tests instead of only being visible at runtime. */
 export async function hydrateFullConfig(
-  gw: LocalAgentClient,
+  gw: GatewayClient,
   setBell: (v: boolean) => void,
   setVoiceRecordKey?: (v: ParsedVoiceRecordKey) => void,
   setBellOnPrompt?: (v: boolean) => void,
-  scope?: {
-    sid: string
-    isCurrent: () => boolean
-  }
+  scope?: { sid: string; isCurrent: () => boolean }
 ): Promise<ConfigFullResponse | null> {
   const params = scope ? { session_id: scope.sid } : {}
 
-  const cfg = await quietRpc<ConfigFullResponse>(gw, 'config.get', { key: 'full', ...params })
+  const [cfg, busy] = await Promise.all([
+    quietRpc<ConfigFullResponse>(gw, 'config.get', { key: 'full', ...params }),
+    gw.isCanonical && scope ? quietRpc(gw, 'config.get', { key: 'busy', ...params }) : null
+  ])
 
-  if (!cfg || (scope && !scope.isCurrent())) {
+  if (scope && !scope.isCurrent()) {
     return null
   }
 
-  applyDisplay(cfg, setBell, setVoiceRecordKey, setBellOnPrompt)
+  applyDisplay(cfg, setBell, setVoiceRecordKey, setBellOnPrompt, !gw.isCanonical)
+
+  if (gw.isCanonical && BUSY_MODES.has(busy?.value)) {
+    patchUiState({ busyInputMode: busy!.value })
+  }
 
   // Same fail-safe as the voice key: a null config (transient RPC failure)
   // keeps the last language rather than snapping back to English.
@@ -286,8 +328,17 @@ export const applyDisplay = (
 ) => {
   const d = cfg?.config?.display ?? {}
   const approvals = cfg?.config?.approvals
+
   setBell(!!d.bell_on_complete)
+
   setBellOnPrompt?.(!!d.bell_on_prompt)
+
+  // A failed read (cfg null) keeps the last known setting.
+  if (cfg?.config) {
+    $programResumeEnabled.set(d.program_resume !== false)
+    $programStatusEnabled.set(d.program_status !== false)
+  }
+
   applyConfiguredTuiTheme(d.tui_theme)
 
   // Only push the voice record key when the RPC actually returned a
@@ -314,6 +365,7 @@ export const applyDisplay = (
     focusView: !!d.focus_view,
     indicatorStyle: normalizeIndicatorStyle(d.tui_status_indicator),
     inlineDiffs: d.inline_diffs !== false,
+    inlineImages: inlineImagesEnabled(d.inline_images),
     mouseTracking: normalizeMouseTracking(d),
     pasteCollapseLines: _pasteCollapseLinesFromConfig(cfg),
     pasteCollapseChars: _pasteCollapseCharsFromConfig(cfg),
@@ -328,6 +380,24 @@ export const applyDisplay = (
   })
 }
 
+/** T9: on the shared owner the voice bit is the session's gateway `/voice` mode (`config.get
+ *  key=voice`), not the owner process's HERMES_VOICE env, which Ink's own env never reflected. */
+export const hydrateVoiceMode = async (
+  gw: GatewayClient,
+  setVoiceEnabled: (v: boolean) => void,
+  scope: { isCurrent: () => boolean; sid: string }
+) => {
+  if (!gw.isCanonical) {
+    return
+  }
+
+  const r = await quietRpc<{ value?: string }>(gw, 'config.get', { key: 'voice', session_id: scope.sid })
+
+  if (r && scope.isCurrent()) {
+    setVoiceEnabled(r.value === 'voice_only' || r.value === 'all')
+  }
+}
+
 export function useConfigSync({
   gw,
   setBellOnComplete,
@@ -338,6 +408,7 @@ export function useConfigSync({
 }: UseConfigSyncOptions) {
   const mtimeRef = useRef(0)
   const mcpRevRef = useRef<McpRevState>({ accepted: '', inFlight: false })
+
   useEffect(() => {
     if (!sid) {
       return
@@ -345,16 +416,15 @@ export function useConfigSync({
 
     let active = true
     const scope = { sid, isCurrent: () => active && getUiState().sid === sid }
+
     // Keep startup cheap: voice.toggle status probes optional audio/STT deps and
     // can run long enough to delay prompt.submit on the single stdio RPC pipe.
     // Environment flags are enough to initialize the UI bit; the heavier status
     // check still runs when the user opens /voice.
     setVoiceEnabled(process.env.HERMES_VOICE === '1')
+    void hydrateVoiceMode(gw, setVoiceEnabled, scope)
     quietRpc<ConfigMtimeResponse>(gw, 'config.get', { key: 'mtime', session_id: sid }).then(r => {
-      if (!scope.isCurrent()) {
-        return
-      }
-
+      if (!scope.isCurrent()) {return}
       mtimeRef.current = Number(r?.mtime ?? 0)
       // Seed the MCP revision baseline too: after a normal boot mtime is
       // already non-zero, so the poller's baseline branch never runs, and an
@@ -368,6 +438,7 @@ export function useConfigSync({
       active = false
     }
   }, [gw, setBellOnComplete, setBellOnPrompt, setVoiceEnabled, setVoiceRecordKey, sid])
+
   useEffect(() => {
     if (!sid) {
       return
@@ -378,10 +449,7 @@ export function useConfigSync({
 
     const id = setInterval(() => {
       quietRpc<ConfigMtimeResponse>(gw, 'config.get', { key: 'mtime', session_id: sid }).then(r => {
-        if (!scope.isCurrent()) {
-          return
-        }
-
+        if (!scope.isCurrent()) {return}
         const next = Number(r?.mtime ?? 0)
         const nextMcpRev = String(r?.mcp_rev ?? '')
 
@@ -432,7 +500,7 @@ export function useConfigSync({
 }
 
 export interface UseConfigSyncOptions {
-  gw: LocalAgentClient
+  gw: GatewayClient
   setBellOnComplete: (v: boolean) => void
   setBellOnPrompt?: (v: boolean) => void
   setVoiceEnabled: (v: boolean) => void

@@ -159,6 +159,29 @@ class TestPartitionNousModelsByTier:
         del pricing["free/model"]
         assert m.recommended_nous_default_model()["model"] == "openai/gpt-5.4"
 
+    def test_window_plan_default_is_the_plans_first_listed_recommendation(self, monkeypatch):
+        import hermes_cli.models as m
+        from hermes_cli import model_picker_usage as mpu
+        from hermes_cli import models_pricing as mp
+        ids = ["example/model-c", "example/model-b", "example/model-a"]
+        monkeypatch.setattr(m, "get_curated_nous_model_ids", lambda: list(ids))
+        monkeypatch.setattr(m, "check_nous_free_tier", lambda **kw: False)
+        monkeypatch.setattr(m, "union_with_portal_paid_recommendations", lambda i, pr, url="", **kw: (i, pr))
+        monkeypatch.setattr(m, "get_preferred_silent_default_model", lambda provider="": "example/model-b")
+        monkeypatch.setattr(mp, "get_pricing_for_provider", lambda slug, **kw: {})
+        monkeypatch.setattr(mp, "nous_policy_allowed_ids", lambda **kw: None)
+        usage = mpu.PickerUsage(plan="Window Plan", gauges=(), featured_model_ids=("not/listed", "example/model-a"))
+        monkeypatch.setattr(mpu, "nous_picker_usage", lambda **kw: usage)
+        assert m.recommended_nous_default_model()["model"] == "example/model-a"
+        # No tier skips a pick: ``usage_level: top_tier`` on the first pick is ignored.
+        usage_c = mpu.PickerUsage(plan="Window Plan", gauges=(), featured_model_ids=("example/model-c", "example/model-a"))
+        monkeypatch.setattr(mpu, "nous_picker_usage", lambda **kw: usage_c)
+        monkeypatch.setattr(mp, "get_pricing_for_provider", lambda slug, **kw: {"example/model-c": {"usage_level": "top_tier"}})
+        assert m.recommended_nous_default_model()["model"] == "example/model-c"
+        # Every other account (no window plan) keeps the silent default.
+        monkeypatch.setattr(mpu, "nous_picker_usage", lambda **kw: None)
+        assert m.recommended_nous_default_model()["model"] == "example/model-b"
+
     def test_all_paid_models(self):
         """When all models are paid, free-tier users have none selectable."""
         models = ["anthropic/claude-opus-4.6", "openai/gpt-5.4"]
@@ -428,7 +451,7 @@ class TestCodexSoftAcceptPlausibilityGate:
 
     def test_real_catalog_model_unaffected(self):
         from hermes_cli.models_validate import validate_requested_model
-        r = validate_requested_model("gpt-5.5", "openai-codex")
+        r = validate_requested_model("gpt-5.6-sol", "openai-codex")
         assert r["accepted"] is True
         assert r["recognized"] is True
 
@@ -865,7 +888,7 @@ class TestLocalOllamaModelDiscovery:
 
     def test_named_custom_model_flow_discovers_ollama_api_tags(self):
         """Interactive named-custom setup should use tags for a local Ollama root."""
-        from hermes_cli.model_setup_flows_custom import _model_flow_named_custom
+        from hermes_cli.model_setup_flows import _model_flow_named_custom
 
         server, port = _start_fake_ollama_server()
         base_url = f"http://127.0.0.1:{port}/v1"
@@ -900,7 +923,7 @@ class TestLocalOllamaModelDiscovery:
 
     def test_named_custom_model_flow_preserves_explicit_ollama_models(self):
         """An explicit named-custom models list should skip live native tags."""
-        from hermes_cli.model_setup_flows_custom import _model_flow_named_custom
+        from hermes_cli.model_setup_flows import _model_flow_named_custom
 
         server, port = _start_fake_ollama_server()
         base_url = f"http://127.0.0.1:{port}/v1"
@@ -1479,3 +1502,50 @@ class TestOpenRouterCatalogDiskCache:
         path.write_text("{not json")
         assert fetch_openrouter_models() == [("a/one", "free")]
         assert len(calls) == 2
+
+
+class TestAzureFoundryPickerCatalog:
+    """``/model azure-foundry`` lists the resource's live ``/models`` ids (#27989).
+
+    Deployments are per-resource and the plugin profile ships ``base_url=""``, so the generic
+    profile fetch never fires; the picker used to fall through to the static ``[]``.
+    """
+
+    def test_provider_model_ids_probes_the_configured_resource(self, monkeypatch):
+        seen = {}
+
+        def fake_runtime(*, requested_provider, model_cfg, **_):
+            return {"base_url": "https://r.openai.azure.com/openai/v1/", "api_key": "k"}
+
+        def fake_probe(base_url, credential, **_):
+            seen.update(base_url=base_url, credential=credential)
+            return True, ["gpt-5.4", "kimi-k2.6"]
+
+        monkeypatch.setattr("hermes_cli.runtime_provider._resolve_azure_foundry_runtime", fake_runtime)
+        monkeypatch.setattr("hermes_cli.azure_detect._probe_openai_models", fake_probe)
+        assert _models_mod.provider_model_ids("azure-foundry", force_refresh=True) == ["gpt-5.4", "kimi-k2.6"]
+        assert seen == {"base_url": "https://r.openai.azure.com/openai/v1", "credential": "k"}
+
+    def test_probe_miss_or_resolver_error_keeps_the_empty_static_catalog(self, monkeypatch):
+        monkeypatch.setattr("hermes_cli.azure_detect._probe_openai_models", lambda *a, **k: (False, []))
+        monkeypatch.setattr("hermes_cli.runtime_provider._resolve_azure_foundry_runtime",
+                            lambda **_: {"base_url": "https://r.services.ai.azure.com/anthropic", "api_key": "k"})
+        assert _models_mod.provider_model_ids("azure-foundry", force_refresh=True) == []
+
+        def raising(**_):
+            raise RuntimeError("Azure Foundry requires a base URL")
+
+        monkeypatch.setattr("hermes_cli.runtime_provider._resolve_azure_foundry_runtime", raising)
+        assert _models_mod.provider_model_ids("azure-foundry", force_refresh=True) == []
+
+    def test_disk_cache_fingerprint_tracks_the_configured_resource(self, monkeypatch):
+        """The wizard writes only ``model.base_url``; switching resource with the same key must not
+        serve the previous resource's catalog for the TTL window (same rule as openai's effective_base)."""
+        monkeypatch.delenv("AZURE_FOUNDRY_API_KEY", raising=False)
+        monkeypatch.delenv("AZURE_FOUNDRY_BASE_URL", raising=False)
+        monkeypatch.setattr(_models_mod, "_get_model_config_dict",
+                            lambda: {"provider": "azure-foundry", "base_url": "https://a.openai.azure.com/openai/v1"})
+        fp_a = _models_mod._credential_fingerprint("azure-foundry")
+        monkeypatch.setattr(_models_mod, "_get_model_config_dict",
+                            lambda: {"provider": "azure-foundry", "base_url": "https://b.openai.azure.com/openai/v1"})
+        assert _models_mod._credential_fingerprint("azure-foundry") != fp_a
