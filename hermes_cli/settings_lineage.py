@@ -33,7 +33,7 @@ def effective_stamp(stamp: int | None) -> int | None:
         return stamp
     from hermes_security.detect import META_FILENAME
 
-    meta = json.loads((owner / META_FILENAME).read_text(encoding="utf-8"))
+    meta = json.loads((owner / META_FILENAME).read_text(encoding="utf-8-sig"))
     return stamp if meta.get(LINEAGE_KEY) == UPSTREAM else stamp - 1
 
 

@@ -419,10 +419,15 @@ def rmtree_readonly(path: str | Path, *, ignore_errors: bool = False) -> None:
 def _sealed_write(write, seal, *, binary: bool, encoding: str):
     """*write*'s payload captured in memory and sealed (``hermes_security.io.sealer``): a file an
     encrypted home keeps sealed never reaches the disk in the clear, not even as a temp file."""
-    buffer = BytesIO() if binary else StringIO()
-    write(buffer)
-    payload = buffer.getvalue()
-    sealed = seal(payload if binary else payload.encode(encoding))
+    if binary:
+        raw = BytesIO()
+        write(raw)
+        payload = raw.getvalue()
+    else:
+        text = StringIO()
+        write(text)
+        payload = text.getvalue().encode(encoding)
+    sealed = seal(payload)
     return lambda f: f.write(sealed)
 
 
@@ -446,7 +451,7 @@ def _atomic_write(path: Path, write, *, prefix: str, encoding: str = "utf-8", mo
     # writers may retain that home in a context variable, so a plain mkdir here
     # would resurrect the profile before the write can fail.
     from hermes_constants import mkdir_under_hermes_home
-    from hermes_security.io import sealer
+    from hermes_security.io import sealer  # health: allow HX018 -- encryption at rest: the atomic writers and YAML readers are every sealed file's path; hermes_security.io is crypto-free until a sealed file is met
 
     mkdir_under_hermes_home(path.parent)
     seal = sealer(path)
@@ -587,7 +592,7 @@ def _roundtrip_load(path: Path):
     indents, plus *path* loaded through it (empty map when missing/blank)."""
     from ruamel.yaml.comments import CommentedMap
 
-    from hermes_security.io import read_text
+    from hermes_security.io import read_text  # health: allow HX018 -- encryption at rest: the atomic writers and YAML readers are every sealed file's path; hermes_security.io is crypto-free until a sealed file is met
 
     yaml_rt = yaml.roundtrip_yaml()
     data = yaml_rt.load(read_text(path)) if path.exists() else None
@@ -838,7 +843,7 @@ def atomic_roundtrip_yaml_save(path: str | Path, new_state: dict, *,
 
     mkdir_under_hermes_home(path.parent)
     require_readable_config_before_write(path)
-    from hermes_security.io import read_text
+    from hermes_security.io import read_text  # health: allow HX018 -- encryption at rest: the atomic writers and YAML readers are every sealed file's path; hermes_security.io is crypto-free until a sealed file is met
 
     creating = not path.exists() or not read_text(path).strip()
     yaml_rt, existing = _roundtrip_load(path)
@@ -916,7 +921,7 @@ def load_yaml_file_readonly(path: str | Path) -> Any:
     cached = _YAML_FILE_CACHE.get(key)
     if cached is not None and cached[0] == sig:
         return cached[1]
-    from hermes_security.io import open_text
+    from hermes_security.io import open_text  # health: allow HX018 -- encryption at rest: the atomic writers and YAML readers are every sealed file's path; hermes_security.io is crypto-free until a sealed file is met
 
     with open_text(path, encoding="utf-8") as f:
         data = fast_safe_load(f)

@@ -168,4 +168,6 @@ def guard_stdlib_connect() -> None:
             return connect(database, *args, **kwargs)
         return stdlib_connect(database, *args, **kwargs)
 
-    sqlite3.connect = guarded_connect
+    # Every caller resolves sqlite3.connect at call time. The guard forwards sqlite3.connect's own
+    # arguments, which its overloads cannot express for a wrapper.
+    sqlite3.connect = guarded_connect  # ty: ignore[invalid-assignment]

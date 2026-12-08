@@ -224,7 +224,9 @@ def connect_tracked(
             try:
                 # Close via the driver directly: the tracking entry was either never made or is
                 # being unwound here.
-                next(c for c in type(conn).__mro__ if not issubclass(c, _TrackingMixin)).close(conn)
+                driver_connection = (encrypted.connection_class() if encrypted.is_encrypted_connection(conn)
+                                     else sqlite3.Connection)
+                driver_connection.close(conn)
             except Exception:
                 pass
             raise

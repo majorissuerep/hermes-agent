@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Union
 import copy
 
 from hermes_constants import display_hermes_home
+from hermes_security.io import read_text
 
 logger = logging.getLogger(__name__)
 
@@ -464,8 +465,6 @@ def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000) -> Optional[s
         files = sorted(out_dir.glob("*.md"))
         if not files:
             return None
-        from hermes_security.io import read_text
-
         text = read_text(files[-1], encoding="utf-8-sig", errors="replace").strip()  # decrypted in an encrypted home
         if not text:
             return None

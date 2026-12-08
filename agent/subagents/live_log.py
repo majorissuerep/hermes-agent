@@ -20,6 +20,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from hermes_security.detect import vault_home
+
 logger = logging.getLogger(__name__)
 
 LIVE_RETENTION_DAYS = 7
@@ -248,7 +250,6 @@ def create_live_transcripts(
     same resolved root, so pinned homes clean their own stale dirs.
     """
     n = len(task_list)
-    from hermes_security.detect import vault_home
     if vault_home(live_transcript_root(home)) is not None:
         # A plaintext ``tail -f`` side channel would defeat an encrypted home; the full transcript
         # is in its encrypted session store.

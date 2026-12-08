@@ -633,14 +633,21 @@ from hermes_cli.newer_home_guard import refuse_newer_home  # after activation: i
 
 # Before the scratch export writes into the home; a `-p` home is checked once main resolves it.
 refuse_newer_home(sys.argv[1:], before_profile_override=True)
-from hermes_constants import get_hermes_home
-from hermes_security.detect import HomeEncryption, home_encryption  # crypto-free
 
-# An encrypted home is not written before main's gate unlocks it; main exports the scratch dir then.
-# Its databases are SQLCipher in every process, unlocked or not: none may be created in the clear.
-if home_encryption(get_hermes_home()) is HomeEncryption.PLAIN:
-    export_scratch_tmp_env()
-else:
+
+def prepare_home_io() -> None:
+    """Point temp files at the home's scratch dir; for an encrypted home, write nothing yet (main's
+    startup gate unlocks it, then exports the scratch dir) and keep every database it holds SQLCipher
+    in this process, unlocked or not: none may be created in the clear."""
+    from hermes_constants import get_hermes_home
+    from hermes_security.detect import HomeEncryption, home_encryption  # crypto-free
+
+    if home_encryption(get_hermes_home()) is HomeEncryption.PLAIN:
+        export_scratch_tmp_env()
+        return
     from hermes_security.sqlite import guard_stdlib_connect
 
     guard_stdlib_connect()
+
+
+prepare_home_io()

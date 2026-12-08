@@ -200,9 +200,10 @@ def _spawn_daemon(command: list[str], root: Path, env: dict, logs: Path, deadlin
     """Start the daemon process. An encrypted home's daemon gets the unlocked key through a one-shot
     pipe (``hermes_security.handoff``) and no stdio log: raw early output would land in the clear."""
     try:
-        output = subprocess.DEVNULL if encrypted else (logs / "gateway-stdio.log").open("ab", buffering=0)
+        log_file = None if encrypted else (logs / "gateway-stdio.log").open("ab", buffering=0)
     except OSError as exc:
         raise RuntimeStartError("stdio_log_unavailable", detail=os_refusal(exc)) from exc
+    output = subprocess.DEVNULL if log_file is None else log_file
     from hermes_security.errors import VaultLockedError
     from hermes_security.handoff import prepare_child_key
     try:
@@ -226,8 +227,8 @@ def _spawn_daemon(command: list[str], root: Path, env: dict, logs: Path, deadlin
     finally:
         for fd in pass_fds:
             os.close(fd)
-        if output is not subprocess.DEVNULL:
-            output.close()
+        if log_file is not None:
+            log_file.close()
     # The caller only polls the daemon while it starts. A dashboard or attached client can outlive
     # an idle-exit daemon, which would then stay a zombie of that client.
     reap_in_background(child)
