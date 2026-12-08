@@ -6,7 +6,7 @@ or writes the home, so a conversion never races this process's own log files or 
 - Enter (the default) on a plain home: choose a passphrase (twice), and the home is encrypted in place.
 - Enter on an encrypted home: unlock it, as every start does; it stays encrypted.
 - ``y``, or ``hermes setup -y`` / ``--keep-unencrypted`` without the question: a plain home stays plain;
-  an encrypted one is unlocked and decrypted in place, keeping an encrypted backup beside it.
+  an encrypted one is unlocked and decrypted in place; no encrypted copy of it is kept.
 
 Only the full wizard on a terminal asks: ``hermes setup <section>``, ``--non-interactive`` and a
 piped stdin leave the home as it is. Nothing outside ``hermes setup`` ever asks.
@@ -152,13 +152,13 @@ def _decrypt(owner: Path, home: Path, shown: str) -> None:
     print(f"Decrypting {shown} ...", flush=True)
     try:
         with _quiet_home(owner):
-            backup = decrypt(require_unlocked(owner))
+            decrypt(require_unlocked(owner))
     except KeyboardInterrupt:
         _refuse(f"Decryption was interrupted. {_left_as(owner, shown, 'still encrypted')}")
     except (VaultError, RuntimeError, OSError, sqlite3.Error) as exc:
         _refuse(f"✗ {shown} was not decrypted: {exc}. {_left_as(owner, shown, 'still encrypted')}")
-    print(f"✓ {shown} is no longer encrypted. An encrypted copy of it is kept at {backup}; delete that "
-          "folder once you no longer need it (it opens with the old passphrase).")
+    print(f"✓ {shown} is no longer encrypted, and no encrypted copy of it was kept: its passphrase is no "
+          "longer needed.")
 
 
 def apply(choice: SetupChoice, home: Path, state, unlock: Callable[[Path, str], None]) -> None:

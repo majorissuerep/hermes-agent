@@ -2,18 +2,19 @@
 
 Which files change and how is ``hermes_security.inventory``. While a conversion runs:
 
-- ``<home>/.hermes-conversion.json``: the journal (operation, phase, rollback copy, file names; never
-  content). It is written before anything else and removed last: its removal is the commit point.
+- ``<home>/.hermes-conversion.json``: the journal (operation, phase, file names; never content). It
+  is written before anything else and removed last: its removal is the commit point.
 - ``<home>/.hermes-conversion/new/``: the converted files, at their home-relative paths.
-- the rollback copy, hard links of the originals (a copy where links cannot be made) plus a sha256
-  manifest: ``<home>.encrypted-<UTC>/`` when decrypting, kept afterwards as the user's encrypted
-  backup (with ``.hermes-vault``); ``<home>/.hermes-conversion/old/`` when encrypting, deleted at the
-  end so no plaintext copy stays behind.
+- ``<home>/.hermes-conversion/old/``: the rollback copy, hard links of the originals (a copy where
+  links cannot be made) plus a sha256 manifest. It exists only while the conversion runs and is
+  deleted with the rest of the scratch folder once the converted home is verified and committed, so
+  neither direction leaves a copy behind: no plaintext copy of an encrypted home, and no encrypted
+  (passphrase-protected) copy of a decrypted one.
 
 Phases: ``prepare`` builds the rollback copy and the converted files and verifies each one (an
 envelope or record stream round-trips, a database's schema and rows match); the home is untouched.
-``commit`` replaces each file with ``os.replace`` (decrypting removes ``.hermes-vault`` after the
-last one; encrypting writes it before the first). Ctrl-C, SIGTERM, SIGHUP or an error roll back in
+``commit`` replaces each file with ``os.replace`` (decrypting then removes ``.hermes-vault`` and
+verifies that nothing sealed is left; encrypting writes it before the first). Ctrl-C, SIGTERM, SIGHUP or an error roll back in
 process; a crash leaves the journal, and the next ``hermes`` start rolls back (:func:`recover`)
 before it reads anything. Rolling back needs no key: it only moves the original files back.
 """
@@ -28,7 +29,6 @@ import os
 import shutil
 import signal
 import threading
-import time
 from pathlib import Path
 
 from hermes_security import inventory
@@ -37,7 +37,6 @@ from hermes_security.errors import VaultError, VaultIntegrityError
 from hermes_security.inventory import JOURNAL, WORKDIR, ConversionRefused, Item
 
 MANIFEST = "manifest.json"
-BACKUP_INFIX = ".encrypted-"
 # Envelope purposes the earlier fork builds used besides ``hermes_security.io.KNOWN_PURPOSES``.
 _OLD_ENVELOPE_PURPOSES = ("transcript", "update-check", "delegation-manifest:v1")
 _INTERRUPTS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -125,8 +124,7 @@ def _read_journal(home: Path) -> dict | None:
         return None
     try:
         journal = json.loads(raw.decode("utf-8"))
-        if (journal["operation"] in ("encrypt", "decrypt") and journal["phase"] in ("prepare", "commit")
-                and isinstance(journal["rollback"], str)):
+        if journal["operation"] in ("encrypt", "decrypt") and journal["phase"] in ("prepare", "commit"):
             return journal
     except (ValueError, KeyError, TypeError):
         pass
@@ -183,9 +181,13 @@ def _interrupts_held():
 
 # Rollback ---------------------------------------------------------------------------------------
 
+def _rollback_dir(home: Path) -> Path:
+    return home / WORKDIR / "old"
+
+
 def _roll_back(home: Path, journal: dict) -> None:
     """Put every original file back (commit phase) and remove what the conversion made."""
-    rollback = Path(journal["rollback"])
+    rollback = _rollback_dir(home)
     if journal["phase"] == "commit":
         manifest = json.loads((rollback / MANIFEST).read_bytes())["files"]
         for rel, digest in manifest.items():
@@ -201,8 +203,6 @@ def _roll_back(home: Path, journal: dict) -> None:
             (home / META_FILENAME).unlink(missing_ok=True)
             _fsync_dir(home)
     shutil.rmtree(home / WORKDIR, ignore_errors=True)
-    if journal["operation"] == "decrypt":
-        shutil.rmtree(rollback, ignore_errors=True)  # incomplete, or identical to the home again
     (home / JOURNAL).unlink(missing_ok=True)
     _fsync_dir(home)
 
@@ -440,14 +440,21 @@ def _nothing_appeared(home: Path, found: list[Item], converted: list[Item]) -> N
                                 "every Hermes process and try again")
 
 
-def _backup_path(home: Path) -> Path:
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    candidate = home.with_name(f"{home.name}{BACKUP_INFIX}{stamp}")
-    suffix = 1
-    while candidate.exists():
-        suffix += 1
-        candidate = home.with_name(f"{home.name}{BACKUP_INFIX}{stamp}-{suffix}")
-    return candidate
+def _key_material_files(home: Path) -> list[str]:
+    """``.hermes-vault`` and what an interrupted write of it left (a passphrase-wrapped key each)."""
+    return sorted(path.name for path in home.glob(f"{META_FILENAME}*") if path.is_file() and not path.is_symlink())
+
+
+def _verify_decrypted(home: Path, converted: list[Item]) -> None:
+    """Refuse (and so roll back) unless the committed home holds nothing sealed and no key material: every
+    envelope and encrypted database is gone (a record stream cannot be told from a plain log by its first
+    bytes, so those must be the ones just converted)."""
+    found = inventory.to_open(home)
+    sealed = sorted(item.rel for item in found if item.kind != "frames")
+    if sealed or _key_material_files(home):
+        raise ConversionRefused(f"{', '.join([*sealed, *_key_material_files(home)][:5])} is still encrypted after "
+                                "decrypting; close every Hermes process and try again")
+    _nothing_appeared(home, found, converted)
 
 
 def _converting(home: Path, journal: dict, steps) -> None:
@@ -477,8 +484,10 @@ def _no_leftovers(home: Path) -> None:
     shutil.rmtree(home / WORKDIR, ignore_errors=True)
 
 
-def decrypt(vault) -> Path:
-    """Decrypt the unlocked home of *vault* in place; returns the encrypted backup that is kept."""
+def decrypt(vault) -> None:
+    """Decrypt the unlocked home of *vault* in place. No encrypted copy is kept: the rollback copy
+    lives only while the conversion runs, and afterwards neither the home nor its parent holds
+    anything sealed or passphrase-protected."""
     from hermes_security.sqlite import connect
     from hermes_security.vault import forget
 
@@ -487,25 +496,25 @@ def decrypt(vault) -> Path:
         _no_leftovers(home)
         items = inventory.to_open(home)
         _quiesce_databases(home, items, connect)
-        backup = _backup_path(home)
-        staged = home / WORKDIR / "new"
+        rollback, staged = _rollback_dir(home), home / WORKDIR / "new"
         rels = [item.rel for item in items]
+        key_material = _key_material_files(home)
 
         def stage() -> None:
-            _make_rollback_copy(home, backup, [*rels, META_FILENAME])
+            _make_rollback_copy(home, rollback, [*rels, *key_material])
             for item in items:
                 _open_item(home, vault, item, staged / item.rel)
 
         def commit() -> None:
-            _replace_all(home, backup, items)
-            _nothing_appeared(home, inventory.to_open(home), items)
-            (home / META_FILENAME).unlink()
+            _replace_all(home, rollback, items)
+            for name in key_material:
+                (home / name).unlink()
             _fsync_dir(home)
+            _verify_decrypted(home, items)
 
-        journal = {"operation": "decrypt", "phase": "prepare", "rollback": str(backup), "files": rels}
+        journal = {"operation": "decrypt", "phase": "prepare", "files": rels}
         _converting(home, journal, (("prepare", stage), ("commit", commit)))
     forget(home)
-    return backup
 
 
 def encrypt(home: Path | str, meta: dict, key: bytes):
@@ -522,8 +531,7 @@ def encrypt(home: Path | str, meta: dict, key: bytes):
         items = inventory.to_seal(home)
         _quiesce_databases(home, items, plain_connect)
         vault = Vault(home, key)
-        rollback = home / WORKDIR / "old"
-        staged = home / WORKDIR / "new"
+        rollback, staged = _rollback_dir(home), home / WORKDIR / "new"
         rels = [item.rel for item in items]
 
         def stage() -> None:
@@ -536,7 +544,7 @@ def encrypt(home: Path | str, meta: dict, key: bytes):
             _replace_all(home, rollback, items)
             _nothing_appeared(home, inventory.to_seal(home, sealed_ok=True), items)
 
-        journal = {"operation": "encrypt", "phase": "prepare", "rollback": str(rollback), "files": rels}
+        journal = {"operation": "encrypt", "phase": "prepare", "files": rels}
         try:
             _converting(home, journal, (("prepare", stage), ("commit", commit)))
         except BaseException:

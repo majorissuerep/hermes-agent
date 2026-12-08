@@ -284,6 +284,10 @@ def no_longer_encrypted(world: World) -> None:
     assert world.snapshots["setup"]["asked"], f"the user was never asked; problems: {_problems(world)}"
     assert not (home / ".hermes-vault").exists(), f"the home still holds key material; problems: {_problems(world)}"
     assert not _sealed_files(home), f"sealed files remain: {_sealed_files(home)}"
+    # No encrypted copy is kept either (owner decision, 2026-12-08), in the home or beside it.
+    kept = sorted(p.name for p in world.home.user_home.iterdir() if p.name.startswith(".hermes."))
+    kept += sorted(str(p.relative_to(home)) for p in home.rglob(".hermes-vault*"))
+    assert not kept, f"encrypted copies or key material remain: {kept}"
     assert (home / "state.db").read_bytes().startswith(_SQLITE), "state.db is not a plain SQLite file"
 
 

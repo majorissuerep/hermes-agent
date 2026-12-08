@@ -4,7 +4,8 @@ A fault is injected at each ``os.replace`` the conversion makes (journal writes,
 committed file) and after its commit point. An interrupt (Ctrl-C) rolls back in process; a crash
 (the process dies) is rolled back by the next start (``convert.recover``, which the startup gate
 runs). Either way the home must be byte-for-byte what it was, open with its passphrase (when it
-was encrypted) and hold its data; no converted copy or plaintext rollback copy may stay behind.
+was encrypted) and hold its data; no converted copy or plaintext rollback copy may stay behind. A
+finished decryption keeps no encrypted copy either: nothing sealed or passphrase-protected remains.
 """
 
 from __future__ import annotations
@@ -63,6 +64,22 @@ def _files(home: Path) -> dict[str, bytes]:
 
 def _no_scratch_left(home: Path) -> None:
     assert not (home / JOURNAL).exists() and not (home / WORKDIR).exists()
+
+
+def _nothing_encrypted_left(home: Path) -> None:
+    """Neither the home nor its parent holds key material, an envelope, a record stream or a SQLCipher
+    database (the plain home's logs and transcripts are compared byte for byte by the callers)."""
+    beside = sorted(p.name for p in home.parent.iterdir() if p.name != home.name)
+    assert not beside, f"the decryption left {beside} beside the home"
+    for path in home.rglob("*"):
+        rel = path.relative_to(home).as_posix()
+        assert not path.name.startswith(".hermes-vault"), f"key material remains: {rel}"
+        if not path.is_file() or not path.stat().st_size:
+            continue
+        head = path.read_bytes()[:len(SQLITE_HEADER)]
+        assert not head.startswith(ENVELOPE_MAGIC), f"{rel} is still sealed"
+        if path.suffix == ".db":
+            assert head == SQLITE_HEADER, f"{rel} is still an encrypted database"
 
 
 def _encrypted(home: Path) -> Path:
@@ -147,10 +164,12 @@ def test_encrypting_seals_every_file_with_content_and_round_trips(tmp_path):
     (home / ".env").write_bytes(after[".env"])
     vault.forget_all()
 
-    backup = convert.decrypt(vault.unlock(home, PASSPHRASE))
+    (home / ".hermes-vault.interrupted").write_bytes((home / ".hermes-vault").read_bytes())  # a cut-short write
+    convert.decrypt(vault.unlock(home, PASSPHRASE))
     _no_scratch_left(home)
-    assert not (home / ".hermes-vault").exists()
+    _nothing_encrypted_left(home)
     decrypted = _files(home)
+    assert sorted(decrypted) == sorted([*before, ".env.bak-20261208T010203Z.1"])
     for rel, data in before.items():
         if rel.startswith("state.db"):
             continue
@@ -159,11 +178,6 @@ def test_encrypting_seals_every_file_with_content_and_round_trips(tmp_path):
     assert [tuple(r) for r in _rows(plain)] == [(SECRET,), ("second",)]
     assert plain.execute("PRAGMA user_version").fetchone()[0] == 35
     plain.close()
-    # The encrypted backup stays beside the home, complete, and opens with the old passphrase.
-    manifest = json.loads((backup / convert.MANIFEST).read_text(encoding="utf-8"))["files"]
-    assert ".hermes-vault" in manifest and "state.db" in manifest
-    assert all(convert._sha256(backup / rel) == digest for rel, digest in manifest.items())
-    assert vault.unlock(backup, PASSPHRASE)
 
 
 @pytest.mark.platforms("linux", "macos")
@@ -281,6 +295,27 @@ def test_a_crash_after_the_commit_point_keeps_the_conversion_and_no_plaintext_co
     _no_scratch_left(home)
     assert not [rel for rel, data in _files(home).items() if SECRET.encode() in data]
     _assert_encrypted_home_holds_its_data(home)
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_crash_after_decrypting_committed_keeps_no_encrypted_copy(tmp_path, monkeypatch):
+    home = _encrypted(_plain_home(tmp_path / "user"))
+    real_rmtree = shutil.rmtree
+
+    def dying(path, *args, **kwargs):  # the process dies before it removes its scratch files
+        if Path(path) == home / WORKDIR and (home / WORKDIR / "old").exists():
+            raise SystemExit("crash")
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", dying)
+    with pytest.raises(SystemExit):
+        convert.decrypt(vault.unlock(home, PASSPHRASE))
+    monkeypatch.undo()
+    assert (home / WORKDIR / "old" / ".hermes-vault").exists() and not (home / JOURNAL).exists()
+    assert not convert.recover(home)  # the commit point passed: the encrypted rollback copy is only scratch
+    _no_scratch_left(home)
+    _nothing_encrypted_left(home)
+    assert SECRET in (home / "memories" / "MEMORY.md").read_text(encoding="utf-8")
 
 
 @pytest.mark.platforms("linux", "macos")
