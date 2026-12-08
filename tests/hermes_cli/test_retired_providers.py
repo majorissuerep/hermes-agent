@@ -14,9 +14,11 @@ def _home(tmp_path, env: str):
 
 def test_a_conversation_start_names_the_retired_provider(tmp_path, capsys):
     home = _home(tmp_path, "OPENAI_API_KEY=sk-a\nLITELLM_API_KEY=sk-litellm\n")
+    (home / "auth.json").write_text('{"credential_pool": {"litellm": [{"env": "LITELLM_API_KEY"}]}}', encoding="utf-8")
     tell_retired_providers(["chat", "-q", "hi"], home)
     said = capsys.readouterr().err
     assert "LiteLLM" in said and "LITELLM_API_KEY" in said and "not available in this build" in said
+    assert "auth.json" not in said  # it names the variable, never the credential store (owner, 2026-12-08)
     assert (home / ".env").read_text(encoding="utf-8").endswith("LITELLM_API_KEY=sk-litellm\n")
 
 
