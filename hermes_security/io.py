@@ -64,6 +64,8 @@ def purpose_for(rel: str) -> str | None:
         return "config"
     if top == "cron" and (name == "jobs.json" or parts[1] == "output"):
         return "state"
+    if top == "gateway" and len(parts) == 2 and name in ("restart_loop.json", "lifecycle_notice_loop.json"):
+        return "state"  # restart timing (gateway/restart_loop_guard.py reads and writes them through this seam)
     return None
 
 

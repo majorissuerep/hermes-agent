@@ -22,6 +22,7 @@ import time
 from typing import List, Optional
 
 from hermes_constants import get_hermes_home, get_process_hermes_home
+from hermes_security import io as sealed_io  # sealed in an encrypted home, plain otherwise
 
 logger = logging.getLogger("gateway.run")
 
@@ -50,7 +51,7 @@ def _notice_state_path():
 def _load_boots(path=None) -> list[float]:
     try:
         # utf-8-sig: our BOM-tolerant read fix for the persisted boot log.
-        raw = (path or _state_path()).read_text(encoding="utf-8-sig")
+        raw = sealed_io.read_text(path or _state_path(), encoding="utf-8-sig")
         data = json.loads(raw)
         boots = data.get("boots", [])
         return [float(t) for t in boots if isinstance(t, (int, float))]
@@ -62,7 +63,7 @@ def _save_boots(boots: list[float], path=None) -> None:
     with contextlib.suppress(OSError):
         path = path or _state_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"boots": boots}), encoding="utf-8")
+        sealed_io.write_text(path, json.dumps({"boots": boots}))
 
 
 def _chain_gap(window_seconds: int, max_gap_seconds: int) -> float:
@@ -128,7 +129,7 @@ def check_and_record(
 
 def _load_sent(path) -> list[float]:
     try:
-        sent = json.loads(path.read_text(encoding="utf-8-sig")).get("sent", [])
+        sent = json.loads(sealed_io.read_text(path, encoding="utf-8-sig")).get("sent", [])
         return [float(t) for t in sent if isinstance(t, (int, float))]
     except (OSError, ValueError, TypeError, AttributeError):
         return []
@@ -136,7 +137,7 @@ def _load_sent(path) -> list[float]:
 
 def _load_chain_start(path) -> Optional[float]:
     try:
-        start = json.loads(path.read_text(encoding="utf-8-sig")).get("start")
+        start = json.loads(sealed_io.read_text(path, encoding="utf-8-sig")).get("start")
     except (OSError, ValueError, TypeError, AttributeError):
         return None
     return float(start) if isinstance(start, (int, float)) else None
@@ -193,4 +194,4 @@ def _save_notice_state(boots: list[float], sent: list[float], path, start: Optio
         state["start"] = start
     with contextlib.suppress(OSError):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(state), encoding="utf-8")
+        sealed_io.write_text(path, json.dumps(state))
