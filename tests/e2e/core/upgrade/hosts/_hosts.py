@@ -104,7 +104,7 @@ def missing_entries(entries: list[str]) -> list[str]:
 
 
 class Gateway:
-    """``hermes gateway run`` in the foreground of its own sandbox, as a user starts it by hand."""
+    """``hermes gateway run --idle-exit`` (the terminal's own local runtime) in its own sandbox."""
 
     def __init__(self, sb: I.Sandbox):
         self.sb = sb
@@ -119,9 +119,11 @@ class Gateway:
             return {}
 
     def start(self, timeout: float = 180) -> dict:
+        # A runtime an earlier turn started may have left its state behind: only THIS process counts.
+        (self.sb.hermes_home / "gateway_state.json").unlink(missing_ok=True)
         fh = open(self.log, "w", encoding="utf-8")
         self.proc = subprocess.Popen(
-            H.sandbox_argv([self.sb.hermes, "gateway", "run"], writable=[self.sb.root]),
+            H.sandbox_argv([self.sb.hermes, "gateway", "run", "--idle-exit"], writable=[self.sb.root]),
             env=self.sb.env, cwd=str(self.sb.root), stdin=subprocess.DEVNULL, stdout=fh,
             stderr=subprocess.STDOUT, start_new_session=True)
         fh.close()
@@ -129,7 +131,10 @@ class Gateway:
         while time.monotonic() < deadline:
             st = self.state()
             if st.get("gateway_state") == "running":
-                return st
+                time.sleep(2)  # a refused or crashing start exits within this; the started runtime stays up
+                if self.proc.poll() is None:
+                    return st
+                break
             if self.proc.poll() is not None:
                 break
             time.sleep(0.5)

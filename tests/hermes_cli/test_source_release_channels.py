@@ -95,6 +95,16 @@ def test_an_origin_without_an_annotated_release_has_no_stable(releases):
         source_releases.resolve_source_target("stable", ["git"], releases.root)
 
 
+def test_the_release_lookup_an_old_updater_loads_answers_with_the_annotated_tag(releases):
+    """``resolve_source_release`` (loaded by a pre-PM updater after the checkout swap) names stable's
+    tag and commit, and no release for a channel this fork does not publish or an origin without one."""
+    assert source_releases.resolve_source_release("stable", ["git"], releases.root) == ("v1.10.0", releases.commits[1])
+    assert source_releases.resolve_source_release("canary", ["git"], releases.root) == (None, None)
+    for tag in ("v1.9.0", "v1.10.0"):
+        git(releases.origin, "tag", "-d", tag)
+    assert source_releases.resolve_source_release("stable", ["git"], releases.root) == (None, None)
+
+
 @pytest.mark.parametrize("start", ["old", "ahead", "local"])
 def test_source_check_and_apply_land_on_the_stable_release(releases, monkeypatch, capsys, start):
     if start != "old":

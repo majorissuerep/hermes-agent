@@ -8,9 +8,9 @@ own; each cell then publishes a NEW upstream commit (or a new release record), s
 a real fetch, checkout and rebuild, never the "already current" branch.
 
 After the seed the sandbox loses the ``insteadOf`` rewrite: the checkout's origin is the official
-``https://github.com/NousResearch/hermes-agent.git`` again, and inside the namespace the only way
-to reach it is the test's proxy, which routes ``github.com`` to a git smart-HTTP server over the
-same bare origin. The partial clone (``--filter=blob:none``) makes every lazy blob fetch of the
+URL its installer cloned again (HEAD's: the fork's mirror, ``_install_helpers.OFFICIAL_HTTPS``; an
+upstream release's: upstream's repository), and inside the namespace the only way to reach it is
+the test's proxy, which routes ``github.com`` to a git smart-HTTP server over the same bare origin. The partial clone (``--filter=blob:none``) makes every lazy blob fetch of the
 checkout cross that proxy too.
 
 ``Installed.run(..., edge=...)`` runs one command under ``bwrap --unshare-net``: no route, no
@@ -209,8 +209,10 @@ def seed_install(root: Path, release: str | None = None) -> Installed:
     # From here on the checkout talks to the official URL, which only the proxy can serve.
     (sb.home / ".gitconfig").write_text("", encoding="utf-8")
     gitroot = root / "gitroot"
-    (gitroot / "NousResearch").mkdir(parents=True, exist_ok=True)
-    (gitroot / "NousResearch" / "hermes-agent.git").symlink_to(origin)
+    for url in (I.OFFICIAL_HTTPS, I.UPSTREAM_HTTPS):  # whichever the installer cloned
+        served = gitroot / url.removeprefix("https://github.com/")
+        served.parent.mkdir(parents=True, exist_ok=True)
+        served.symlink_to(origin)
     ca = N.TestCA(root / "corporate-ca")
     inst = Installed(root, sb, origin, gitroot, ca, ca.os_trust_store(root / "corporate-ca" / "etc-ssl-certs"))
     assert_isolated(inst)

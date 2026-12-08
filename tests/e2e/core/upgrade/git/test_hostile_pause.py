@@ -2,7 +2,7 @@
 
 One real HEAD install (``_git_world``: the real ``scripts/install.sh`` over real smart HTTP, every
 command in a ``bwrap`` sandbox) is shared by the cells. A credential-free, platform-less (cron-only)
-``hermes gateway run`` lives in the same PID namespace as the updater (``handoff._nshost``), as on a
+``hermes gateway run --idle-exit`` (the terminal's own local runtime) lives in the same PID namespace as the updater (``handoff._nshost``), as on a
 user's machine. What is asserted is what the user sees: which gateway process serves the checkout
 (its control-socket ``identify``: pid + ``code_sha``), the update's exit code and transcript, HEAD,
 and the durable pause record ``update_pause_record`` keeps in the root hermes home.
@@ -174,7 +174,7 @@ def _ns_cli(host: NamespaceHost, w: G.World, *args: str, timeout: float = 600):
 
 
 def _start_gateway(host: NamespaceHost, w: G.World, tag: str) -> dict:
-    host.spawn([w.sb.hermes, "gateway", "run"], log=w.sb.root / f"gateway-{tag}.log")
+    host.spawn([w.sb.hermes, *I.GATEWAY_RUN], log=w.sb.root / f"gateway-{tag}.log")
     sha = w.head()
     try:
         return H.wait_for(lambda: _serving(w, sha), timeout=240, interval=1.0, what="the gateway's identify")

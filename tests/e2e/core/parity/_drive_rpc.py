@@ -2,14 +2,10 @@
 
 * ``drive_tui_gateway`` — ``python -m tui_gateway.entry`` over stdio, exactly how
   the Ink TUI spawns it (launch dir = the user's shell cwd); stops on stdin EOF.
-* ``drive_serve`` — ``hermes serve --host 127.0.0.1 --port 0`` spawned the way the
-  Desktop spawns it (``TERMINAL_CWD`` + ``HERMES_DASHBOARD_SESSION_TOKEN`` +
-  ``HERMES_DESKTOP=1`` env, stdin closed), port read from the READY sentinel on
-  stdout, one turn over the ``/api/ws`` JSON-RPC WebSocket; stops on SIGTERM.
-
-Both speak the same contract (``tui_gateway/contracts``): ``session.create`` →
+It speaks the ``tui_gateway/contracts`` contract: ``session.create`` →
 ``prompt.submit`` → ``message.complete`` event. Follows the driver contract in
-``_drive_cli``.
+``_drive_cli``. (This build refuses ``hermes serve``, the Desktop backend: no driver
+spawns it.)
 """
 
 from __future__ import annotations
@@ -19,7 +15,6 @@ import queue
 import subprocess
 import threading
 import time
-import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -27,7 +22,6 @@ from tests.e2e.core.parity._helpers import (
     TURN_TIMEOUT,
     DriveResult,
     ParityHome,
-    hermes_argv,
     terminate,
 )
 from tests.fakes.fake_llm_provider import FakeLLMServer
@@ -176,102 +170,3 @@ def drive_tui_gateway(ph: ParityHome, srv: FakeLLMServer, prompt: str) -> DriveR
             terminate(proc)
     return DriveResult(final_text=text, toolset="hermes-cli", graceful_exit=graceful,
                        extra={"exit_code": proc.returncode, "stderr_tail": cap.stderr[-2000:]})
-
-
-# hermes serve (Desktop backend) ------------------------------------------------------
-
-
-@dataclass
-class ServeProcess:
-    proc: subprocess.Popen
-    cap: StreamCapture
-    token: str
-
-
-def spawn_serve(ph: ParityHome) -> ServeProcess:
-    """Spawn ``hermes serve`` with the Desktop's argv/env/stdio shape (electron/main.ts)."""
-    token = uuid.uuid4().hex
-    env = ph.env({
-        "TERMINAL_CWD": str(ph.project),
-        "HERMES_DASHBOARD_SESSION_TOKEN": token,
-        "HERMES_DESKTOP": "1",
-    })
-    proc = subprocess.Popen(
-        hermes_argv("serve", "--host", "127.0.0.1", "--port", "0"), cwd=ph.home, env=env,
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
-    )
-    return ServeProcess(proc=proc, cap=StreamCapture().start(proc), token=token)
-
-
-def first_stdout_line(sp: ServeProcess, timeout: float = READY_TIMEOUT) -> str:
-    """The first stdout line, failing fast if the sentinel shows up on stderr instead."""
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            line = sp.cap.stdout_lines.get(timeout=0.2)
-        except queue.Empty:
-            line = ""
-        if line is None:
-            raise AssertionError(f"serve exited {sp.proc.poll()} before any stdout line\n{sp.cap.stderr[-3000:]}")
-        if line:
-            return line
-        if "HERMES_BACKEND_READY" in sp.cap.stderr:
-            raise AssertionError(
-                "READY sentinel was written to STDERR; the Desktop only watches stdout "
-                f"(backend-ready.ts):\n{sp.cap.stderr[-1500:]}")
-        if time.monotonic() >= deadline:
-            raise AssertionError(f"no stdout line from serve within {timeout}s\n{sp.cap.stderr[-3000:]}")
-
-
-def desktop_port(sp: ServeProcess, timeout: float = READY_TIMEOUT) -> int:
-    """The port the Desktop would learn from this backend's stdout (junk-tolerant, like
-    backend-ready.ts). The strict "sentinel is the first line" rule is test_boot_contract's."""
-    from tests.e2e.core.parity._boot_contract import desktop_parse
-
-    deadline = time.monotonic() + timeout
-    seen = ""
-    while True:
-        remaining = deadline - time.monotonic()
-        line = first_stdout_line(sp, timeout=max(remaining, 0.1))
-        seen += line
-        verdict = desktop_parse(seen)
-        if "port" in verdict:
-            return int(verdict["port"])
-
-
-def ws_rpc(port: int, token: str) -> tuple[RpcClient, Callable[[], None]]:
-    from websockets.sync.client import connect
-
-    ws = connect(f"ws://127.0.0.1:{port}/api/ws?token={token}", open_timeout=30, max_size=None)
-    frames: queue.Queue[str | None] = queue.Queue()
-
-    def pump() -> None:
-        try:
-            for msg in ws:
-                frames.put(msg if isinstance(msg, str) else msg.decode())
-        except Exception:
-            pass
-        frames.put(None)
-
-    threading.Thread(target=pump, daemon=True, name="parity-ws").start()
-    return RpcClient(ws.send, frames), ws.close
-
-
-def drive_serve(ph: ParityHome, srv: FakeLLMServer, prompt: str) -> DriveResult:
-    sp = spawn_serve(ph)
-    graceful = False
-    try:
-        port = desktop_port(sp)
-        rpc, close = ws_rpc(port, sp.token)
-        try:
-            rpc.wait_event("gateway.ready", timeout=READY_TIMEOUT)
-            text = run_turn(rpc, prompt, {"cwd": str(ph.project)})
-        finally:
-            close()
-    finally:
-        # Desktop quit path: SIGTERM, bounded wait.
-        code = terminate(sp.proc, timeout=60)
-        graceful = code is not None and code in (0, -15, 143)
-    return DriveResult(final_text=text, toolset="hermes-cli", cwd_channel="TERMINAL_CWD + session.create cwd",
-                       graceful_exit=graceful,
-                       extra={"exit_code": sp.proc.returncode, "stderr_tail": sp.cap.stderr[-2000:]})

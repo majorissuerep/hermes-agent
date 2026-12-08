@@ -181,7 +181,9 @@ def _aux_bare_custom(c: dict[str, Any], e: dict[str, str], _f: Fleet) -> None:
     e.pop("OPENROUTER_API_KEY")
 
 
-def _delegate_first(f: Fleet) -> None:
+def _delegate_first(c: dict[str, Any], f: Fleet) -> None:
+    # delegate_task is not in the lean terminal default: the user enables the delegation toolset.
+    c["platform_toolsets"] = {"cli": ["hermes-cli", "delegation"]}
     calls = {"n": 0}
 
     def respond(_record: dict[str, Any]) -> Any:
@@ -194,19 +196,19 @@ def _delegate_first(f: Fleet) -> None:
 
 def _delegation_endpoint(c: dict[str, Any], _e: dict[str, str], f: Fleet) -> None:
     c["delegation"] = {"base_url": f.url("deleg"), "api_key": f.key("deleg"), "model": "model-deleg"}
-    _delegate_first(f)
+    _delegate_first(c, f)
 
 
 def _delegation_named(c: dict[str, Any], _e: dict[str, str], f: Fleet) -> None:
     c["delegation"] = {"provider": "named-host", "model": "model-named"}
-    _delegate_first(f)
+    _delegate_first(c, f)
 
 
 def _delegation_openai_alias(c: dict[str, Any], e: dict[str, str], f: Fleet) -> None:
     # ``provider: openai`` = the user's OPENAI_BASE_URL/OPENAI_API_KEY pair (here: the deleg host).
     e["OPENAI_BASE_URL"], e["OPENAI_API_KEY"] = f.url("deleg"), f.key("deleg")
     c["delegation"] = {"provider": "openai", "model": "model-deleg"}
-    _delegate_first(f)
+    _delegate_first(c, f)
 
 
 def _profile_work(f: Fleet) -> dict[str, tuple[dict[str, Any], dict[str, str]]]:

@@ -8,7 +8,7 @@ the user why (names musl) and publishes nothing unrunnable.
 
 The host shape is a real Alpine userland in a container (``docker run alpine``) with only what
 the documented one-liner needs (bash, git, curl). The installer's clone goes to a read-only
-bind-mounted bare origin at the commit under test; everything else (uv, Python, Node artifacts)
+bind-mounted bare origin at the commit under test (every other git remote is denied); everything else (uv, Python, Node artifacts)
 comes from the network exactly as a user's install does. Skips with a reason when docker is not
 usable on this host.
 """
@@ -54,8 +54,8 @@ pytestmark = [
 SCRIPT = r"""
 set -u
 apk add --no-cache -q bash git curl >/dev/null 2>&1 || { echo "HARNESS: apk add failed"; exit 90; }
+cp /work/gitconfig "$HOME/.gitconfig"
 git config --global safe.directory '*'
-git config --global url."file://$ORIGIN".insteadOf https://github.com/NousResearch/hermes-agent.git
 echo "=== libc: $(ldd --version 2>&1 | head -n1)"
 bash /work/install.sh --non-interactive </dev/null
 echo "=== install rc=$?"
@@ -76,11 +76,13 @@ def alpine_install(tmp_path_factory):
     work = root / "work"
     work.mkdir()
     shutil.copy(H.WORKTREE / "scripts" / "install.sh", work / "install.sh")
+    # Every official URL is the bind-mounted origin; any other git remote is denied.
+    (work / "gitconfig").write_text(I.gitconfig(f"file://{origin}"), encoding="utf-8")
     # The --shared origin borrows objects from this checkout's object store: mount it too.
     objects = Path(I.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=H.WORKTREE)) / "objects"
     pull = subprocess.run(["docker", "pull", "-q", IMAGE], capture_output=True, text=True, timeout=600, check=False)
     assert pull.returncode == 0, f"docker pull {IMAGE} failed (network?):\n{pull.stderr[-2000:]}"
-    argv = ["docker", "run", "--rm", "-e", f"ORIGIN={origin}", "-e", "HERMES_INSTALL_CHANNEL=main",
+    argv = ["docker", "run", "--rm", "-e", "HERMES_INSTALL_CHANNEL=main",
             "-v", f"{origin}:{origin}:ro", "-v", f"{objects}:{objects}:ro", "-v", f"{work}:/work:ro",
             IMAGE, "sh", "-c", SCRIPT]
     cp = subprocess.run(argv, capture_output=True, text=True, timeout=1800, check=False)

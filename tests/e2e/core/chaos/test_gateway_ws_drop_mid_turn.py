@@ -1,9 +1,10 @@
 """Network drop mid-turn on the gateway's session WebSocket: the turn finishes, the client comes back.
 
 Refs #145171 (EP-2). Contract: closing a client removes a viewer; it never stops accepted work.
-A real ``hermes gateway run`` in a hermetic home, a loopback model that holds each turn open until
+A real ``hermes gateway run --idle-exit`` (this build's local runtime, on its private Unix
+listener) in a hermetic home, a loopback model that holds each turn open until
 the test releases it (so "mid-turn" is deterministic), and a client on the gateway's ticketed
-``/api/ws`` that loses its connection with no WebSocket close frame (a FIN, then an RST).
+``/api/ws`` that loses its connection with no WebSocket close frame.
 ``sessions.orphan_end_grace_s`` is 1 s, so the owner's "last viewer vanished" close fires while the
 turn is still held at the model; its persisted record is the proof the drop was seen mid-turn.
 
@@ -33,12 +34,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 import pytest
-from websockets.sync.client import connect
 
 from gateway.control_socket import resolve_client_socket_path
+from hermes_cli.gateway_client import ws_connect_sync
 from persistence.sqlite.conversation._store.retirement import VIEWER_CLOSE_PREFIX
 from tests.e2e.core.chaos._helpers import (
     hermetic_env, kill_tagged, new_tag, persisted_messages, python_exe, write_chaos_home)
+from tests._fixtures.gateway_dial import ws_url
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text
 from tests.waiting import wait_until
 
@@ -94,8 +96,8 @@ class _Viewer:
     def __init__(self, home: Path, desc: dict) -> None:
         grant = _control(home, "session-ticket", {"profile_id": str(home.resolve()),
                                                   "instance_id": desc["instance_id"], "purpose": "interactive"})
-        url = desc["api_origin"].replace("http:", "ws:") + "/api/ws"
-        self._ws = connect(url, subprotocols=["hermes-gateway-v1", "hermes-gateway-ticket." + grant["ticket"]],
+        url = ws_url(desc["api_origin"]) + "/api/ws"
+        self._ws = ws_connect_sync(url, subprotocols=["hermes-gateway-v1", "hermes-gateway-ticket." + grant["ticket"]],
                            open_timeout=60, max_size=None, ping_interval=None, close_timeout=2)
         self.frames: list[dict] = []
         self._cond = threading.Condition()
@@ -136,8 +138,8 @@ class _Viewer:
         """Drop the connection without a WebSocket close frame.
 
         ``SHUT_RD`` wakes websockets' reader thread blocked in ``recv``. It takes the EOF as an
-        abnormal closure (1006, no close frame), half-closes the socket (a FIN) and closes it, which
-        ``SO_LINGER 0`` turns into a trailing RST. Closing the fd under the blocked ``recv`` instead
+        abnormal closure (1006, no close frame), half-closes the socket and closes it (on TCP a FIN,
+        which ``SO_LINGER 0`` follows with an RST). Closing the fd under the blocked ``recv`` instead
         defers the real close until the gateway next sends a frame."""
         sock = self._ws.socket
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
@@ -251,7 +253,7 @@ def scenario(tmp_path_factory: pytest.TempPathFactory):
     # Host rendezvous stays inside the tmp root: the developer's live gateway is never seen.
     env.update(HERMES_GATEWAY_LOCK_DIR=str(root / "locks"), HERMES_GATEWAY_MAX_STARTS="0")
     out, viewers, facts = open(log, "wb"), [], {}
-    gateway = subprocess.Popen([python_exe(), "-m", "hermes_cli.main", "gateway", "run", "--quiet"],
+    gateway = subprocess.Popen([python_exe(), "-m", "hermes_cli.main", "gateway", "run", "--idle-exit", "--quiet"],
                                cwd=str(home), env=env, stdin=subprocess.DEVNULL, stdout=out,
                                stderr=subprocess.STDOUT)
 

@@ -1,8 +1,9 @@
 """A real install served over real smart HTTP, and the real ``hermes update`` against it.
 
 ``World`` is one sandboxed machine (``_install_helpers.new_sandbox``: bwrap, empty fake HOME, the
-git wrapper that reports the official remote URL) whose ``~/.gitconfig`` rewrites the official
-GitHub URL to a loopback ``git http-backend`` origin (``_smart_http``). The install itself comes
+git wrapper that reports the configured remote URL) whose ``~/.gitconfig`` rewrites every official
+URL (the fork's mirror and forge, and upstream's repository an N-1 installer clones) to a loopback
+``git http-backend`` origin (``_smart_http``) and denies every other git remote. The install itself comes
 from a real ``scripts/install.sh``: N-1's own copy for an N-1 install (it makes the depth-1
 single-branch clone N-1 users have), HEAD's for a HEAD install (a ``--filter=blob:none`` clone).
 ``preclone`` seeds a checkout the installer then adopts, for the clone shapes users got another
@@ -197,9 +198,9 @@ class World:
         return "\n".join(out)
 
 
-def _preclone(sb: I.Sandbox, args: list[str], env: dict[str, str]) -> None:
+def _preclone(sb: I.Sandbox, args: list[str], env: dict[str, str], url: str) -> None:
     sb.hermes_home.mkdir(parents=True, exist_ok=True)
-    cp = subprocess.run(["git", "clone", "-q", *args, "--branch", "main", I.OFFICIAL_HTTPS, str(sb.checkout)],
+    cp = subprocess.run(["git", "clone", "-q", *args, "--branch", "main", url, str(sb.checkout)],
                         capture_output=True, text=True, env=env, timeout=900, check=False)
     assert cp.returncode == 0, f"pre-clone {args} failed: {cp.stderr[-2000:]}"
 
@@ -217,11 +218,11 @@ def world(root: Path, *, base: str, installer_ref: str | None = None,
         sb = I.new_sandbox(root / "sb")
         url = srv.url(REPO)
         (sb.home / ".gitconfig").write_text(
-            f'[url "{url}"]\n  insteadOf = {I.OFFICIAL_HTTPS}\n  insteadOf = {I.OFFICIAL_SSH}\n'
-            '[user]\n  name = user\n  email = user@example.invalid\n', encoding="utf-8")
+            I.gitconfig(url, extra='[user]\n  name = user\n  email = user@example.invalid\n'), encoding="utf-8")
         w = World(root=root, srv=srv, bare=bare, sb=sb)
         if preclone is not None:
-            _preclone(sb, preclone, w.git_env())
+            # The URL the adopting installer's own users clone.
+            _preclone(sb, preclone, w.git_env(), I.release_origin_url(installer_ref or "HEAD"))
         script = sb.root / "install.sh"
         script.write_text(installer_script(installer_ref), encoding="utf-8")
         # The served repo publishes commits on main and no release tags: install main (N-1's

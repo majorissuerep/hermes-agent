@@ -179,10 +179,10 @@ def stage_n1(root: Path) -> Install:
     hermes_home = Path(env["HERMES_HOME"])
     hermes_home.mkdir(parents=True, exist_ok=True)
     checkout = hermes_home / "hermes-agent"
-    # Local-path clone (objects shared, nothing packed), then the official URL as the remote; the
-    # sandbox's ~/.gitconfig rewrites it to the local origin for every fetch the updater makes.
+    # Local-path clone (objects shared, nothing packed), then the URL N-1's installer clones as the
+    # remote; the sandbox's ~/.gitconfig rewrites it to the local origin for every fetch the updater makes.
     I.git("clone", "-q", "--shared", "-b", "main", str(origin), str(checkout), cwd=root)
-    I.git("remote", "set-url", "origin", I.OFFICIAL_HTTPS, cwd=checkout)
+    I.git("remote", "set-url", "origin", I.release_origin_url(refs().base), cwd=checkout)
     assert I.git("rev-parse", "HEAD", cwd=checkout) == refs().base
     with (checkout / "pyproject.toml").open("rb") as fh:
         base_python = tomllib.load(fh)["project"]["requires-python"]
@@ -381,8 +381,9 @@ def cell(column: str, root: Path, provider_url: str, *, extra: dict | None = Non
 
 
 def start_gateway(inst: Install, *args: str) -> dict:
-    """``hermes gateway run`` as a user starts it by hand; returns its ``identify`` answer."""
-    inst.spawn("gateway", "gateway", "run", *args)
+    """``hermes gateway run --idle-exit`` (this build's local runtime) as a user starts it by hand;
+    returns its ``identify`` answer."""
+    inst.spawn("gateway", *I.GATEWAY_RUN, *args)
     try:
         wait_for(lambda: health(inst.port), timeout=240, what="the gateway API server /health")
         ident = wait_for(lambda: identify(inst.hermes_home), timeout=60, what="control-socket identify")

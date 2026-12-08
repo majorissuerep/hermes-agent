@@ -72,7 +72,10 @@ KNOWN: dict[str, tuple[str, str]] = {
            _ISSUE_DELETE) for n, (name, rel) in DELETES.items()},
 }
 
-_STORE_CONFIG = "memory:\n  memory_enabled: true\n  write_approval: true\nskills:\n  write_approval: true\n"
+# skill_manage is not in the lean terminal default (skill lookup only): the user enables the skills toolset.
+_SKILLS_TOOLSET = "platform_toolsets:\n  cli: [hermes-cli, skills]\n  tui: [hermes-cli, skills]\n"
+_STORE_CONFIG = ("memory:\n  memory_enabled: true\n  write_approval: true\nskills:\n  write_approval: true\n"
+                 + _SKILLS_TOOLSET)
 _SKILL = "---\nname: {name}\ndescription: {desc}\n---\n\n# {name}\n\n{body}\n"
 
 
@@ -228,7 +231,7 @@ def deletes(tmp_path_factory: pytest.TempPathFactory) -> Iterator[DeleteRun]:
     key = H.canary("sk-delete")
     run = DeleteRun()
     with FakeLLMServer([], api_key=key) as srv:
-        H.write_home(home / ".hermes", srv.base_url, api_key=key)
+        H.write_home(home / ".hermes", srv.base_url, api_key=key, config=_SKILLS_TOOLSET)
         pin = H.run_hermes(["curator", "pin", "my-skill"], home, timeout=90)
         assert pin.returncode == 0, f"hermes curator pin failed: {pin.stdout}\n{pin.stderr[-2000:]}"
         b = TuiBackend(home, root / "tui.log")

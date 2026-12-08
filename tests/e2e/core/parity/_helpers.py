@@ -213,7 +213,8 @@ def build_parity_home(root: Path, base_url: str, *, grandchild: bool = True,
     skill_dir.mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text(
         "---\nname: parity-skill\n"
-        f"description: Use when checking entrypoint parity {c['skill']}.\n---\n\n"
+        # The canary leads: the stock skill index keeps a description's first 36 characters.
+        f"description: {c['skill']} marks entrypoint parity checks.\n---\n\n"
         "# Parity skill\n\nNothing to do.\n",
         encoding="utf-8",
     )

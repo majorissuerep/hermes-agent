@@ -160,12 +160,15 @@ def isolated_env(
     return env
 
 
+_RESOLVED_SOCKETS = Path("/run/systemd/resolve")
+
+
 def sandbox_argv(argv: Sequence[str], *, writable: Iterable[Path], unshare_net: bool = False,
                  ro_binds: Iterable[tuple[Path, Path]] = ()) -> list[str]:
     """Wrap ``argv`` in the bwrap sandbox (no-op when bubblewrap is unusable).
 
-    Opt-in: ``unshare_net`` gives the sandbox its own network namespace (loopback only; the
-    hostile-network suites bridge their fakes in); ``ro_binds`` are ``(host_path, sandbox_path)``
+    Opt-in: ``unshare_net`` gives the sandbox its own network namespace (loopback only, no name
+    resolution; the hostile-network suites bridge their fakes in); ``ro_binds`` are ``(host_path, sandbox_path)``
     read-only overlays (e.g. a CA bundle over the distro trust store).
     """
     if not BWRAP_OK:
@@ -189,6 +192,10 @@ def sandbox_argv(argv: Sequence[str], *, writable: Iterable[Path], unshare_net: 
         cmd += ["--ro-bind", str(src), str(dest)]
     if unshare_net:
         cmd += ["--unshare-net"]
+        if _RESOLVED_SOCKETS.is_dir():
+            # nss-resolve asks systemd-resolved over a Unix socket, which no network namespace cuts:
+            # without this mask every name still resolves inside the namespace.
+            cmd += ["--tmpfs", str(_RESOLVED_SOCKETS)]
     cmd += ["--unshare-pid", "--proc", "/proc", "--die-with-parent", "--"]
     return cmd + list(argv)
 

@@ -4,9 +4,11 @@ Every process runs through ``_helpers.run`` (bwrap sandbox, allowlisted env, fak
 of that this module stages what a real user machine looks like to the installer and updater:
 
 * a local bare ``origin`` (``--shared`` onto this checkout: no network, no object copy) that
-  the official clone URLs are rewritten to by the sandbox's own ``~/.gitconfig``, plus a ``git``
-  wrapper that reports the official URL for ``remote get-url origin`` (``insteadOf`` would
-  otherwise expose the local path and send the updater down the fork path);
+  every official clone URL is rewritten to by the sandbox's own ``~/.gitconfig`` (``gitconfig``:
+  the fork's mirror and forge, and upstream's repository that a start version made from an
+  upstream release clones), with every other git remote denied, plus a ``git`` wrapper that
+  answers ``remote get-url origin`` with the URL the checkout was cloned from (``insteadOf``
+  would otherwise expose the local path and send the updater down the fork path);
 * the real host uv on PATH, which the installer must ignore: it always provisions the pinned
   PM artifact;
 * ``TMPDIR`` inside the sandbox root (the host's is not writable in the sandbox).
@@ -24,12 +26,47 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from hermes_cli import distribution
 from tests.e2e.core.upgrade import _helpers as H
 
-OFFICIAL_HTTPS = "https://github.com/NousResearch/hermes-agent.git"
-OFFICIAL_SSH = "git@github.com:NousResearch/hermes-agent.git"
+# The fork's official origins (hermes_cli/distribution.py): the GitHub mirror, which HEAD's
+# installer clones by default, and the development forge, each over https and ssh.
+OFFICIAL_HTTPS = distribution.REPOSITORY_URL
+OFFICIAL_SSH = f"git@github.com:{distribution.REPOSITORY}.git"
+FORGE_HTTPS = "https://git.theincompetent.dev/unpossible/hermes-agent.git"
+FORGE_SSH = "git@git.theincompetent.dev:unpossible/hermes-agent.git"
+# Upstream's repository: what the installer of a start version made from an upstream release clones.
+UPSTREAM_HTTPS = "https://github.com/NousResearch/hermes-agent.git"
+UPSTREAM_SSH = "git@github.com:NousResearch/hermes-agent.git"
+SERVED_URLS = (OFFICIAL_HTTPS, OFFICIAL_SSH, FORGE_HTTPS, FORGE_SSH, UPSTREAM_HTTPS, UPSTREAM_SSH)
+# Every other git remote is rewritten to a path that does not exist: a clone or fetch of a URL no
+# fixture serves fails loudly instead of reaching the real network. git applies the longest
+# matching ``insteadOf``, so the served URLs above win. Plain http stays open: the loopback
+# fixtures serve over it.
+NETWORK_DENIED = "file:///nonexistent/hermes-e2e-git-network-denied/"
+_REMOTE_PREFIXES = ("https://", "ssh://", "git://", "git@")
 TRACEBACK = "Traceback (most recent call last)"
+# A gateway a user runs beside the updater, as this build has it: the terminal's own local runtime.
+# `hermes gateway run` without `--idle-exit` is the messaging gateway, refused here; the idle exit
+# (gateway.unmanaged_idle_exit_seconds, 600 s) outlasts any cell.
+GATEWAY_RUN = ("gateway", "run", "--idle-exit")
 FAKE_KEY = "sk-fake-e2e-install-update"
+
+
+def gitconfig(served_by: str | None = None, *, extra: str = "") -> str:
+    """``~/.gitconfig`` text: every ``SERVED_URLS`` entry fetched from ``served_by`` (a URL; None
+    serves nothing), every other git remote denied, then ``extra`` (more sections)."""
+    served = [f'[url "{served_by}"]', *(f"  insteadOf = {url}" for url in SERVED_URLS)] if served_by else []
+    denied = [f'[url "{NETWORK_DENIED}"]', *(f"  insteadOf = {prefix}" for prefix in _REMOTE_PREFIXES)]
+    return "\n".join([*served, *denied]) + "\n" + extra
+
+
+def release_origin_url(ref: str) -> str:
+    """The URL ``ref``'s installer clones: the fork's mirror from the first commit that ships
+    ``hermes_cli/distribution.py`` (the fork's distribution identity), upstream's repository before."""
+    ships_identity = subprocess.run(["git", "cat-file", "-e", f"{ref}:hermes_cli/distribution.py"],
+                                    cwd=str(H.WORKTREE), capture_output=True, check=False).returncode == 0
+    return OFFICIAL_HTTPS if ships_identity else UPSTREAM_HTTPS
 
 
 def real_uv() -> str | None:
@@ -221,22 +258,25 @@ def new_sandbox(root: Path, origin: Path | None = None, *, pythonpath: Path | No
     env["TMPDIR"] = str(root / "tmp")
     env["SHELL"] = "/bin/bash"
     # A fresh machine: ~/.local/bin is NOT on PATH yet; the installer must wire it up.
-    if origin is not None:
-        (home / ".gitconfig").write_text(
-            f'[url "file://{origin}"]\n  insteadOf = {OFFICIAL_HTTPS}\n  insteadOf = {OFFICIAL_SSH}\n', encoding="utf-8")
+    (home / ".gitconfig").write_text(gitconfig(f"file://{origin}" if origin is not None else None), encoding="utf-8")
     wrap.mkdir(exist_ok=True)
-    real_git = shutil.which("git")
-    shim = wrap / "git"
-    shim.write_text(
-        "#!/usr/bin/env bash\n"
-        'p2=""; p1=""\n'
-        'for a in "$@"; do\n'
-        f'  if [ "$p2" = remote ] && [ "$p1" = get-url ] && [ "$a" = origin ]; then echo "{OFFICIAL_HTTPS}"; exit 0; fi\n'
-        '  p2="$p1"; p1="$a"\n'
-        "done\n"
-        f'exec "{real_git}" "$@"\n', encoding="utf-8")
-    shim.chmod(0o755)
+    write_git_wrapper(wrap / "git")
     return Sandbox(root=root, env=env)
+
+
+def write_git_wrapper(path: Path) -> None:
+    """A ``git`` that answers ``remote get-url origin`` with the configured ``remote.origin.url``
+    (what a user without the sandbox's ``insteadOf`` sees), the options before ``remote`` kept."""
+    path.write_text(
+        "#!/usr/bin/env bash\n"
+        "args=(\"$@\")\n"
+        "for ((i = 0; i + 2 < ${#args[@]}; i++)); do\n"
+        '  if [ "${args[i]}" = remote ] && [ "${args[i+1]}" = get-url ] && [ "${args[i+2]}" = origin ]; then\n'
+        f'    exec "{shutil.which("git")}" "${{args[@]:0:i}}" config --get remote.origin.url\n'
+        "  fi\n"
+        "done\n"
+        f'exec "{shutil.which("git")}" "$@"\n', encoding="utf-8")
+    path.chmod(0o755)
 
 
 def run_installer(sb: Sandbox, *, timeout: float = 1800, ref: str | None = None) -> subprocess.CompletedProcess:

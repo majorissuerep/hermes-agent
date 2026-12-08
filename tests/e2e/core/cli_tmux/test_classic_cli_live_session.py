@@ -37,12 +37,15 @@ pytestmark = pytest.mark.platforms("linux")
 
 WITNESS_DIR = Path(__file__).resolve().parent / "witness"
 TITLE = "Live session title"
+# clarify and delegate_task are not in the lean terminal default: the session enables their toolsets.
 EXTRA_CONFIG = """memory:
   memory_enabled: true
   user_profile_enabled: false
   nudge_interval: 0
 delegation:
   max_iterations: 5
+platform_toolsets:
+  cli: [hermes-cli, clarify, delegation]
 """
 
 

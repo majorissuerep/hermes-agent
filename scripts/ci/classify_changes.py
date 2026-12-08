@@ -418,6 +418,9 @@ _UPDATE_DEPENDENCIES = (
     "hermes_cli/gui_uninstall.py",
     "hermes_cli/linux_desktop_entry.py",
     "hermes_cli/github_api.py",  # source_check's release lookup
+    # Which origins are official (the stable default), the repository a fetch and a ZIP
+    # update read, and the reinstall hints the update prints.
+    "hermes_cli/distribution.py",
     "hermes_cli/build_info.py",
     "hermes_cli/image_provenance.py",
     "hermes_cli/backup.py",  # pre-update backup
