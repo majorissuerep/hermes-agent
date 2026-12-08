@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from agent.redact import redact_sensitive_text
 from gateway.systemd_scope import _stop_systemd_unit
+from hermes_security.io import read_text
 
 logger = logging.getLogger("terminal_backends.process_registry")
 
@@ -75,7 +76,7 @@ class ProcessCheckpointMixin:
         from pathlib import Path
         from terminal_backends.process_registry_output_log import _exit_path, adoptable_log
         try:
-            on_disk = json.loads(path.read_text(encoding="utf-8-sig"))
+            on_disk = json.loads(read_text(path, encoding="utf-8-sig"))  # sealed in an encrypted home
         except (OSError, ValueError):
             return []
         return [entry for entry in on_disk if isinstance(entry, dict) and entry.get("session_id") not in known
@@ -99,7 +100,7 @@ class ProcessCheckpointMixin:
         if not checkpoint_path.exists():
             return 0
         try:
-            entries = json.loads(checkpoint_path.read_text(encoding="utf-8-sig"))
+            entries = json.loads(read_text(checkpoint_path, encoding="utf-8-sig"))  # sealed in an encrypted home
         except Exception:
             return 0
         recovered = 0

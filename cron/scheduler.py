@@ -43,6 +43,7 @@ from cron.worker_bootstrap import WORKER_MARKER, finish_worker_boot
 from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_cli.observability.shared_metrics_gateway import note_cron_execution, note_cron_skipped
 from cron.env_settings import cron_env_setting
+from cron.usage_audit import append_usage_audit
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import (
     load_config, load_config_readonly)
@@ -1248,9 +1249,7 @@ def _write_usage_audit(record: dict) -> None:
     try:
         path = _usage_audit_path()
         _ensure_cron_dir(path.parent)
-        line = json.dumps(record, ensure_ascii=False)
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        append_usage_audit(path, record)
     except Exception as e:
         logger.warning("usage_audit write failed: %s", e)
 

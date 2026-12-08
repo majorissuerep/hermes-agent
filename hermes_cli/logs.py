@@ -262,8 +262,38 @@ def _read_all_lines(path: Path) -> list:
         return f.readlines()
 
 
+def _sealed_log(path: Path):
+    """``(vault, offset after the last whole record)`` when *path* is a sealed log of an encrypted
+    home (``hermes_security.frames``), else None: its bytes are ciphertext, never lines."""
+    from hermes_security.detect import vault_home
+
+    if vault_home(path.parent) is None:
+        return None
+    from hermes_security.errors import VaultIntegrityError
+    from hermes_security.frames import read_from
+    from hermes_security.vault import require_unlocked
+
+    vault = require_unlocked(path)
+    try:
+        read_from(path, 0, vault=vault, purpose="log")
+    except VaultIntegrityError:
+        return None  # written in the clear by a child process (an MCP server's stderr): read as text
+    return vault
+
+
+def _sealed_lines(path: Path, vault, offset: int = 0) -> tuple[list, int]:
+    """The lines of the sealed log *path* from record offset *offset*, and the offset after them."""
+    from hermes_security.frames import read_from
+
+    data, end = read_from(path, offset, vault=vault, purpose="log")
+    return data.decode("utf-8", errors="replace").splitlines(keepends=True), end
+
+
 def _read_last_n_lines(path: Path, n: int) -> list:
     """Read the last N lines; files over 1MB are read in growing chunks from the end."""
+    vault = _sealed_log(path)
+    if vault is not None:
+        return _sealed_lines(path, vault)[0][-n:]
     try:
         size = path.stat().st_size
         if size == 0:
@@ -296,6 +326,10 @@ def _read_last_n_lines(path: Path, n: int) -> list:
 def _follow_log(path: Path, **filters) -> None:
     """Poll a log file for new content and print matching lines."""
     keep = _LineFilter(**filters)
+    vault = _sealed_log(path)
+    if vault is not None:
+        _follow_sealed_log(path, vault, keep)
+        return
     with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
         # Seek to end
         f.seek(0, 2)
@@ -306,6 +340,19 @@ def _follow_log(path: Path, **filters) -> None:
             elif keep(line):
                 print(line, end="")
                 sys.stdout.flush()
+
+
+def _follow_sealed_log(path: Path, vault, keep) -> None:
+    """Print the records appended to a sealed log, as they arrive."""
+    offset = _sealed_lines(path, vault)[1]
+    while True:
+        lines, offset = _sealed_lines(path, vault, offset)
+        if not lines:
+            time.sleep(0.3)
+        for line in lines:
+            if keep(line):
+                print(line, end="")
+        sys.stdout.flush()
 
 
 def _size_label(size: int) -> str:

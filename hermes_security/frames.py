@@ -45,8 +45,9 @@ def append(path: Path | str, payload: bytes, *, vault, purpose: str) -> None:
         os.close(fd)
 
 
-def decode_stream(blob: bytes, *, vault, purpose: str, where: str = "stream") -> Iterator[bytes]:
-    """The records of a stream; a truncated tail is ignored, a failed tag raises."""
+def iter_records(blob: bytes, *, vault, purpose: str, where: str = "stream") -> Iterator[tuple[int, bytes]]:
+    """``(offset after the record, record)`` for each whole record of *blob*; a truncated tail (a
+    record still being written, or cut short by a crash) is not yielded, a failed tag raises."""
     if blob.startswith(ENVELOPE_MAGIC):
         raise VaultIntegrityError(f"{where} is a whole-file envelope, not a record stream")
     key = AESGCM(vault.derive_key("frames:" + purpose))
@@ -57,12 +58,29 @@ def decode_stream(blob: bytes, *, vault, purpose: str, where: str = "stream") ->
             raise VaultIntegrityError(f"{where} has an invalid record length at offset {offset}")
         start, end = offset + _LENGTH.size, offset + _LENGTH.size + size
         if end > total:
-            return  # a record cut short by a crash: the prefix stays verifiable
+            return  # the prefix stays verifiable
         try:
-            yield key.decrypt(blob[start:start + _NONCE_BYTES], blob[start + _NONCE_BYTES:end], _aad(purpose))
+            yield end, key.decrypt(blob[start:start + _NONCE_BYTES], blob[start + _NONCE_BYTES:end], _aad(purpose))
         except InvalidTag as exc:
             raise VaultIntegrityError(f"{where} is damaged at offset {offset}") from exc
         offset = end
+
+
+def decode_stream(blob: bytes, *, vault, purpose: str, where: str = "stream") -> Iterator[bytes]:
+    """The records of a stream; a truncated tail is ignored, a failed tag raises."""
+    return (record for _end, record in iter_records(blob, vault=vault, purpose=purpose, where=where))
+
+
+def read_from(path: Path | str, offset: int, *, vault, purpose: str) -> tuple[bytes, int]:
+    """The records of the stream at *path* from *offset* (a record boundary), joined, and the offset
+    after the last whole one: a follower calls it again with that offset for what was added since."""
+    with open(path, "rb") as stream:
+        stream.seek(offset)
+        blob = stream.read()
+    records, end = [], 0
+    for end, record in iter_records(blob, vault=vault, purpose=purpose, where=str(path)):
+        records.append(record)
+    return b"".join(records), offset + end
 
 
 def read_frames(path: Path | str, *, vault, purpose: str) -> Iterator[bytes]:

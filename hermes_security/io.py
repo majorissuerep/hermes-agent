@@ -50,12 +50,14 @@ def purpose_for(rel: str) -> str | None:
             return "env"
         if name == "auth.json":
             return "auth"
-        if name == "SOUL.md":
+        if name in ("SOUL.md", "processes.json"):  # the persona; running background commands
             return "state"
         return None
     top = parts[0]
     if top in ("logs", "sessions") and len(parts) == 2 and name.startswith("request_dump_"):
         return "state"  # a failed request's full body, conversation included
+    if parts[:2] == ("logs", "process-results") and len(parts) == 3:
+        return "state"  # a finished background process: its command and output
     if top == "memories" and len(parts) == 2 and not name.endswith(".lock"):
         return "memory"  # MEMORY.md, USER.md and their drift snapshots (MEMORY.md.bak.<ts>)
     if top == "backups" and parts[1] == "config":

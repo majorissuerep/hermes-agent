@@ -95,10 +95,13 @@ def _sweep_left_behind(homes: list[Path], owner_pid: int) -> tuple[int, int, lis
     commands too), so an entry another process wrote, or one with no ``owner_pid`` (written before
     it was recorded), is not this gateway's and is left alone.
     ``(stopped, skipped, leftover scopes)``."""
+    from hermes_security.errors import VaultError
+    from hermes_security.io import read_text  # sealed in an encrypted home
+
     records, skipped = [], 0
     for home in homes:
-        with suppress(OSError, ValueError):
-            listed = json.loads((home / "processes.json").read_text(encoding="utf-8-sig"))
+        with suppress(OSError, ValueError, VaultError):
+            listed = json.loads(read_text(home / "processes.json", encoding="utf-8-sig"))
             host = [r for r in listed if isinstance(r, dict) and (r.get("pid_scope") or "host") == "host"]
             owned = [r for r in host if r.get("owner_pid") == owner_pid]
             records += owned

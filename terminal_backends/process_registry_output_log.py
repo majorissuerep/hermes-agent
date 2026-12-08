@@ -17,6 +17,7 @@ from typing import Optional
 from hermes_dir_acl import make_user_dir
 
 from hermes_constants import get_hermes_home
+from hermes_security.detect import vault_home
 
 logger = logging.getLogger("terminal_backends.process_registry")
 
@@ -33,6 +34,10 @@ def worker_output_log(session_id: str) -> Optional[Path]:
     """The log a worker-spawned process writes to; None outside a registered worker."""
     from agent.runtime_session_store import is_worker_process
     if not is_worker_process():
+        return None
+    if vault_home(get_hermes_home()) is not None:
+        # The child writes this file itself, so it could only be plaintext: an encrypted home keeps
+        # the output in the worker's pipe instead (a process outliving its worker loses its output).
         return None
     directory = output_dir()
     make_user_dir(directory, mode=0o700, parents=True, exist_ok=True)

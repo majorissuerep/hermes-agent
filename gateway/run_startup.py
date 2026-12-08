@@ -888,6 +888,9 @@ class GatewayStartupMixin:
         """Open (append) ``<log_dir>/gateway_faulthandler.log``, creating the directory."""
         from gateway.run import get_hermes_home
         log_dir = getattr(self.config, "log_dir", None) or os.path.join(str(get_hermes_home()), "logs")
+        from hermes_security.detect import vault_home
+        if vault_home(log_dir) is not None:  # a signal handler writes it raw: it could never be sealed
+            return open(os.devnull, "a", encoding="utf-8")  # windows-footgun: ok (append log writer, not a read)
         os.makedirs(log_dir, exist_ok=True)
         return open(os.path.join(log_dir, "gateway_faulthandler.log"), "a", encoding="utf-8")  # windows-footgun: ok (append log writer, not a read)
 

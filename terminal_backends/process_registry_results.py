@@ -12,6 +12,8 @@ import time
 from hermes_dir_acl import make_user_dir
 
 from hermes_constants import get_hermes_home
+from hermes_security.errors import VaultError
+from hermes_security.io import read_text
 from persistence import STORE_FAILURES
 from utils import atomic_json_write
 from utils.text import strip_ansi
@@ -74,7 +76,7 @@ def save_completed_result(session) -> None:
         make_user_dir(directory, mode=0o700, parents=True, exist_ok=True)
         atomic_json_write(directory / f"{session.id}.json", record, mode=0o600)
         _result_paths()
-    except OSError:
+    except (OSError, VaultError):  # VaultError: a process holding no key for an encrypted home
         # Preserve live delivery on disk failure, but never silently claim durability.
         logger.warning("Could not retain completed process result %s", session.id, exc_info=True)
 
@@ -113,7 +115,7 @@ def load_completed_results(prefix: str = "") -> dict:
         if not path.stem.startswith(prefix):
             continue
         try:
-            record = json.loads(path.read_text(encoding="utf-8-sig"))
+            record = json.loads(read_text(path, encoding="utf-8-sig"))  # sealed in an encrypted home
             if record["id"] != path.stem or not re.fullmatch(r"proc_[\w]+", record["id"]):
                 continue
             if not _owns_result(owner, record.get("parent_session_id")):
@@ -125,6 +127,6 @@ def load_completed_results(prefix: str = "") -> dict:
             )
             session._completion_event.set()
             results[session.id] = session
-        except (OSError, ValueError, KeyError, TypeError, *STORE_FAILURES):
+        except (OSError, ValueError, KeyError, TypeError, VaultError, *STORE_FAILURES):
             logger.debug("Skipping unreadable process result %s", path.name, exc_info=True)
     return results
