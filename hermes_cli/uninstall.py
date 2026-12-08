@@ -12,6 +12,7 @@ from pm.filesystem import is_junction
 
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.colors import Colors, color
+from hermes_cli.distribution import INSTALL_COMMAND, INSTALL_PS1_URL
 
 def _logger(mark: str, col: str):
     return lambda msg: print(f"{color(mark, col)} {msg}")
@@ -1240,8 +1241,8 @@ def _perform_uninstall(
 
 
 _REINSTALL_HINT = {
-    True: "  iex (irm https://hermes-agent.nousresearch.com/install.ps1)",
-    False: "  curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash"}
+    True: f"  iex (irm {INSTALL_PS1_URL})",
+    False: f"  {INSTALL_COMMAND}"}
 # windows -> [(line, color or None)]
 _RELOAD_HINT = {
     True: [("Open a new terminal (PowerShell / Windows Terminal) to pick up", Colors.YELLOW),

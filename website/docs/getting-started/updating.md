@@ -31,12 +31,18 @@ For a managed source installation:
 hermes update
 ```
 
-A source checkout of the official repository tracks the **stable** channel: the
-latest published `vX.Y.Z` GitHub release (never a draft, prerelease or canary tag),
-checked out at its exact commit. `hermes update` and the Desktop update button move
-only from one release to the next, never commit by commit. Forks and mirrors keep
-tracking their `main` branch. The update prepares dependencies through PM and
-reports configuration changes and process-restart results.
+This fork installs and updates from its own repositories: the GitHub mirror
+[`majorissuerep/hermes-agent`](https://github.com/majorissuerep/hermes-agent) and its
+development forge (`git@git.theincompetent.dev:unpossible/hermes-agent`). A checkout
+whose `origin` is either one tracks the **stable** channel: the highest annotated
+`vX.Y.Z` tag `origin` advertises (lightweight, canary and pre-release tags never
+count), found with `git ls-remote` alone and checked out at its exact commit.
+`hermes update` moves only from one release to the next, never commit by commit.
+Checkouts of any other origin keep tracking their `main` branch. Nothing is ever
+fetched from, merged from or pushed to NousResearch/hermes-agent or an `upstream`
+remote, and `stable` and `main` are the only channels: any other name is refused.
+The update prepares dependencies through PM and reports configuration changes and
+process-restart results.
 
 ```bash
 hermes update --set-channel main     # follow every commit on main instead
@@ -296,10 +302,9 @@ On Windows, a Desktop reopened during packaging is stopped again immediately bef
 
 Run the installer again to repair it. It moves the damaged checkout aside as `hermes-agent.broken-<timestamp>` (nothing is deleted) and clones fresh; your config, sessions and other data live outside the checkout and are kept. The error prints the exact command for your checkout. For the default location it is:
 
-- Linux / macOS / WSL2: `curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash`
-- Windows (PowerShell): `iex (irm https://hermes-agent.nousresearch.com/install.ps1)`
+- Linux / macOS: `curl -fsSL https://raw.githubusercontent.com/majorissuerep/hermes-agent/main/scripts/install.sh | bash`
 
-A checkout installed somewhere else needs its directory passed again (`bash -s -- --dir <path>` on Linux/macOS, `-InstallDir <path>` on Windows), as in the printed command; without it the installer repairs the default location instead.
+A checkout installed somewhere else needs its directory passed again (`bash -s -- --dir <path>`), as in the printed command; without it the installer repairs the default location instead.
 
 Once Hermes works again you can delete the `.broken-*` folder.
 
@@ -417,7 +422,7 @@ hermes update --branch release-candidate
 hermes update --check --branch experimental   # preview behindness only
 ```
 
-If your local checkout is on a different branch, Hermes auto-stashes any uncommitted work, switches HEAD to the target branch, and then pulls. Branches that don't exist locally are auto-tracked from `origin/<name>` (`git checkout -B <name> origin/<name>`). Branches that don't exist anywhere fail cleanly — your stashed changes are restored before exit so you're never stranded in a weird state. The `main`-only fork-upstream sync logic is automatically skipped on non-`main` branches.
+If your local checkout is on a different branch, Hermes auto-stashes any uncommitted work, switches HEAD to the target branch, and then pulls. Branches that don't exist locally are auto-tracked from `origin/<name>` (`git checkout -B <name> origin/<name>`). Branches that don't exist anywhere fail cleanly — your stashed changes are restored before exit so you're never stranded in a weird state.
 
 ### Checkout parked on a feature branch
 
@@ -607,7 +612,7 @@ A few situations stop with a message rather than carry on, because carrying on c
 hermes --version
 ```
 
-Compare against the latest release at the [GitHub releases page](https://github.com/NousResearch/hermes-agent/releases).
+Compare against the latest release at the [GitHub releases page](https://github.com/majorissuerep/hermes-agent/releases).
 
 ### Updating from Messaging Platforms
 

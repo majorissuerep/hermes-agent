@@ -17,6 +17,7 @@ from typing import Optional
 
 from hermes_constants import get_hermes_home
 from hermes_cli.debug_redaction import redact_debug_support_text
+from hermes_cli.distribution import ISSUES_URL
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -647,7 +648,7 @@ def _run_debug_share_nous(args, *, log_lines: int, redact: bool) -> None:
     print("\nShare this private link with the Nous team — only Nous staff "
           "(via Google login) can open it.\n"
           "\nPick up the discussion in:\n"
-          "  GitHub Issues        https://github.com/NousResearch/hermes-agent/issues\n"
+          f"  GitHub Issues        {ISSUES_URL}\n"
           "  Nous Portal Support  https://portal.nousresearch.com/help\n"
           "  Discord              https://discord.gg/NousResearch")
 
