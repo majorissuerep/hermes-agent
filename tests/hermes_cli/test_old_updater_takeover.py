@@ -97,9 +97,12 @@ def test_shipped_post_swap_argv_enters_takeover_before_current_cli(tmp_path):
         "import hermes_bootstrap\nraise AssertionError('current CLI parsed a legacy continuation')\n",
         encoding="utf-8",
     )
-    for relative in ("hermes_bootstrap.py", "hermes_cli/update_handoff.py", "hermes_cli/_old_updater.py"):
+    for relative in ("hermes_bootstrap.py", "hermes_cli/update_handoff.py", "hermes_cli/_old_updater.py",
+                     "hermes_constants.py"):
         shutil.copy2(source / relative, root / relative)
-    shutil.copytree(source / "hermes_agent", root / "hermes_agent", ignore=shutil.ignore_patterns("__pycache__"))
+    # The continuation asks whether the home is encrypted (crypto-free) before it hands over.
+    for package_dir in ("hermes_agent", "hermes_security"):
+        shutil.copytree(source / package_dir, root / package_dir, ignore=shutil.ignore_patterns("__pycache__"))
     (package / "_update_takeover.py").write_text(
         "import json, sys\nfrom pathlib import Path\n"
         "request = json.loads(Path(sys.argv[1]).read_text())\n"
@@ -574,7 +577,7 @@ def test_a_finish_child_that_cannot_start_after_the_commit_is_owed_not_failed(tm
         raise OSError(12, "Cannot allocate memory")
 
     monkeypatch.setattr(update_lock, "UpdateLock", _Lock)
-    monkeypatch.setattr(_update_takeover, "prepare", lambda request: (Path(sys.executable), dict(os.environ)))
+    monkeypatch.setattr(_update_takeover, "prepare", lambda request, key=None: (Path(sys.executable), dict(os.environ)))
     monkeypatch.setattr(update_custody, "popen_post_commit", no_child)
     saved = []
     real_finalize = update_receipt.finalize_pending_update_receipt

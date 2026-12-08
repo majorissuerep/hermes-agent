@@ -62,6 +62,14 @@ def read_home_selection(home: Path) -> Optional[dict[str, Any]]:
     empty YAML is an explicit empty configuration, as in the CLI loader.
     """
     config_path = home / "config.yaml"
+    from pm import sealed_selections
+
+    if sealed_selections.is_sealed(config_path) and not sealed_selections.readable_here(config_path):
+        selection = sealed_selections.supplied(config_path)
+        if selection is None:
+            raise ValueError(f"could not read plugin selection: {config_path} is sealed (an encrypted home) "
+                             "and no Hermes process that unlocked it supplied it")
+        return _parse_home_selection(config_path, lambda _path: selection)
     config_version, read_config_doc, local = _selection_readers(config_path)
     # Stat before the YAML stack: a home without config needs none (PM's own runtime tree has none).
     # Only a missing file means "no config"; a symlink loop or permission error still refuses.

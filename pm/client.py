@@ -235,6 +235,19 @@ def _exchange(process, message, *, callbacks, pause_event):
             monitor.join()
 
 
+def _sealed_selections() -> dict:
+    """The encrypted homes' plugin selection this process can supply (``pm.sealed_selections``): the
+    worker cannot decrypt them. A home list that cannot be enumerated is the worker's to report."""
+    from pm import sealed_selections
+    from pm.plugins_state import dependency_homes
+
+    try:
+        homes = dependency_homes()
+    except ValueError:
+        return {}
+    return sealed_selections.for_request(homes)
+
+
 def _request(operation, arguments, *, callbacks=None, pause_event=None, project_root=None):
     from pm import receipt
     from pm.registry import package_definitions
@@ -253,6 +266,9 @@ def _request(operation, arguments, *, callbacks=None, pause_event=None, project_
         "context": {"repo": str(Path(project_root).absolute() if project_root is not None else paths.repo_root()),
                     "lockfile": str(paths.lockfile_path())},
     }
+    sealed = _sealed_selections()
+    if sealed:
+        message["sealed_selections"] = sealed
     worker = Path(__file__).with_name("worker.py").resolve()
     environment = runtime_environment()
     session = _worker_session.get()

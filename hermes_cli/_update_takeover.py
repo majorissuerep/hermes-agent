@@ -12,8 +12,9 @@ import time
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
-def prepare(request: dict) -> tuple[Path, dict[str, str]]:
-    """Provision the new graph before entering its application interpreter."""
+def prepare(request: dict, key: bytes | None = None) -> tuple[Path, dict[str, str]]:
+    """Provision the new graph before entering its application interpreter. *key*: the encrypted
+    home's key the historical updater handed over (``hermes_cli.update_vault``)."""
     root = Path(request["root"])
     sys.path.insert(0, str(root))
     # The old shim's UI has been frozen since the pull; from here the new
@@ -44,6 +45,11 @@ def prepare(request: dict) -> tuple[Path, dict[str, str]]:
         # generation alone does not prove its Node/Git/tool closure is ready.
         ensure_tools_for_sync()
         from pm.extras import first_generation_selection
+
+        if key is not None:  # PM's runtime cannot read an encrypted home's selection
+            from hermes_cli.update_vault import supply_sealed_selections
+
+            supply_sealed_selections(root, key)
 
         extras = first_generation_selection(root)
         repair_marker = install_state_dir(root) / ".repair-incomplete"
@@ -159,6 +165,7 @@ def main() -> int:
 
     # The takeover syncs dependencies and its update_finish child builds the checkout: hold
     # (or join, inherited from the old updater) the checkout lock, not just the marker (R2).
+    key = _take_handed_key(request)
     lock = UpdateLock(install_root=Path(request["root"]))
     if not lock.acquire():
         print(describe_holder(lock.holder), file=sys.stderr)
@@ -168,7 +175,7 @@ def main() -> int:
     request["update_id"] = update_receipt.current_correlation_id()
     try:
         try:
-            python, env = prepare(request)
+            python, env = prepare(request, key)
             request["receipt"] = update_receipt._current.get().data
             context.write_text(json.dumps(request), encoding="utf-8")
         except Exception as exc:  # health: allow BLE001 -- pre-commit boundary: any preparation failure is the takeover's recorded failure
@@ -176,7 +183,7 @@ def main() -> int:
             _record_failure(request, result, 1, f"historical takeover preparation failed: {exc}")
             return 1
         try:
-            return _run_finish_child(request, context, result, python, env)
+            return _run_finish_child(request, context, result, python, env, key)
         except Exception as exc:  # health: allow BLE001 -- post-commit boundary: the tree moved and the tail is armed
             _record_owed_finish(request, result, f"the update finish child could not run ({exc})")
             return 0
@@ -184,15 +191,25 @@ def main() -> int:
         lock.release()
 
 
-def _run_finish_child(request: dict, context: Path, result: Path, python: Path, env: dict) -> int:
+def _run_finish_child(request: dict, context: Path, result: Path, python: Path, env: dict,
+                      key: bytes | None = None) -> int:
     # This file is new too. Direct execution bypasses normal launch-time
     # update liveness checks while the waiting parent still holds its lock.
     command = [str(python), "-I", "-B", "-X", "utf8", str(Path(request["root"]) / "hermes_cli/update_finish.py"),
                str(context), str(result)]
+    from contextlib import nullcontext
+
     from hermes_cli.update_custody import popen_post_commit
 
-    # update_finish builds the checkout: POSIX lock fd; Windows bound to the job (or leased).
-    with popen_post_commit(command, label="update finish child", cwd=request["root"], env=env) as child:
+    # update_finish builds the checkout: POSIX lock fd; Windows bound to the job (or leased). It opens
+    # an encrypted home with the key handed on.
+    handing = nullcontext(())
+    if key is not None:
+        from hermes_cli.update_vault import key_for_child
+
+        handing = key_for_child(key, env)
+    with handing as key_fds, popen_post_commit(
+            command, label="update finish child", cwd=request["root"], env=env, pass_fds=key_fds) as child:
         try:
             code = child.wait()
         except BaseException:
@@ -201,6 +218,16 @@ def _run_finish_child(request: dict, context: Path, result: Path, python: Path, 
     if code != 0 and not result.is_file():
         _record_failure(request, result, code, f"completion child exited {code} without acknowledgement")
     return code
+
+
+def _take_handed_key(request: dict) -> bytes | None:
+    """The encrypted home's key the historical updater handed over (``hermes_cli.update_vault``): its
+    pre-2.0 fork channel, or the descriptor v1.0.1's post-swap child passes. Nothing is imported without one."""
+    if not (os.environ.get("HERMES_UPDATE_VAULT_CHANNEL") or os.environ.get("HERMES_VAULT_KEY_FD")):  # health: allow HX002 -- the handoff variables, read without importing their modules
+        return None
+    from hermes_cli.update_vault import take_update_key
+
+    return take_update_key(request.get("home") or os.environ.get("HERMES_HOME") or "")
 
 
 def _record_owed_finish(request: dict, result: Path, detail: str) -> None:

@@ -81,10 +81,27 @@ def _restore_plan(data):
     return UpdatePlan(**values)
 
 
+def _open_encrypted_home(root: Path) -> None:
+    """Open an encrypted home with the key the takeover handed on, before anything here reads it (the
+    receipt and the bootstrap read settings): its crypto stack comes from the selected generation."""
+    import os
+
+    if not os.environ.get("HERMES_VAULT_KEY_FD"):  # health: allow HX002 -- hermes_security.handoff's variable: no key was handed on
+        return
+    from hermes_constants import get_hermes_home
+    from pm.environments import activate_dependencies
+
+    activate_dependencies(root)
+    from hermes_cli.encrypted_home_gate import unlock_for_update
+
+    unlock_for_update(get_hermes_home())
+
+
 def main(context: Path, result: Path) -> int:
     request = json.loads(context.read_text(encoding="utf-8-sig"))
     root = Path(request["root"])
     sys.path.insert(0, str(root))
+    _open_encrypted_home(root)
     from hermes_cli import update_receipt
 
     token = request.get("windows_resume")

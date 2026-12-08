@@ -31,7 +31,14 @@ def prepare_child_key(home: Path | str) -> tuple[int, dict[str, str]] | None:
 
     if vault_home(home) is None:
         return None
-    key = require_unlocked(home).master_key
+    return pipe_key(require_unlocked(home).master_key)
+
+
+def pipe_key(key: bytes) -> tuple[int, dict[str, str]]:
+    """``(read_fd, env additions)`` carrying *key* to one child; the caller closes ``read_fd`` after
+    the spawn. Crypto-free: an update's stdlib stage forwards a key it cannot use this way."""
+    if len(key) != _KEY_BYTES:
+        raise VaultError("A handed-over key must be a 32-byte key")
     read_fd, write_fd = os.pipe()
     try:
         os.write(write_fd, key)  # 32 bytes into an empty pipe never blocks

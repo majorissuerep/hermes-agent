@@ -75,8 +75,10 @@ def _ask_passphrase(shown: str) -> str | None:
 def _unlock(owner: Path, shown: str) -> None:
     from hermes_security.errors import VaultError, WrongPassphraseError
     from hermes_security.handoff import take_inherited_key
-    from hermes_security.vault import adopt_key, unlock
+    from hermes_security.vault import adopt_key, unlock, unlocked_for
 
+    if unlocked_for(owner) is not None:
+        return  # an update stage or a relaunch already opened it in this process
     try:
         key = take_inherited_key()
         if key is not None:
@@ -93,6 +95,23 @@ def _unlock(owner: Path, shown: str) -> None:
                 "  Start Hermes again and enter the passphrase you chose for this home.")
     except VaultError as exc:
         _refuse(f"✗ The encrypted home {shown} cannot be unlocked: {exc}. Nothing was changed.")
+
+
+def unlock_for_update(home: Path) -> bool:
+    """Unlock the encrypted *home* for an update stage, with the key a parent handed over or the
+    passphrase asked at the terminal; False (the reason printed) when it stays locked. Never exits:
+    the update has already moved the checkout, so a locked home leaves its follow-ups owed."""
+    from hermes_constants import display_hermes_home
+    from hermes_security.detect import vault_home
+
+    owner = vault_home(home)
+    if owner is None:
+        return False
+    try:
+        _unlock(owner, display_hermes_home(home))
+    except SystemExit:
+        return False
+    return True
 
 
 def _finish_interrupted_conversion(home: Path) -> None:

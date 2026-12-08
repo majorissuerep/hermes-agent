@@ -52,6 +52,9 @@ def _serve(request, receive, wire, pause):
     if "environment" in request:  # a shared worker: this request's environment, not the first one's
         os.environ.clear()
         os.environ.update(request["environment"])
+    from pm import sealed_selections
+
+    sealed_selections.supply(request.get("sealed_selections"))  # this runtime cannot decrypt them itself
     context = request["context"]
     paths_mod: Any = paths
     paths_mod.repo_root = lambda: Path(context["repo"])

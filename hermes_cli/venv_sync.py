@@ -57,6 +57,8 @@ def check_runtime(project_root: Path) -> str | None:
 
     if (Path(project_root) / ".git").exists() and read_install_stamp(project_root).get("updateMechanism") != "self":
         return None  # A developer's checkout does not owe managed products.
+    if _sealed_selection_unreadable():
+        return None  # an encrypted home left locked (`--version`, `pm`): PM cannot read its selection
 
     problems = pm.activate()
     if not problems:
@@ -573,6 +575,11 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
         stamp = read_install_stamp(root)
     if stamp.get("updateMechanism") != "self":
         return None  # Developer checkouts and packaged runtimes retain their owner.
+    if _sealed_selection_unreadable():
+        # An encrypted home: PM reads its plugin selection only from a process that unlocked it, so
+        # this check runs again once the startup gate has (finish_after_unlock), not degraded here.
+        _DEFERRED_UNTIL_UNLOCKED.add(root)
+        return None
 
     import pm
     from hermes_cli._launchers import resolve_store_python
@@ -643,6 +650,41 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
         print("hermes: a source update is unfinished; run `hermes update` from a shell to finish it",
               file=sys.stderr, flush=True)
     return None
+
+
+#: Installs whose launch check waits for the startup gate (``prepare_launch`` -> ``finish_after_unlock``).
+_DEFERRED_UNTIL_UNLOCKED: set[Path] = set()
+
+
+def _sealed_selection_unreadable() -> bool:
+    from pm import sealed_selections
+    from pm.plugins_state import dependency_homes
+
+    return bool(sealed_selections.unreadable(dependency_homes()))
+
+
+def finish_after_unlock(project_root: Path, argv: list[str]) -> None:
+    """The launch check :func:`prepare_launch` deferred for an encrypted home, now that the startup gate
+    unlocked it: sync the dependencies and finish an owed update tail. A relaunch onto the synced
+    interpreter takes the key along (``hermes_security.handoff``), so the passphrase is asked once."""
+    import sys
+
+    root = Path(project_root).resolve()
+    if root not in _DEFERRED_UNTIL_UNLOCKED or _sealed_selection_unreadable():
+        return
+    _DEFERRED_UNTIL_UNLOCKED.discard(root)
+    python = prepare_launch(root, argv)
+    if python is None:
+        return
+    from hermes_constants import get_hermes_home
+    from hermes_security.handoff import prepare_child_key
+
+    handoff = prepare_child_key(get_hermes_home())
+    if handoff is not None:
+        os.environ.update(handoff[1])  # the descriptor is inheritable and survives the exec
+    main_spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+    command = relaunch_command(python, root, sys.argv, sys.orig_argv, getattr(main_spec, "name", None))
+    os.execv(str(python), command)
 
 
 def _prepare_borrowed_launch(root: Path, owner: Path, *, current: bool) -> Path | None:
@@ -746,13 +788,18 @@ def _finish_source_update(root: Path, *, current: bool, pending: Path) -> None:
     # contender never sees the checkout free while it builds. A child the job refuses never runs:
     # the tail stays owed.
     charged_over = _charge_completion_attempt(root)
+    env = activation_environment(root)
+    handoff = _unlocked_key_handoff()
     try:
+        if handoff is not None:
+            env.update(handoff[1])  # an encrypted home's maintenance opens it with this key
         code = run(
             [sys.executable, "-I", "-B", "-u",
              str(root / "hermes_cli/source_completion.py"),
              "--source", str(root), "--finish-update",
              *(("--desktop",) if desktop else ())],
-            inherit_lock=True, cwd=root, env=activation_environment(root), stdout=sys.__stderr__,
+            inherit_lock=True, cwd=root, env=env, stdout=sys.__stderr__,
+            **({"pass_fds": (handoff[0],)} if handoff is not None else {}),
         ).returncode
     except CustodyRefused as exc:
         print(f"hermes: {exc.reason}", file=sys.stderr, flush=True)
@@ -764,6 +811,9 @@ def _finish_source_update(root: Path, *, current: bool, pending: Path) -> None:
         # A child that could not be spawned did not spend a completion attempt.
         _refund_completion_attempt(root, charged_over)
         raise
+    finally:
+        if handoff is not None:
+            os.close(handoff[0])
     if code != 0:
         # Already charged; the backoff window runs from this failure, not from the start.
         with suppress(OSError):
@@ -772,6 +822,24 @@ def _finish_source_update(root: Path, *, current: bool, pending: Path) -> None:
             "source update completion failed; run `hermes update` to finish it"
         )
     clear_completion(root)
+
+
+def _unlocked_key_handoff() -> tuple[int, dict[str, str]] | None:
+    """The key handoff for the update tail when this launch unlocked an encrypted home (only after the
+    startup gate: ``finish_after_unlock``); None for a plain or still locked home."""
+    import sys
+
+    vault = sys.modules.get("hermes_security.vault")
+    if vault is None:
+        return None
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    if vault.unlocked_for(home) is None:
+        return None
+    from hermes_security.handoff import prepare_child_key
+
+    return prepare_child_key(home)
 
 
 def _sync_source_dependencies(root: Path, *, arm: bool, borrowed_from: Path | None = None) -> None:

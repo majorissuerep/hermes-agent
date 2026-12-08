@@ -188,6 +188,7 @@ def _quarantine_stamp_ms(stale: Path) -> int | None:
 
 def _recover_update_debts_on_startup() -> None:
     """The startup half of a previous update, run on every launch before dispatch."""
+    _finish_launch_after_unlock()
     # Dependency recovery already ran before imports. Report any fleet restart
     # still owed by a previous update without restarting services here.
     if "update" not in sys.argv[1:]:
@@ -201,6 +202,19 @@ def _recover_update_debts_on_startup() -> None:
     # Unconditional: recover() itself skips the PARSED `update`/`gateway run` commands; a raw argv
     # value equal to "update" (`--resume update`) is no reason to strand paused gateways.
     _recover_paused_gateways()  # a killed `hermes update` left gateways paused (Windows)
+
+
+def _finish_launch_after_unlock() -> None:
+    """The dependency check and owed update tail an encrypted home defers until the startup gate has
+    unlocked it (``venv_sync.finish_after_unlock``); it degrades like the bootstrap's own check."""
+    try:
+        from hermes_cli.venv_sync import finish_after_unlock
+        from pm.paths import install_root
+
+        finish_after_unlock(install_root(), sys.argv[1:])
+    except Exception as exc:  # health: allow BLE001 -- startup boundary: like the bootstrap's own check, a failed sync or tail degrades to the selected generation
+        print(f"hermes: source-update completion failed: {exc}; "
+              "running with the previous dependencies — run `hermes update` to finish it", file=sys.stderr)
 
 
 def _cleanup_quarantined_exes(scripts_dir: Path | None = None) -> None:

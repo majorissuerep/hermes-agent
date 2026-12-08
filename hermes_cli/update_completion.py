@@ -7,6 +7,7 @@ parent never imports application helpers from the replacement checkout.
 from __future__ import annotations
 
 import codecs
+from contextlib import contextmanager, nullcontext
 import json
 import os
 import runpy
@@ -76,7 +77,8 @@ def run_completion(request: dict) -> dict:
     env = dict(os.environ, HERMES_HOME=request["home"], PYTHONUNBUFFERED="1")
     for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
         env.pop(key, None)
-    with tempfile.TemporaryDirectory(prefix="hermes-completion-") as directory:
+    with tempfile.TemporaryDirectory(prefix="hermes-completion-") as directory, \
+            _handed_key(request["home"], env) as key_fds:
         request_path = Path(directory) / "request.json"
         result_path = Path(directory) / "result.json"
         request = {**request, "stdout_isatty": sys.stdout.isatty()}
@@ -103,7 +105,7 @@ def run_completion(request: dict) -> dict:
             command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             stdin=subprocess.PIPE if os.name == "nt" else None,
             # detached-spawn: ok — awaited; holds the checkout lock fd so an update finishes atomically even if this parent dies
-            **({"start_new_session": True, "pass_fds": checkout_lock_fds(root)} if os.name == "posix" else
+            **({"start_new_session": True, "pass_fds": (*checkout_lock_fds(root), *key_fds)} if os.name == "posix" else
                {"creationflags": subprocess.CREATE_NO_WINDOW | CREATE_SUSPENDED}))
         if os.name == "nt":
             proc.stdin.close()  # immediate EOF, never a wait no writer can end
@@ -167,6 +169,42 @@ def run_completion(request: dict) -> dict:
             return {"exit_code": code or 1, "receipt": None, "windows_resume": None,
                     "error": f"{exc} (the completion process exited {code})"}
         return result
+
+
+@contextmanager
+def _handed_key(home: str, env: dict):
+    """The ``pass_fds`` handing the bootstrap child the key of *home*'s encrypted home, when this
+    updater unlocked it; ``()`` otherwise. Only modules this process loaded before the swap are used
+    (its startup gate loaded the vault and the handoff)."""
+    vault = sys.modules.get("hermes_security.vault")
+    unlocked = vault.unlocked_for(home) if vault is not None else None
+    if unlocked is None:
+        yield ()
+        return
+    read_fd, additions = sys.modules["hermes_security.handoff"].pipe_key(unlocked.master_key)
+    env.update(additions)
+    try:
+        yield (read_fd,)
+    finally:
+        os.close(read_fd)
+
+
+def _take_handed_key(request: dict) -> bytes | None:
+    """The encrypted home's key the updater handed this bootstrap (``hermes_cli.update_vault``): over the
+    pre-2.0 fork channel or ``hermes_security.handoff``'s descriptor. Nothing is imported without one."""
+    if not (os.environ.get("HERMES_UPDATE_VAULT_CHANNEL") or os.environ.get("HERMES_VAULT_KEY_FD")):  # health: allow HX002 -- the handoff variables, read without importing their modules
+        return None
+    from hermes_cli.update_vault import take_update_key
+
+    return take_update_key(request.get("home") or os.environ.get("HERMES_HOME", ""))
+
+
+def _key_for_child(key: bytes | None, env: dict):
+    if key is None:
+        return nullcontext(())
+    from hermes_cli.update_vault import key_for_child
+
+    return key_for_child(key, env)
 
 
 def _resume_receipt(data: dict) -> None:
@@ -341,6 +379,9 @@ def _prepare(request: dict, request_path: Path, result_path: Path) -> int:
 
     root = Path(request["source"])
     update_id = request["receipt"]["update_id"]
+    # An encrypted home's key, from the updater (whatever release it is): PM needs the homes' sealed
+    # plugin selection read for it, and the prepared child's startup gate adopts the key.
+    key = _take_handed_key(request)
     if sys.platform == "win32":
         # Windows (review L3): a bootstrap child the update's job refused runs outside the job
         # and outlives a killed owner, so it joins the checkout lock before anything below
@@ -366,6 +407,10 @@ def _prepare(request: dict, request_path: Path, result_path: Path) -> int:
                 # This file runs from the new tree, so its lockfile carries the new
                 # pins; tools (incl. bumped uv/python) land before the sync uses them.
                 ensure_tools_for_sync()
+                if key is not None:
+                    from hermes_cli.update_vault import supply_sealed_selections
+
+                    supply_sealed_selections(root, key)
                 # An update never fails because of a plugin: misfits are disabled and reported. A
                 # pre-PM tree that reached this code with no recorded selection carries its old venv.
                 pm.sync_venv(first_generation_selection(root), explicit=True, project_root=root,
@@ -390,9 +435,11 @@ def _prepare(request: dict, request_path: Path, result_path: Path) -> int:
     # and dependency graph. No application maintenance runs in this bootstrap.
     from hermes_cli.update_lock import checkout_lock_fds
 
-    # health: allow HX006 -- the prepared completion child is the update's build; it runs to the end
-    code = _exit_status(subprocess.call(command, cwd=root, env=activation_environment(root),
-                                        pass_fds=checkout_lock_fds(root)))
+    env = activation_environment(root)
+    with _key_for_child(key, env) as key_fds:
+        # health: allow HX006 -- the prepared completion child is the update's build; it runs to the end
+        code = _exit_status(subprocess.call(command, cwd=root, env=env,
+                                            pass_fds=(*checkout_lock_fds(root), *key_fds)))
     if not result_path.exists():
         return _settle_after_commit(request, result_path, "completion",
                                     f"the completion process exited {code} without a result")
@@ -540,6 +587,11 @@ def _finish(request: dict, result_path: Path) -> int:
     _resume_receipt(request["receipt"])
     accept_worker_receipt(request.get("pm_receipt"), request["receipt"]["update_id"])
     update_receipt.record_stage("deps", "success")  # only a completed PM preparation reaches --prepared
+    if os.environ.get("HERMES_VAULT_KEY_FD"):  # health: allow HX002 -- hermes_security.handoff's variable: the bootstrap handed an encrypted home's key on
+        from hermes_cli.encrypted_home_gate import unlock_for_update
+        from hermes_constants import get_hermes_home
+
+        unlock_for_update(get_hermes_home())
     code, reason = 0, "source update completion"
     try:
         if not _complete_selected(request):

@@ -121,8 +121,9 @@ def _historical_context() -> tuple[dict, list[dict], Any]:
     }, resumes, receipt_slot
 
 
-def _run_child(request: dict) -> tuple[int, dict]:
-    """One JSON exchange; the old process never imports the updated graph."""
+def _run_child(request: dict, pass_fds: tuple[int, ...] = ()) -> tuple[int, dict]:
+    """One JSON exchange; the old process never imports the updated graph. *pass_fds*: descriptors the
+    takeover inherits besides the checkout lock (an encrypted home's handed-over key)."""
     root = Path(__file__).resolve().parents[1]
     home = os.environ.get("HERMES_HOME")
     constants = sys.modules.get("hermes_constants")
@@ -154,7 +155,7 @@ def _run_child(request: dict) -> tuple[int, dict]:
         context.write_text(json.dumps(request), encoding="utf-8")
         code = _run_in_custody(
             [sys.executable, "-I", "-S", "-B", "-X", "utf8", str(root / "hermes_cli/_update_takeover.py"),
-             str(context), str(result)], root, cwd=root, env=env,
+             str(context), str(result)], root, cwd=root, env=env, **({"pass_fds": pass_fds} if pass_fds else {}),
         )
         completed = json.loads(result.read_text(encoding="utf-8-sig")) if result.is_file() else {}
         if not isinstance(completed, dict):
@@ -175,7 +176,10 @@ def _run_in_custody(argv: list, root: Path, **kwargs) -> int:
         # the rest of a committed update (sync + build), and it holds the checkout lock fd, so the
         # checkout stays locked for as long as it runs, even past this updater's death.
         # health: allow HX006 -- unbounded by design: the update's own supervised child
-        return subprocess.run(argv, **kwargs, **_checkout_custody(root)).returncode  # noqa: PLW1510 -- forwarding wrapper: callers pass subprocess kwargs via **kwargs (check may arrive through it); an explicit check=False would raise TypeError
+        custody_fds = _checkout_custody(root).get("pass_fds", ())
+        if custody_fds:
+            kwargs["pass_fds"] = tuple(dict.fromkeys((*kwargs.get("pass_fds", ()), *custody_fds)))
+        return subprocess.run(argv, **kwargs).returncode  # noqa: PLW1510 -- forwarding wrapper: callers pass subprocess kwargs via **kwargs (check may arrive through it); an explicit check=False would raise TypeError
     proc = subprocess.Popen(argv, creationflags=lock.CREATE_SUSPENDED, **kwargs)
     try:
         refusal = bind(proc)

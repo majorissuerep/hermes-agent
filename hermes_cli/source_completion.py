@@ -212,6 +212,11 @@ def main(argv: list[str] | None = None) -> int:
         from pm.environments import activate_dependencies
 
         activate_dependencies(root)
+        if _handed_key_fd():  # an encrypted home's maintenance reads its sealed state with it
+            from hermes_cli.encrypted_home_gate import unlock_for_update
+            from hermes_constants import get_hermes_home
+
+            unlock_for_update(get_hermes_home())
         if args.finish_update:
             # A source update that never reached its own completion -- a
             # pre-handoff release cannot flip during `hermes update`, so its
@@ -244,9 +249,18 @@ def main(argv: list[str] | None = None) -> int:
 
     # Called inside an update tree (venv_sync's interrupted-update finish), the prepared child
     # keeps the checkout lock this bootstrap inherited.
-    fds = checkout_lock_fds(root)
+    fds = (*checkout_lock_fds(root), *_handed_key_fd())
     return subprocess.call(command, cwd=root, env=activation_environment(root),
                            **({"pass_fds": fds} if fds else {}))
+
+
+def _handed_key_fd() -> tuple[int, ...]:
+    """The encrypted home's key a launch handed this bootstrap (``hermes_security.handoff``): it goes on,
+    unread, to the prepared interpreter, whose maintenance opens the home with it."""
+    import os
+
+    value = os.environ.get("HERMES_VAULT_KEY_FD", "")  # health: allow HX002 -- hermes_security.handoff's variable, read without importing it
+    return (int(value),) if value.isdigit() else ()
 
 
 if __name__ == "__main__":

@@ -433,6 +433,9 @@ _UPDATE_DEPENDENCIES = (
     "hermes_security/errors.py",
     "hermes_security/io.py",
     "hermes_security/detect.py",  # io's sealed-file test
+    # The update carries an encrypted home's key to its completion children, which open the home.
+    "hermes_security/handoff.py",
+    "hermes_cli/encrypted_home_gate.py",
     "agent/proxy_bypass.py",  # update_proxy_env reads NO_PROXY entries with it
     "hermes_cli/relay_plugin_migrate.py",
     "hermes_cli/macos_tcc_anchor.py",
