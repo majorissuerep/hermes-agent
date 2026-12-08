@@ -63,7 +63,7 @@ def _save_boots(boots: list[float], path=None) -> None:
     with contextlib.suppress(OSError):
         path = path or _state_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        sealed_io.write_text(path, json.dumps({"boots": boots}))
+        sealed_io.write_text(path, json.dumps({"boots": boots}), encoding="utf-8")
 
 
 def _chain_gap(window_seconds: int, max_gap_seconds: int) -> float:
@@ -194,4 +194,4 @@ def _save_notice_state(boots: list[float], sent: list[float], path, start: Optio
         state["start"] = start
     with contextlib.suppress(OSError):
         path.parent.mkdir(parents=True, exist_ok=True)
-        sealed_io.write_text(path, json.dumps(state))
+        sealed_io.write_text(path, json.dumps(state), encoding="utf-8")
