@@ -10,6 +10,11 @@ def test_an_encrypted_fork_home_continues_after_the_reset():
     pass
 
 
+@scenario(FEATURE, "credentials for a retired provider survive")
+def test_credentials_for_a_retired_provider_survive():
+    pass
+
+
 @scenario(FEATURE, "a wrong passphrase changes nothing")
 def test_a_wrong_passphrase_changes_nothing():
     pass

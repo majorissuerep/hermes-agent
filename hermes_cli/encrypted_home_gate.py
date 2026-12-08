@@ -96,19 +96,29 @@ def _unlock(owner: Path, shown: str) -> None:
 
 
 def open_home(argv: list[str]) -> None:
-    """Refuse a home a newer Hermes wrote, then unlock an encrypted one (or refuse it)."""
+    """Open this process's home: refuse settings this build cannot vouch for, unlock an encrypted
+    home (or refuse it), and say which stored settings this build will not use."""
     from hermes_cli.newer_home_guard import refuse_newer_home
 
     refuse_newer_home(argv)
     if any(arg in _ALLOWED for arg in argv[:1]):
         return
-    from hermes_constants import display_hermes_home, get_hermes_home
-    from hermes_security.detect import HomeEncryption, home_encryption, vault_home
+    from hermes_cli.retired_providers import tell_retired_providers
+    from hermes_constants import get_hermes_home
+    from hermes_security.detect import HomeEncryption, home_encryption
 
     home = get_hermes_home()
     state = home_encryption(home)
-    if state is HomeEncryption.PLAIN:
-        return
+    if state is not HomeEncryption.PLAIN:
+        _open_encrypted(home, state)
+        refuse_newer_home(argv)  # its settings version was sealed until now
+    tell_retired_providers(argv, home)
+
+
+def _open_encrypted(home: Path, state) -> None:
+    from hermes_constants import display_hermes_home
+    from hermes_security.detect import HomeEncryption, vault_home
+
     shown = display_hermes_home(home)
     owner = vault_home(home)
     if state is HomeEncryption.LOST_KEYS or owner is None:
@@ -118,7 +128,6 @@ def open_home(argv: list[str]) -> None:
     from hermes_security.sqlite import guard_stdlib_connect
 
     guard_stdlib_connect()  # no database of this home may now be created or opened in the clear
-    refuse_newer_home(argv)  # its settings version was sealed until now
 
 
 def prompt_history(path: Path):

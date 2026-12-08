@@ -11,12 +11,14 @@ from pytest_bdd import given, parsers, then, when
 
 from tests.acceptance.drivers.builds import Home, home_processes
 from tests.acceptance.steps.compatibility import home_bytes
-from tests.acceptance.steps.unlock import unlocked_run
+from tests.acceptance.steps.unlock import run_fork, unlocked_run
 from tests.acceptance.steps.world import World
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text
 from tests.waiting import wait_until
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+# The only earlier fork build a committed fixture home comes from.
+_FORK_BUILD = "395a0c5af1"
 _ENVELOPE = b"HRMVAULT\0"
 
 
@@ -105,3 +107,32 @@ def unlock_refused(world: World) -> None:
     assert code not in (0, None), f"the build ran with a wrong passphrase:\n{screen[-1500:]}"
     assert "passphrase" in said or "password" in said, f"the refusal does not say the passphrase was wrong:\n{screen[-1500:]}"
     assert not world.model.main_requests(), "the build reached the model without unlocking"
+
+
+@given("an encrypted fork home holding a credential for a provider the normalized build does not offer")
+def fork_home_with_retired_credential(world: World) -> None:
+    manifest = _manifest(_FORK_BUILD)
+    assert manifest.get("retired_provider"), "the fixture holds no credential for a retired provider"
+    old_fork_home(world, _FORK_BUILD, manifest["passphrase"])
+
+
+@when("the user starts the normalized build on that home and unlocks it")
+def start_and_unlock_it(world: World) -> None:
+    start_and_unlock(world, world.snapshots["manifest"]["passphrase"])
+
+
+@then("the credential for that provider is still stored")
+def retired_credential_stored(world: World) -> None:
+    manifest = world.snapshots["manifest"]
+    shown = run_fork(world, "config", "get", manifest["retired_credential_env"], "--raw", timeout=120)
+    assert shown.returncode == 0, f"the credential is gone:\n{shown.output[-1500:]}"
+    assert manifest["retired_credential"] in shown.stdout, f"the stored credential changed:\n{shown.output[-1500:]}"
+
+
+@then("the user is told that provider is not available in this build")
+def told_retired(world: World) -> None:
+    said = " ".join(world.outcome.output.split())
+    provider = world.snapshots["manifest"]["retired_provider"]
+    assert world.outcome.returncode == 0, f"the build did not start on that home:\n{said[-1500:]}"
+    assert provider in said and "not available in this build" in said, (
+        f"the user was not told that {provider} is not available:\n{said[-1500:]}")
