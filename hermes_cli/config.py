@@ -1181,6 +1181,8 @@ def migrate_config(interactive: bool = True, quiet: bool = False) -> dict[str, A
     stamp_missing_config()  # a missing config.yaml reads as current below: stamp its legacy browser settings
     # Validate before any side effect: sanitize_env_file() rewrites .env, never for refused (malformed) YAML.
     stamp, latest_ver = read_config_version_stamp(raise_on_parse_error=True)
+    from hermes_cli.settings_lineage import effective_stamp, record_upstream_lineage
+    stamp = effective_stamp(stamp)  # an earlier fork build's 52 is 51
     current_ver = 0 if stamp is None else stamp
 
     try:
@@ -1198,6 +1200,7 @@ def migrate_config(interactive: bool = True, quiet: bool = False) -> dict[str, A
     # Imported lazily because the steps call back into this module.
     from hermes_cli.config_migrations import (
         SUPPORT_FLOOR_VERSION, disable_suspicious_mcp_servers, run_migrations, support_floor_message)
+    from hermes_cli.config_migrations_browser import drop_retired_browser_keys
 
     has_explicit_version = stamp is not None
     floor_refused = (
@@ -1220,6 +1223,8 @@ def migrate_config(interactive: bool = True, quiet: bool = False) -> dict[str, A
 
     if not newer:
         disable_suspicious_mcp_servers(results, quiet)
+    if not (newer or floor_refused) and (failed is None or failed > 52):
+        drop_retired_browser_keys(results, quiet)
     _warn_invalid_platform_toolsets(results, quiet)
 
     if stamp_to is not None and current_ver < stamp_to and not quiet and not floor_refused:
@@ -1250,6 +1255,8 @@ def migrate_config(interactive: bool = True, quiet: bool = False) -> dict[str, A
         config = read_raw_config()
         config["_config_version"] = stamp_to
         _persist_migration(config)
+    if failed is None and not (newer or floor_refused):
+        record_upstream_lineage()
 
     missing_skill_config = get_missing_skill_config_vars()
     if missing_skill_config and interactive and not quiet and not newer:

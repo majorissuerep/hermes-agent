@@ -146,6 +146,49 @@ def adopt_agent_browser_env(home, config: dict) -> list[str]:
     return moved
 
 
+def _drop_retired_keys(browser: dict, added: list, messages: list, notices: list) -> None:
+    """Pop ``browser.backend`` and ``browser.extension_control`` from *browser*, noting what went."""
+    if "backend" in browser:
+        backend = browser.pop("backend")
+        # YAML 1.1 reads an unquoted `off` as False; core treated that as off too.
+        if backend is False or (isinstance(backend, str) and backend.strip().lower() == "off"):
+            # config_added is what `hermes update` re-surfaces on its quiet path, so the notice rides in it.
+            note = ("removed browser.backend: off — the built-in browser tools are gone and browser_exec is the "
+                    "browser now; to turn browsing off, disable the `browser` toolset in `hermes tools`")
+            added.append(note)
+            messages.append(f"  ✓ {note[0].upper()}{note[1:]}.")
+            notices.append(f"{note[0].upper()}{note[1:]}.")
+        else:
+            added.append(_backend_removed_note(backend))
+    if "extension_control" in browser:
+        browser.pop("extension_control")
+        added.append("removed browser.extension_control")
+
+
+def drop_retired_browser_keys(results: dict[str, Any], quiet: bool) -> None:
+    """Step 52's key removal on every migration pass, whatever the stamp says.
+
+    Earlier fork builds stamped 52 for another change, so a stamp of 52 does not prove step 52 ran
+    (``hermes_cli.settings_lineage`` reads an encrypted fork home's 52 as 51; a plaintext copy of one
+    carries no such evidence). Both keys are read by nothing since step 52, so dropping them again
+    changes no behaviour. The step's other half, moving AGENT_BROWSER_* settings, is value-based and
+    stays a one-time step."""
+    from hermes_cli.config_migrations import _persist_migration, read_raw_config
+
+    config = read_raw_config()
+    browser = config.get("browser")
+    if not isinstance(browser, dict) or not ({"backend", "extension_control"} & browser.keys()):
+        return
+    added, messages, notices = [], [], []
+    _drop_retired_keys(browser, added, messages, notices)
+    _persist_migration(config)
+    results["config_added"].extend(added)
+    results.setdefault("notices", []).extend(notices)
+    if not quiet:
+        for message in messages:
+            print(message)
+
+
 def migrate_to_52(results: dict[str, Any], quiet: bool) -> None:
     # 51 -> 52: agent-browser and the built-in browser_* tools left Hermes; browser_exec is the only
     # browser. `browser.backend` chose between the two, so it is dropped (an `off`, the opt-out of
@@ -165,21 +208,7 @@ def migrate_to_52(results: dict[str, Any], quiet: bool) -> None:
     browser = config.get("browser") if isinstance(config.get("browser"), dict) else {}
     # notices: what the user must read even when nothing prints this migration (boot runs it quietly).
     added, messages, notices = [], [], []
-    if "backend" in browser:
-        backend = browser.pop("backend")
-        # YAML 1.1 reads an unquoted `off` as False; core treated that as off too.
-        if backend is False or (isinstance(backend, str) and backend.strip().lower() == "off"):
-            # config_added is what `hermes update` re-surfaces on its quiet path, so the notice rides in it.
-            note = ("removed browser.backend: off — the built-in browser tools are gone and browser_exec is the "
-                    "browser now; to turn browsing off, disable the `browser` toolset in `hermes tools`")
-            added.append(note)
-            messages.append(f"  ✓ {note[0].upper()}{note[1:]}.")
-            notices.append(f"{note[0].upper()}{note[1:]}.")
-        else:
-            added.append(_backend_removed_note(backend))
-    if "extension_control" in browser:
-        browser.pop("extension_control")
-        added.append("removed browser.extension_control")
+    _drop_retired_keys(browser, added, messages, notices)
     moved, pinned = move_agent_browser_env(Path(get_hermes_home()), browser)
     for note in pinned:
         added.append(note)
