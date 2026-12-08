@@ -2,18 +2,18 @@
   "note": "The key material of tests/acceptance/fixtures/old-fork-home-395a0c5af1 after fork build 395a0c5af1 changed its passphrase (hermes_security.passphrase.change_passphrase): v2 metadata wrapping the same master key.",
   "passphrase": "battery staple",
   "meta": {
-    "authentication": "En4JJxErMsflojfUVN7onc8r43F6D_TBAuB5maRctZ4=",
+    "authentication": "0JNiPosh4ALJz2FEsheiHMnSNJi1xwW_1GhDH2fSSBk=",
     "passphrase": {
       "kdf": "scrypt",
       "kdf_n": 32768,
       "kdf_p": 1,
       "kdf_r": 8,
-      "nonce": "rW99XQw3usw0TQQl",
-      "salt": "w31iyEx5MqR5hU3uTzYG4pkFMQqYFcTaqFsolKVW-L0=",
-      "sealed": "jSa5zFPxw2qg5bEOb5-_5M7CvB8pa3wzEBdbJ_GGQfAb0Kx25CM5AtjpXPQ7Zsch"
+      "nonce": "cg7kCs99QwmSKdvv",
+      "salt": "0GjuePjalCS3PjMP9AwNkEhXaLHcT73E-SlQ8yeXArA=",
+      "sealed": "IrOp2dgR_2f-6aRxF1TmiB68fm-T_dmtr6mkwU7bGRW3eUYHq6M6qYduDtodKYNq"
     },
-    "salt": "Ed3boqDbH9WLuHptfPU_YUMzKJmy7R1WzhrEOA0tmyk=",
-    "verifier": "hXledy0X4YhFcSGbq9rcUqsIgEBHVLqZbK9wAHloKIarWOAp3-I_Ro6I4V9GfMBREt40TQ==",
+    "salt": "dZJzRmV5UaJXRTCMLSyhIifXkz2kQa8g8uhjuKDlW88=",
+    "verifier": "CUGpCMZcThWXY9g5ehoKMuk1IHCL4t5HcIue1B2So1FV52mHHT0TKkvVFDKR15e3ruwiXg==",
     "version": 2
   }
 }

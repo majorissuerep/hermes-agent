@@ -433,7 +433,7 @@ def load_env_file(env_path: Path, *, for_overwrite_check: bool = False) -> dict[
     from hermes_security.io import open_binary
 
     try:
-        with open_binary(env_path) as handle:  # decrypted in an encrypted home
+        with open_binary(env_path, opener=open) as handle:  # decrypted in an encrypted home
             raw = handle.read()
     except OSError:
         # Gone or unreadable: drop any entry so a stale map cannot outlive the file. A read is no

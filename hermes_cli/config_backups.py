@@ -109,7 +109,7 @@ def load_newest_good_backup(config_path: Path) -> Optional[dict]:
     try:
         from hermes_security.io import open_text
         from utils import fast_safe_load
-        with open_text(newest[0], encoding="utf-8") as f:
+        with open_text(newest[0], encoding="utf-8", opener=open) as f:
             data = fast_safe_load(f)
     except Exception as exc:
         logger.warning("Last-known-good backup %s is unreadable: %s", newest[0], exc)

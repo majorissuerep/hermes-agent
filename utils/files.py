@@ -923,7 +923,7 @@ def load_yaml_file_readonly(path: str | Path) -> Any:
         return cached[1]
     from hermes_security.io import open_text  # health: allow HX018 -- encryption at rest: the atomic writers and YAML readers are every sealed file's path; hermes_security.io is crypto-free until a sealed file is met
 
-    with open_text(path, encoding="utf-8") as f:
+    with open_text(path, encoding="utf-8", opener=open) as f:
         data = fast_safe_load(f)
     with _YAML_FILE_CACHE_LOCK:
         _YAML_FILE_CACHE[key] = (sig, data)

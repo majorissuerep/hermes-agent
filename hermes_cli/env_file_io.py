@@ -19,7 +19,7 @@ from utils import atomic_replace, mkstemp_beside
 def read_env_text_lines(env_path: Path) -> list[str]:
     """The file's lines as a text read gives them: explicit UTF-8 (not Windows' cp1252), a BOM
     (Notepad's) tolerated, undecodable bytes replaced, universal newlines."""
-    with open_text(env_path, encoding="utf-8-sig", errors="replace") as f:
+    with open_text(env_path, encoding="utf-8-sig", errors="replace", opener=open) as f:
         return f.readlines()
 
 

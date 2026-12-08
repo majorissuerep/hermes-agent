@@ -1375,7 +1375,7 @@ def _parse_jobs_file(jobs_file: Path) -> tuple[Any, bool]:
     """Tolerant jobs.json parse -> ``(data, used_strict_fallback)``: utf-8-sig absorbs a BOM, strict
     failure retries with ``strict=False``. IO/fallback errors propagate (caller decides repair vs
     bail)."""
-    with open_text(jobs_file, encoding="utf-8-sig") as f:  # decrypted in an encrypted home
+    with open_text(jobs_file, encoding="utf-8-sig", opener=open) as f:  # decrypted in an encrypted home
         raw = f.read()
     try:
         return json.loads(raw), False

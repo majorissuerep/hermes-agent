@@ -637,6 +637,8 @@ update-startup-files = [
   "hermes_cli/web_server.py", "cli.py", "run_agent.py", "model_tools.py", "toolsets.py", "tools/toolsets.py",
   "hermes_constants.py", "hermes_agent/__init__.py", "hermes_agent/compat/__init__.py",
   "hermes_agent/compat/finder.py", "hermes_agent/compat/moves.py",
+  "hermes_security/__init__.py", "hermes_security/detect.py", "hermes_security/errors.py", "hermes_security/io.py",
+  "hermes_security/sqlite.py",
 ]
 
 # Per-extra platform gates (settled 2026-09-02): an extra listed here is

@@ -5,7 +5,7 @@
 writers both snapshot the file and the loser's atomic replace silently drops
 the winner's key.
 
-The race window is widened deterministically through the ``_read_env_lines``
+The race window is widened deterministically through the ``read_env_lines``
 module seam: a two-party barrier makes both writers snapshot before either
 renames (red on an unlocked base). On a serialized path the second writer cannot
 even read until the first writer's whole cycle completes, so the barrier times
@@ -62,7 +62,7 @@ def _race_two_writers(writer_a, writer_b):
     barrier times out (BrokenBarrierError, swallowed) and writers serialize.
     """
     barrier = threading.Barrier(2)
-    original_read = config_mod._read_env_lines
+    original_read = config_mod.read_env_lines
     errors: list = []
 
     def read_then_barrier(env_path_arg):
@@ -79,7 +79,7 @@ def _race_two_writers(writer_a, writer_b):
         except BaseException as exc:  # surfaced via the errors assert below
             errors.append(exc)
 
-    with mock.patch.object(config_mod, "_read_env_lines", side_effect=read_then_barrier):
+    with mock.patch.object(config_mod, "read_env_lines", side_effect=read_then_barrier):
         threads = [
             threading.Thread(target=run, args=(writer_a,), name="env-writer-a"),
             threading.Thread(target=run, args=(writer_b,), name="env-writer-b"),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -27,7 +28,10 @@ def test_the_passphrase_opens_every_kind_of_artifact(old_fork_home, old_fork_man
     backups = sorted((old_fork_home / "backups" / "config").iterdir())
     assert old_fork_manifest["credential"] in io.read_text(backups[-1])
     records = list(frames.read_frames(old_fork_home / "logs" / "agent.log", vault=opened, purpose="log"))
-    assert records and records[0].decode("utf-8").startswith("2026-12-07 ")
+    assert records and re.match(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} [A-Z]+ ", records[0].decode("utf-8"))
+    env_line = f"{old_fork_manifest['retired_credential_env']}={old_fork_manifest['retired_credential']}"
+    assert env_line in io.read_text(old_fork_home / ".env")
+    assert old_fork_manifest["retired_credential_env"] in io.read_text(old_fork_home / "auth.json")
     conn = sqlite.connect(old_fork_home / "state.db")
     try:
         sent = [row[0] for row in conn.execute("SELECT content FROM messages WHERE role = 'user'")]

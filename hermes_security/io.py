@@ -119,17 +119,18 @@ def read_text(path: Path | str, encoding: str = "utf-8", errors: str | None = No
     return read_bytes(path).decode(encoding, errors or "strict")
 
 
-def open_text(path: Path | str, encoding: str = "utf-8", errors: str | None = None):
-    """``open(path, encoding=...)`` for reading; a sealed file is decrypted into memory."""
+def open_text(path: Path | str, encoding: str = "utf-8", errors: str | None = None, *, opener=open):
+    """``opener(path, encoding=...)`` for reading; a sealed file is decrypted into memory. Callers pass
+    their own module's ``open`` so a plain home keeps the exact seam it had."""
     if sealed_purpose(path) is None:
-        return open(path, encoding=encoding, errors=errors)
+        return opener(path, encoding=encoding, errors=errors)
     return StringIO(read_text(path, encoding, errors), newline=None)
 
 
-def open_binary(path: Path | str):
-    """``open(path, "rb")``; a sealed file is decrypted into memory."""
+def open_binary(path: Path | str, *, opener=open):
+    """``opener(path, "rb")``; a sealed file is decrypted into memory (see :func:`open_text`)."""
     if sealed_purpose(path) is None:
-        return open(path, "rb")
+        return opener(path, "rb")
     return BytesIO(read_bytes(path))
 
 
