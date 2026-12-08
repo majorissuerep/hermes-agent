@@ -45,6 +45,14 @@ from tests.fakes.fake_llm_provider import FakeLLMServer, write_hermes_home
 PLATFORMS = ("linux", "macos")
 _MACOS_REASON = "no macOS machine: this harness qualifies Linux containers only"
 _UPDATE_SCRIPT = REPO / "scripts" / "e2e" / "old_fork_update.py"
+# Fork builds whose own updater existing installs run: the published ones (the mirror's only annotated
+# tag, its lightweight v1.1.0, its main) and the last fork build, whose homes the fixture comes from.
+OLD_UPDATERS = {
+    "5e8ea9760d": "v1.0.1",
+    "43204f0783": "v1.1.0",
+    "d34d74f273": "mirror main",
+    OLD_FORK_BUILD: "last fork build",
+}
 # What each default-package home is known to hold (the release writes all of it itself).
 _PACKAGE_CONTENTS = {
     "latest-release": dict(session="plan the launch review", memory="prefers metric units", skill="weekly-report",
@@ -185,26 +193,28 @@ def qualify_platform(report: Report, image: str, inputs: dict, model: FakeLLMSer
             container.remove()
 
 
-def old_fork_update(report: Report, repo: Path, commit: str, work: Path) -> None:
-    """Updating an old fork install through its own updater: ``scripts/e2e/old_fork_update.py`` (it runs
-    on this host and prints one JSON object whose ``ok`` is its verdict) when this checkout has it, else
-    a "not run" check (never a passing one)."""
+def old_fork_update(report: Report, repo: Path, commit: str, work: Path, updaters: list[str]) -> None:
+    """Updating an old fork install through its own updater, for each build in *updaters*, with an encrypted
+    and a plain home: ``scripts/e2e/old_fork_update.py`` (it runs on this host and prints one JSON object
+    whose ``ok`` is its verdict) when this checkout has it, else a "not run" check (never a passing one)."""
     if not _UPDATE_SCRIPT.is_file():
         report.add_check("update from an old fork install through its own updater", "linux", None,
                          reason=f"{_UPDATE_SCRIPT.relative_to(REPO)} is not in this checkout")
         return
-    for mode in ("--encrypted", "--plain"):
-        done = subprocess.run([sys.executable, str(_UPDATE_SCRIPT), "--old", OLD_FORK_BUILD, "--candidate", commit,
-                               "--repo", str(repo), mode, "--work", str(work / f"old-fork-update{mode.replace('--', '-')}")],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=7200,
-                              stdin=subprocess.DEVNULL, cwd=REPO, check=False)
-        try:
-            outcome = json.loads(done.stdout)
-        except json.JSONDecodeError:
-            outcome = {"stdout": done.stdout[-2000:], "stderr": done.stderr[-2000:]}
-        passed = done.returncode == 0 and outcome.get("ok") is True
-        report.add_check(f"update from an old fork install through its own updater ({mode[2:]})", "linux (this host)",
-                         {"passed": passed, "detail": outcome})
+    for old in updaters:
+        for mode in ("--encrypted", "--plain"):
+            done = subprocess.run([sys.executable, str(_UPDATE_SCRIPT), "--old", old, "--candidate", commit,
+                                   "--repo", str(repo), mode, "--work", str(work / f"old-fork-update-{old}{mode[1:]}")],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=7200,
+                                  stdin=subprocess.DEVNULL, cwd=REPO, check=False)
+            try:
+                outcome = json.loads(done.stdout)
+            except json.JSONDecodeError:
+                outcome = {"stdout": done.stdout[-2000:], "stderr": done.stderr[-2000:]}
+            passed = done.returncode == 0 and outcome.get("ok") is True
+            label = f"{OLD_UPDATERS.get(old, 'fork build')} {old}"
+            report.add_check(f"update from an old fork install ({label}) through its own updater ({mode[2:]})",
+                             "linux (this host)", {"passed": passed, "detail": outcome})
 
 
 def _arguments(argv: list[str] | None) -> argparse.Namespace:
@@ -217,6 +227,8 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
                         help=f"origins whose homes to try, of {', '.join(SUPPORTED_ORIGINS)}")
     parser.add_argument("--platforms", default=",".join(PLATFORMS), help="platforms to qualify on: linux, macos")
     parser.add_argument("--work", type=Path, required=True, help="a new or empty directory for this run")
+    parser.add_argument("--updaters", default=",".join(OLD_UPDATERS),
+                        help="old fork builds (commits) whose own updater takes an install to the candidate")
     parser.add_argument("--keep-containers", action="store_true", help="leave the containers for inspection")
     args = parser.parse_args(argv)
     for value, known in ((args.images, IMAGES), (args.origins, SUPPORTED_ORIGINS), (args.platforms, PLATFORMS)):
@@ -253,7 +265,7 @@ def qualify(args: argparse.Namespace) -> Report:
         if f"linux/{image}" not in report.platforms:
             _not_tried(report, f"linux/{image}", "not tried in this run")
     _not_tried(report, "macos", _MACOS_REASON if "macos" in platforms else "not requested in this run")
-    old_fork_update(report, repo, commit, work)
+    old_fork_update(report, repo, commit, work, [u for u in args.updaters.split(",") if u])
     return report
 
 

@@ -593,8 +593,10 @@ def _all_old_tags(repo: Path) -> dict[str, str]:
 
 
 def _pythons_with_cryptography(layout: Layout) -> list[str]:
+    # The install's own venv, PM generations (``gen-*``) or, for the last fork builds, PM environments.
     candidates = [layout.install / "venv/bin/python", *sorted(layout.home.glob("installs/*/gen-*/venv/bin/python")),
-                  *sorted(layout.home.glob("installs/*/*/gen-*/venv/bin/python")), Path(sys.executable)]
+                  *sorted(layout.home.glob("installs/*/*/gen-*/venv/bin/python")),
+                  *sorted(layout.home.glob("installs/*/environments/*/venv/bin/python")), Path(sys.executable)]
     return [str(path) for path in candidates if path.exists()]
 
 
