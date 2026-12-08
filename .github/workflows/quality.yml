@@ -1,0 +1,214 @@
+name: Qualified public mirror
+
+# The one gate of the public mirror. Its aggregate job, `All required checks pass (v2)`, is the
+# status check that protects `main`: a commit reaches `main` only after this workflow succeeded on
+# that exact SHA (pushed to `mirror/qualification` first). See README.md beside this file.
+#
+# GitHub-hosted runners only, no secrets, read-only token. Upstream objects (the code-health base
+# and the default-package release tags the acceptance specs install) are fetched into the
+# runner's clone only; nothing here pushes.
+
+on:
+  push:
+    branches: [mirror/qualification]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qualified-mirror-${{ github.event_name }}-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/NousResearch/hermes-agent.git
+  # The upstream commit this fork is built on: the code-health ratchet judges the fork's own
+  # changes against it. Move it with every merge from upstream.
+  UPSTREAM_BASE: 37034c9e2285761f406b32dda91737d3c8f75592
+  HERMES_TEST_FILE_RETRIES: '0'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: Lint (scripts/check)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the upstream code-health base
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --no-write-fetch-head "$UPSTREAM_URL" "$UPSTREAM_BASE"
+          git merge-base --is-ancestor "$UPSTREAM_BASE" HEAD || {
+            echo "::error::HEAD does not descend from the upstream base $UPSTREAM_BASE; update UPSTREAM_BASE"
+            exit 1
+          }
+
+      - uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          packages: ripgrep
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
+          test-environment: 'true'
+
+      - name: Every blocking lint check against the upstream base
+        run: python scripts/check --base "$UPSTREAM_BASE"
+
+      # The blocking guards of upstream's repo-guards.yml that scripts/check does not run.
+      - name: Reject committed PR infographics and unlisted retired updater shims
+        if: ${{ !cancelled() }}
+        run: |
+          python scripts/ci/check_infographic_images.py
+          python scripts/ci/check_retired_shims_manifest.py
+
+      - name: Require uv.lock to match pyproject.toml
+        if: ${{ !cancelled() }}
+        run: python scripts/ci/verify_uv_lock.py
+
+      - name: Scan the fork's changes since the upstream base for supply-chain risks
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          export _HERMES_PR_BASE_SHA="$UPSTREAM_BASE" _HERMES_PR_HEAD_SHA="$(git rev-parse HEAD)"
+          status=0
+          for scan in patterns dependency-bounds; do
+            found="$RUNNER_TEMP/supply-chain-$scan.out"
+            GITHUB_OUTPUT="$found" python scripts/ci/scan_supply_chain.py "$scan"
+            if grep -qx 'found=true' "$found"; then
+              echo "::error::supply-chain scan '$scan' found risks in the fork's changes"
+              status=1
+            fi
+          done
+          cat "$RUNNER_TEMP"/supply-chain-findings.md "$RUNNER_TEMP"/supply-chain-unbounded.txt 2>/dev/null || true
+          exit "$status"
+
+      - name: Check the checkout is clean
+        uses: ./.github/actions/check-clean-worktree
+
+  acceptance:
+    name: Acceptance and security (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          # The specs export default-package releases by tag and find the release this fork last
+          # merged with `git describe`, which needs the history.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the default-package release tags from upstream
+        # The mirror's own v* tags are old fork releases, not default-package releases, so they are
+        # dropped from this clone and replaced by exactly the upstream releases the specs name,
+        # each checked against the commit it was qualified with.
+        env:
+          RELEASES: |
+            v1.0.0 2e0157dd930767521e3f9ed1a7f61a7b59a0576d
+            v0.23.6 a6d60eda2aa6d0bf59189a79647ca8e35600a141
+        run: |
+          set -euo pipefail
+          git for-each-ref --format='delete %(refname)' refs/tags | git update-ref --stdin
+          refspecs=()
+          while read -r tag _; do
+            [ -n "$tag" ] && refspecs+=("+refs/tags/$tag:refs/tags/$tag")
+          done <<< "$RELEASES"
+          git fetch --no-tags --no-write-fetch-head "$UPSTREAM_URL" "${refspecs[@]}"
+          while read -r tag commit; do
+            [ -n "$tag" ] || continue
+            actual=$(git rev-parse "refs/tags/$tag^{commit}")
+            [ "$actual" = "$commit" ] || { echo "::error::upstream $tag is $actual, expected $commit"; exit 1; }
+          done <<< "$RELEASES"
+          echo "latest release: $(git for-each-ref --sort=-creatordate --count=1 --format='%(refname:short)' 'refs/tags/v[0-9]*')"
+          echo "merged release: $(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD)"
+
+      - uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          packages: ripgrep
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
+          test-environment: 'true'
+
+      - name: Build the terminal UI the specs type into
+        uses: ./.github/actions/retry
+        with:
+          command: pnpm install --frozen-lockfile --filter "{./ui-tui}..." --ignore-scripts && pnpm --dir ui-tui run build
+
+      - name: Acceptance specs and the encryption core
+        # Scenarios marked `qualification` need podman and stay skipped here (tests/acceptance/conftest.py).
+        run: scripts/run_tests.sh tests/acceptance tests/hermes_security --file-retries 0 --file-timeout 900
+
+      - name: Check the checkout is clean
+        uses: ./.github/actions/check-clean-worktree
+
+  units:
+    name: Unit lanes (${{ matrix.slice }}/6)
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          packages: ripgrep
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
+          test-environment: 'true'
+
+      - name: Require a WAL-capable SQLite
+        # The state.db suites skip on a WAL-reset-vulnerable SQLite; fail instead of reporting
+        # green over zero coverage.
+        run: |
+          "$HERMES_PYTHON" -c "import sqlite3, hermes_agent.compat as compat; compat.install(); import sqlite_support as w; print('sqlite', sqlite3.sqlite_version); assert not w.is_sqlite_wal_reset_vulnerable()"
+
+      - name: Unit tests of the areas the fork changed
+        # The runner partitions the files by committed weights, so every slice agrees on the
+        # split without a planning job.
+        env:
+          SLICE: ${{ matrix.slice }}/6
+        run: scripts/run_tests.sh tests/hermes_cli tests/agent tests/tools tests/pm tests/ci --slice "$SLICE" --file-retries 0
+
+      - name: Check the checkout is clean
+        uses: ./.github/actions/check-clean-worktree
+
+  required:
+    name: All required checks pass (v2)
+    needs: [lint, acceptance, units]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to succeed
+        # A failed, cancelled or skipped job (or matrix leg) fails this check.
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          results = {name: need["result"] for name, need in json.loads(os.environ["RESULTS"]).items()}
+          print(json.dumps(results, indent=2))
+          expected = {"lint", "acceptance", "units"}
+          if set(results) != expected:
+              raise SystemExit(f"::error::needs {sorted(results)} != {sorted(expected)}")
+          failed = sorted(name for name, result in results.items() if result != "success")
+          if failed:
+              raise SystemExit(f"::error::not successful: {', '.join(failed)}")
+          PY
