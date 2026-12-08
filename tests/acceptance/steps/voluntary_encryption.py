@@ -13,9 +13,10 @@ import re
 import shutil
 from pathlib import Path
 
+import psutil
 from pytest_bdd import given, parsers, then, when
 
-from tests.acceptance.drivers.builds import Build, Home, default_package, latest_release_tag
+from tests.acceptance.drivers.builds import Build, Home, default_package, home_processes, latest_release_tag
 from tests.acceptance.drivers.terminal import TerminalSession
 from tests.acceptance.steps.compatibility import home_bytes
 from tests.acceptance.steps.encrypted_homes import old_fork_home
@@ -389,3 +390,30 @@ def default_package_starts(world: World) -> None:
     world.model.push(Text("hello again"))
     world.outcome = package.run(world.home, "chat", "-q", "hello again", "--yolo", timeout=240)
     world.cleanups.append(lambda: package.run(world.home, "gateway", "stop", timeout=60))
+
+
+@given("an encrypted fork home")
+def encrypted_fork_home(world: World) -> None:
+    """An earlier fork build's encrypted home that the user has since worked in on this build: a session,
+    then the machine shuts down (this build has no command that stops its idle runtime), so the home is
+    at rest exactly as this build leaves it."""
+    encrypted_home_with_session(world, "correct horse", "quarterly figures draft", None)
+    running = home_processes(world.home)
+    for proc in running:
+        proc.terminate()
+    _gone, alive = psutil.wait_procs(running, timeout=60)
+    assert not alive, f"the fork's runtime did not shut down: {alive}"
+    world.snapshots["home_bytes"] = home_bytes(world.home)
+
+
+@then("nothing in the encrypted home is overwritten or deleted")
+def encrypted_home_untouched(world: World) -> None:
+    before, after = world.snapshots["home_bytes"], home_bytes(world.home)
+    deleted = sorted(before.keys() - after.keys())
+    overwritten = sorted(rel for rel in before.keys() & after.keys() if before[rel] != after[rel])
+    said = world.outcome.output
+    assert not deleted and not overwritten, (
+        f"the default package deleted {deleted[:10]} and overwrote {overwritten[:10]}:\n{said[-1500:]}")
+    assert world.outcome.returncode not in (0, None), f"the default package ran on the encrypted home:\n{said[-1500:]}"
+    assert "encrypted" in said, f"the default package did not say the home is encrypted:\n{said[-1500:]}"
+
