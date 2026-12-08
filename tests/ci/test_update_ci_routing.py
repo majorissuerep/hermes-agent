@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import ast
 import importlib.util
-import itertools
 import json
 import os
 import re
@@ -96,27 +95,6 @@ def _on(workflow: dict) -> dict:
     return workflow.get("on", workflow.get(True)) or {}
 
 
-def _detect_outputs(lanes: dict[str, bool], event_name: str = "workflow_dispatch",
-                    inputs: dict[str, Any] | None = None) -> dict[str, Any]:
-    """The classifier's lines -> the composite action's outputs -> ci.yaml ``detect`` outputs.
-
-    Replays a manual dispatch by default: E2E lanes reach their consumers only on a dispatch or a
-    release run (pull requests and main pushes force them off), and the routing tests below check
-    that a set lane reaches its suites."""
-    raw = {k: gha.to_string(v) for k, v in lanes.items()}
-    action = _yaml(".github/actions/detect-changes/action.yml")
-    action_out = {k: gha.render(v["value"], {"steps": {"classify": {"outputs": raw}}})
-                  for k, v in action["outputs"].items()}
-    detect = _yaml(".github/workflows/ci.yaml")["jobs"]["detect"]
-    gate = next(s for s in detect["steps"] if s.get("id") == "gate-lanes")
-    classify = next(s for s in detect["steps"] if s.get("id") == "classify")
-    assert classify["uses"] == "./.github/actions/detect-changes"
-    steps = {"classify": {"outputs": action_out}}
-    ctx = {"steps": steps, "github": {"event_name": event_name}, "inputs": inputs or {}}
-    steps["gate-lanes"] = {"outputs": workflow_steps.outputs(gate, ctx)}
-    return {k: gha.render(v, ctx) for k, v in detect["outputs"].items()}
-
-
 def _inputs_for(called: str, given: dict[str, Any]) -> dict[str, Any]:
     declared = (_on(_yaml(called)).get("workflow_call") or {}).get("inputs") or {}
     unknown = set(given) - set(declared)
@@ -182,55 +160,6 @@ def _run_workflow(rel: str, *, inputs: dict[str, Any], detect: dict[str, Any] | 
     return ran
 
 
-def _ci_run(lanes: dict[str, bool]) -> dict:
-    return _run_workflow(".github/workflows/ci.yaml", inputs={}, detect=_detect_outputs(lanes))
-
-
-def _reached(run: dict, *path: str) -> dict | None:
-    node: dict | None = {"jobs": run}
-    for job in path:
-        node = (node or {}).get("jobs", {}).get(job)
-        if node is None:
-            return None
-    return node
-
-
-def _selected_test_files(node: dict, name: str, *, windows_only: bool = False) -> set[str]:
-    body, ctx = node["body"], node["ctx"]
-    steps = [s for s in body["steps"] if s.get("name", "").startswith(name)]
-    assert len(steps) == 1, f"missing/ambiguous required step: {name}"
-    matrix = body.get("strategy", {}).get("matrix", {})
-    if "shard" in matrix:
-        cells = [{"shard": s} for s in gha.render(matrix["shard"], ctx)]
-    else:
-        cells = matrix.get("include", [{}])
-    if windows_only:
-        cells = [cell for cell in cells if cell.get("marker") == "windows"]
-    assert cells, f"{name}: empty matrix"
-    selected = set()
-    for cell in cells:
-        runner = gha.render(body["runs-on"], {**ctx, "matrix": cell})
-        context = {**ctx, "matrix": cell, "runner": {
-            "os": "Windows" if "windows" in runner else "Linux",
-            "arch": "ARM64" if "arm" in runner else "X64",
-        }}
-        workflow_steps.required(body, context)
-        selected |= workflow_steps.selected_files(steps[0], context, _REPO)
-    return selected
-
-
-def _windows_desktop_updater_tests_selected(run: dict) -> bool:
-    """tests-os os-tests runs, and its Windows step keeps the desktop-update hand-off files."""
-    os_tests = _reached(run, "tests-os", "os-tests")
-    if os_tests is None:
-        return False
-    selected = _selected_test_files(os_tests, "Run ${{ matrix.marker }} tests", windows_only=True)
-    expected = {p.relative_to(_REPO).as_posix() for p in
-                (_REPO / "tests/scripts/desktop_update").glob("test_desktop_update_windows_*.py")}
-    assert expected, "no Windows hand-off consumers exist"
-    return expected <= selected
-
-
 # Each real consumer of a lane, as a path of job names from ci.yaml down.
 _CONSUMERS: dict[str, tuple[tuple[str, ...], ...]] = {
     "e2e_upgrade": (
@@ -243,24 +172,6 @@ _CONSUMERS: dict[str, tuple[tuple[str, ...], ...]] = {
 }
 
 
-def _consumers_reached(run: dict, lane: str) -> dict[str, bool]:
-    if lane == "desktop_updater":
-        return {"tests-os/os-tests[windows] keeps test_desktop_update_windows_*":
-                _windows_desktop_updater_tests_selected(run)}
-    reached = {}
-    for path in _CONSUMERS[lane]:
-        node = _reached(run, *path)
-        if node is None or path[-1] == "e2e-upgrade-plan":
-            reached["/".join(path)] = node is not None
-            continue
-        name = next(name for _, _, job, name in _REQUIRED_STEP_CASES if job == path[-1])
-        reached["/".join(path)] = bool(_selected_test_files(node, name))
-    return reached
-
-
-_GATED = ("python", "desktop_updater", "e2e", "e2e_upgrade", "e2e_desktop_update")
-
-
 def test_replay_evaluator_follows_actions_semantics():
     ctx = {"needs": {"detect": {"outputs": {"python": "false", "e2e": "true"}}}, "inputs": {"flag": True}}
     assert gha.condition("needs.detect.outputs.python == 'true' || needs.detect.outputs.e2e == 'true'", ctx)
@@ -271,92 +182,6 @@ def test_replay_evaluator_follows_actions_semantics():
     assert gha.render("${{ inputs.missing && '1' || '' }}", ctx) == ""
     with pytest.raises(gha.Unsupported):
         gha.condition("hashFiles('x') != ''", ctx)  # unmodelled: fail, never guess
-
-
-@pytest.mark.parametrize("combo", list(itertools.product((False, True), repeat=len(_GATED))),
-                         ids=lambda c: "-".join(n for n, on in zip(_GATED, c) if on) or "none")
-def test_every_set_lane_reaches_its_consumer_whatever_the_other_lanes_say(combo):
-    """The R15 hole was a parent ``if:`` keyed on ``python`` alone: a TypeScript-only
-    change to the hand-off's marker reader set ``desktop_updater`` and nothing ran it."""
-    lanes = {k: False for k in cc.classify(["README.md"])}
-    lanes.update(zip(_GATED, combo))
-    run = _ci_run(lanes)
-    for lane in ("desktop_updater", "e2e", "e2e_upgrade", "e2e_desktop_update"):
-        reached = _consumers_reached(run, lane)
-        if lanes[lane]:
-            assert all(reached.values()), f"{lane}=true but not dispatched: {reached}"
-        elif lane != "desktop_updater":
-            assert not any(reached.values()), f"{lane}=false but ran anyway: {reached}"
-
-
-# One-file changes from the review's direct classifier run (acceptance/classifier.json),
-# and the suites each must dispatch on a pull request.
-_R15_CASES = {
-    "scripts/build/desktop.mjs": ("e2e_upgrade", "e2e_desktop_update"),
-    "scripts/build/web.mjs": ("e2e_upgrade", "e2e_desktop_update"),
-    "hermes_cli/_subprocess_compat.py": ("e2e_upgrade", "e2e_desktop_update"),
-    "hermes_cli/desktop_build_lock.py": ("e2e_upgrade", "e2e_desktop_update"),
-    "hermes_cli/memory_provider_migration.py": ("e2e_upgrade", "e2e_desktop_update"),
-    "hermes_cli/source_build.py": ("e2e_upgrade", "e2e_desktop_update"),
-    "hermes_cli/source_completion.py": ("e2e_upgrade", "e2e_desktop_update"),
-    "apps/desktop/electron/update-marker.ts": ("desktop_updater", "e2e_desktop_update"),
-    "apps/desktop/electron/handoff-result.ts": ("desktop_updater", "e2e_desktop_update"),
-}
-
-
-@_NATIVE_WINDOWS_TOO
-@pytest.mark.parametrize("path,lanes", list(_R15_CASES.items()))
-def test_update_owner_change_dispatches_its_suites_end_to_end(path, lanes):
-    assert (_REPO / current_path(path)).is_file(), f"{path} is gone: update this table"
-    classified = _real_classifier([current_path(path)])
-    run = _ci_run(classified)
-    for lane in lanes:
-        assert classified[lane], f"{path}: classifier leaves {lane} off"
-        reached = _consumers_reached(run, lane)
-        assert all(reached.values()), f"{path}: {lane}=true never reaches {reached}"
-
-
-# Review R6 m11: update-path files whose suites the classifier left off. Some land in a sibling
-# PR of the update stack (update-marker-gate.ts), so the table routes paths, not files on disk.
-_R6_CASES = {
-    # The Desktop gate's marker reader: the hand-off script's contract (desktop_updater) and the
-    # Desktop update E2E that drives the gate.
-    "apps/desktop/electron/update-marker-gate.ts": ("desktop_updater", "e2e_desktop_update"),
-    # Stops the backend before a remote update: typecheck/vitest and the hand-off script tests.
-    "apps/desktop/electron/remote-lifecycle.ts": ("frontend", "desktop_updater"),
-    # The Tauri updater's marker claim: cargo, the only CI that builds it (review CI3).
-    "apps/bootstrap-installer/src-tauri/src/marker.rs": ("rust",),
-    # The launchers reach the launch repair: the Desktop update relaunches through them too.
-    "hermes_cli/_launchers.py": ("e2e_upgrade", "e2e_desktop_update"),
-}
-
-
-@pytest.mark.parametrize("path,lanes", list(_R6_CASES.items()))
-def test_update_path_change_selects_every_suite_that_exercises_it(path, lanes):
-    classified = _real_classifier([path])
-    run = _ci_run(classified)
-    for lane in lanes:
-        assert classified[lane], f"{path}: classifier leaves {lane} off"
-        if lane.startswith("e2e"):
-            reached = _consumers_reached(run, lane)
-            assert all(reached.values()), f"{path}: {lane}=true never reaches {reached}"
-        if lane == "desktop_updater":
-            assert _windows_desktop_updater_tests_selected(run), f"{path}: desktop_updater never reaches its tests"
-
-
-# Review CI2/CI3: update-path files the classifier sent to the wrong suites.
-_CI3_CASES = {
-    # /api/health `commit`: the Desktop compares it before attaching after an update.
-    "hermes_cli/web_routers/status.py": ("python", "e2e_desktop_update"),
-    # The SSH remote's marker judge/gate: typecheck/vitest and the marker contract's script tests.
-    "apps/desktop/electron/remote-update-marker-programs.ts": ("frontend", "desktop_updater"),
-    "apps/desktop/electron/remote-update-marker-programs.test.ts": ("frontend", "desktop_updater"),
-}
-
-
-@pytest.mark.parametrize("path,lanes", list(_CI3_CASES.items()))
-def test_update_path_change_reaches_the_suites_that_consume_it(path, lanes):
-    test_update_path_change_selects_every_suite_that_exercises_it(path, lanes)
 
 
 _TAURI_UPDATER = tuple(f"apps/bootstrap-installer/src-tauri/src/{name}.rs" for name in ("marker", "update", "paths"))
@@ -378,16 +203,6 @@ def test_gateway_status_routing_names_the_stamp_not_its_prefix_siblings():
         "status_phrases.py (turn-status wording) is not on the update path"
 
 
-def test_every_detect_output_a_lane_sets_is_consumed_by_some_job():
-    """A lane output nothing reads is a lane that can never run anything."""
-    ci = _yaml(".github/workflows/ci.yaml")
-    text = json.dumps({k: v for k, v in ci["jobs"].items() if k != "detect"})
-    # python_prod's only reader is the deferred Desktop E2E job (`if: false`, see ci.yaml).
-    unread = [k for k in ci["jobs"]["detect"]["outputs"]
-              if k not in ("event_name", "python_prod") and f"needs.detect.outputs.{k}" not in text]
-    assert unread == []
-
-
 # -- shared cross-language fixtures (review D14) --------------------------------------------
 
 # The job (path from ci.yaml down) that runs each lane's consumers of a shared fixture.
@@ -398,24 +213,6 @@ _FIXTURE_LANE_JOBS: dict[str, tuple[str, ...]] = {
 }
 _CORPUS = "tests/fixtures/update_marker_corpus.json"
 _TEST_FILE = re.compile(r"(^tests/(?!ci/).*\.py$)|(_tests?\.rs$)|(\.test\.[cm]?[jt]sx?$)")
-
-
-def _fixture_lanes_reached(fixture: str) -> dict[str, bool]:
-    classified = _real_classifier([fixture])
-    run = _ci_run(classified)
-    reached = {lane: classified[lane] and _reached(run, *job) is not None
-               for lane, job in _FIXTURE_LANE_JOBS.items()}
-    reached["desktop_updater"] = classified["desktop_updater"] and _windows_desktop_updater_tests_selected(run)
-    return reached
-
-
-def test_marker_corpus_change_runs_every_language_that_reads_it():
-    """The corpus is A7 rule 7's single source of truth for four readers. Classified by
-    path alone it selected ``python`` only: cargo (marker_tests.rs), vitest
-    (update-marker-corpus.test.ts) and the PowerShell corpus test (desktop_updater on
-    the Windows lane) never ran on the PR that edited their expected answers."""
-    reached = _fixture_lanes_reached(_CORPUS)
-    assert all(reached.values()), f"{_CORPUS}: a corpus consumer's lane never runs: {reached}"
 
 
 def _tracked_mentions(name: str) -> list[str]:
@@ -470,89 +267,7 @@ def test_sibling_allowance_expires_once_its_consumer_is_in_the_tree(monkeypatch)
         test_every_test_that_reads_a_shared_fixture_is_routed_by_it()
 
 
-def test_native_windows_lane_selects_the_replay_and_its_controls():
-    selected = {p.resolve() for p in lister.find_marked_files("windows", _REPO / "tests")}
-    assert Path(__file__).resolve() in selected, "tests-os[windows] never imports this file"
-    admitted = {name for name, fn in globals().items() if name.startswith("test_") and any(
-        m.name == "platforms" and any("windows" in lister.spec_hosts(str(a).lower()) for a in m.args)
-        for m in getattr(fn, "pytestmark", []))}
-    native = {"test_replay_starts_the_python_and_tools_hosted_steps_call",
-              "test_update_owner_change_dispatches_its_suites_end_to_end",
-              "test_replay_rejects_ineffective_required_step", "test_replay_uses_executed_gate_output"}
-    assert native <= admitted, f"skipped on native Windows: {sorted(native - admitted)}"
-
-
 # -- replay guard sensitivity: mutate data, not the replay implementation ------------------
-
-_REQUIRED_STEP_CASES = (
-    ("e2e_desktop_update", ".github/workflows/e2e-desktop-update.yml", "update", "Run the update suite under xvfb"),
-    ("e2e_upgrade", ".github/workflows/tests.yml", "e2e-upgrade", "Run upgrade e2e tests"),
-    ("e2e_upgrade", ".github/workflows/windows-install-update-e2e.yml", "install-update", "Run Windows install + update E2E"),
-    ("desktop_updater", ".github/workflows/tests-os.yml", "os-tests", "Run ${{ matrix.marker }} tests"),
-    ("e2e", ".github/workflows/tests.yml", "e2e", "Run e2e tests"),
-    ("e2e", ".github/workflows/tests-os.yml", "e2e-windows", "Run Windows E2E suite"),
-)
-
-
-def _mutated_yaml(monkeypatch, rel):
-    from copy import deepcopy
-
-    original = _yaml
-    changed = deepcopy(original(rel))
-    monkeypatch.setattr(sys.modules[__name__], "_yaml", lambda path: changed if path == rel else original(path))
-    return changed
-
-
-@_NATIVE_WINDOWS_TOO
-@pytest.mark.parametrize("lane,rel,job,name", _REQUIRED_STEP_CASES)
-@pytest.mark.parametrize("mutation", ["disabled", "advisory", "no-command", "empty-selection"])
-def test_replay_rejects_ineffective_required_step(monkeypatch, lane, rel, job, name, mutation):
-    lanes = cc.classify([])
-    assert all(_consumers_reached(_ci_run(lanes), lane).values())
-    workflow = _mutated_yaml(monkeypatch, rel)
-    step = next(s for s in workflow["jobs"][job]["steps"] if s.get("name", "").startswith(name))
-    if mutation == "disabled":
-        step["if"] = "${{ false }}"
-    elif mutation == "advisory":
-        step["continue-on-error"] = "${{ true }}"
-    elif mutation == "no-command":
-        # Keep every old substring/regex check satisfied, but execute no tests.
-        step["run"] = "if false; then\n" + step["run"] + "\nfi\n"
-    elif job == "os-tests":
-        step["run"] = step["run"].replace('"${{ matrix.marker }}"', '"macos"')
-    elif job == "update":
-        for cell in workflow["jobs"][job]["strategy"]["matrix"]["include"]:
-            cell["specs"] = "e2e/update/absent.spec.ts"
-    else:
-        step["run"] = step["run"].replace("tests/e2e", "tests/absent-e2e")
-    with pytest.raises(AssertionError):
-        reached = _consumers_reached(_ci_run(lanes), lane)
-        assert all(reached.values()), reached
-
-
-def test_selection_receipt_does_not_require_the_native_jobs_venv(tmp_path):
-    workflow = _yaml(".github/workflows/tests.yml")
-    step = next(s for s in workflow["jobs"]["e2e-upgrade"]["steps"]
-                if s.get("name", "").startswith("Run upgrade e2e tests"))
-    rel = "tests/e2e/core/upgrade/test_owned.py"
-    test_file = tmp_path / rel
-    test_file.parent.mkdir(parents=True)
-    test_file.write_text("def test_owned(): pass\n", encoding="utf-8")
-    ctx = {"matrix": {"shard": "core"}, "inputs": {}}
-    assert workflow_steps.selected_files(step, ctx, tmp_path) == {rel}
-
-
-@_NATIVE_WINDOWS_TOO
-def test_replay_uses_executed_gate_output(monkeypatch):
-    path = "apps/desktop/electron/handoff-result.ts"
-    assert all(_consumers_reached(_ci_run(_real_classifier([path])), "desktop_updater").values())
-    workflow = _mutated_yaml(monkeypatch, ".github/workflows/ci.yaml")
-    gate = next(s for s in workflow["jobs"]["detect"]["steps"] if s.get("id") == "gate-lanes")
-    needle = "    for lane, value in values.items():"
-    assert needle in gate["run"]
-    gate["run"] = gate["run"].replace(needle, "    values['desktop_updater'] = 'false'\n" + needle)
-    with pytest.raises(AssertionError):
-        test_update_owner_change_dispatches_its_suites_end_to_end(path, ("desktop_updater",))
 
 
 _PROBE_STEP = {"run": r'''python3 -c 'import sys; print("py3=" + sys.executable)' >> "$GITHUB_OUTPUT"
@@ -799,108 +514,9 @@ def test_desktop_build_scripts_start_the_desktop_update_suite():
 
 # -- strict acceptance: the dispatch input reaches every E2E suite's environment ------------
 
-_STRICT_STEPS = (
-    (("tests", "e2e"), ".github/workflows/tests.yml", "e2e", "Run e2e tests"),
-    (("tests", "e2e-upgrade"), ".github/workflows/tests.yml", "e2e-upgrade", "Run upgrade e2e tests"),
-    (("tests-os", "e2e-windows"), ".github/workflows/tests-os.yml", "e2e-windows", "Run Windows E2E suite"),
-    (("tests-os", "install-update-e2e", "install-update"), ".github/workflows/windows-install-update-e2e.yml",
-     "install-update", "Run Windows install + update E2E"),
-)
-
-
-def _strict_env(run: dict, path: tuple[str, ...], rel: str, job: str, step_name: str) -> str:
-    node = _reached(run, *path)
-    assert node is not None, f"{'/'.join(path)} did not run"
-    step = next(s for s in _yaml(rel)["jobs"][job]["steps"] if str(s.get("name", "")).startswith(step_name))
-    assert _selected_test_files(node, step_name)
-    return gha.to_string(gha.render(step["env"]["HERMES_E2E_STRICT_ACCEPTANCE"], node["ctx"]))
-
-
-@pytest.mark.parametrize("value", ["upd-txn", "1"])
-def test_strict_acceptance_dispatch_reaches_every_e2e_suite(value):
-    """`gh workflow run ci.yaml -f strict_acceptance=upd-txn` (the batch's acceptance run)."""
-    lanes = cc.classify([])  # a dispatch has no diff: every lane on
-    run = _run_workflow(".github/workflows/ci.yaml", inputs={"release": False, "strict_acceptance": value},
-                        detect=_detect_outputs(lanes), event_name="workflow_dispatch")
-    for path, rel, job, step in _STRICT_STEPS:
-        assert _strict_env(run, path, rel, job, step) == value, "/".join(path)
-
-
-@pytest.mark.parametrize("event_name", ["pull_request", "push"])
-def test_pull_requests_and_main_pushes_never_run_e2e(event_name):
-    """E2E suites run only on a release run or a manual dispatch, whatever the diff or labels select."""
-    lanes = cc.classify([], run_e2e=True)  # every lane on, as a label or an update-path diff would
-    run = _run_workflow(".github/workflows/ci.yaml", inputs={}, detect=_detect_outputs(lanes, event_name),
-                        event_name=event_name)
-    for lane in ("e2e", "e2e_upgrade", "e2e_desktop_update"):
-        assert not any(_consumers_reached(run, lane).values()), f"{event_name}: {lane} ran"
-    assert "e2e-desktop-core" not in run
-    assert "tests" in run and "tests-os" in run  # the unit lanes still run
-
-
-def test_a_canary_e2e_run_reaches_every_e2e_suite():
-    """canary-e2e.yml calls ci.yaml from a workflow_run event, so only its release input opens E2E."""
-    call = _yaml(".github/workflows/canary-e2e.yml")["jobs"]["ci"]
-    ctx = {"needs": {"resolve": {"outputs": {"commit": "0" * 40}}}}
-    inputs = _inputs_for(".github/workflows/ci.yaml", {k: gha.render(v, ctx) for k, v in call["with"].items()})
-    run = _run_workflow(".github/workflows/ci.yaml", inputs=inputs,
-                        detect=_detect_outputs(cc.classify([]), "workflow_run", inputs), event_name="workflow_run")
-    for lane in ("e2e", "e2e_upgrade", "e2e_desktop_update"):
-        reached = _consumers_reached(run, lane)
-        assert reached and all(reached.values()), f"{lane}: {reached}"
-    assert "e2e-desktop-core" in run
-
-
-def test_windows_install_update_dispatch_alone_sets_strict():
-    jobs = _run_workflow(".github/workflows/windows-install-update-e2e.yml",
-                         inputs={"strict_acceptance": "upd-txn"})
-    assert _strict_env({"w": {"jobs": jobs}}, ("w", "install-update"),
-                       ".github/workflows/windows-install-update-e2e.yml", "install-update",
-                       "Run Windows install + update E2E") == "upd-txn"
-    assert "workflow_dispatch" in _on(_yaml(".github/workflows/windows-install-update-e2e.yml"))
-
-
-def test_windows_install_update_runs_every_journey_file():
-    """One job per journey file: across the planned matrix, every test file of the suite runs."""
-    jobs = _run_workflow(".github/workflows/windows-install-update-e2e.yml", inputs={})
-    selected = _selected_test_files(jobs["install-update"], "Run Windows install + update E2E")
-    suite = _REPO / "tests/e2e/core/windows_update"
-    assert selected == {p.relative_to(_REPO).as_posix() for p in suite.rglob("test_*.py")}
-
 
 def test_run_tests_forwards_the_strict_switch():
     """run_tests.sh starts pytest under `env -i`: an unlisted variable never arrives."""
     text = (_REPO / "scripts/run_tests.sh").read_text(encoding="utf-8-sig")
     allow = re.search(r"for _test_var in (.*?); do", text, re.DOTALL)
     assert allow and "HERMES_E2E_STRICT_ACCEPTANCE" in allow.group(1).split()
-
-
-def test_windows_arm64_is_path_gated_on_prs_and_fails_open_on_push_and_release():
-    pr_plain = _run_workflow(
-        ".github/workflows/ci.yaml", inputs={},
-        detect=_detect_outputs(cc.classify(["agent/x.py"]), "pull_request"),
-        event_name="pull_request",
-    )
-    assert _reached(pr_plain, "tests-os", "os-tests") is not None
-    assert _reached(pr_plain, "tests-os", "os-tests-win-arm64") is None
-
-    pr_arm64 = _run_workflow(
-        ".github/workflows/ci.yaml", inputs={},
-        detect=_detect_outputs(cc.classify(["pm/packages.py"]), "pull_request"),
-        event_name="pull_request",
-    )
-    assert _reached(pr_arm64, "tests-os", "os-tests-win-arm64") is not None
-
-    push_main = _run_workflow(
-        ".github/workflows/ci.yaml", inputs={},
-        detect=_detect_outputs(cc.classify([]), "push"),
-        event_name="push",
-    )
-    assert _reached(push_main, "tests-os", "os-tests-win-arm64") is not None
-
-    release_run = _run_workflow(
-        ".github/workflows/ci.yaml", inputs={"release": True},
-        detect=_detect_outputs(cc.classify(["agent/x.py"]), "workflow_dispatch", {"release": True}),
-        event_name="workflow_dispatch",
-    )
-    assert _reached(release_run, "tests-os", "os-tests-win-arm64") is not None

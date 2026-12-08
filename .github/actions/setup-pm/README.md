@@ -103,5 +103,5 @@ Use the version outputs in installed-tree cache keys instead of repeating pins.
 
 The tools cache key hashes `pm/**`, this action, and `scripts/ci/setup_toolchain.py`,
 so a provisioning change re-runs the cold path on every lane that uses the action
-(`tests-os.yml` covers macOS and both Windows architectures). `cache-suffix` is an
+(`quality.yml` covers Linux and macOS). `cache-suffix` is an
 optional namespace for isolated cache experiments; it changes lookup, not storage.

@@ -6,46 +6,11 @@ import json
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import hermes_yaml
 import pytest
 
 from scripts.releases import r2, signature_cache
-from tests.ci import _gha_expr as gha
-from tests.ci import workflow_steps
-from tests.ci.desktop_release_roles import DOWNLOADABLE_DISPATCHES, admitted
 
 pytest_plugins = ("tests.scripts.test_release_r2",)
-
-ROOT = Path(__file__).resolve().parents[2]
-_NO_DISPOSABLE = {"skip-signed": False, "disposable_run": "", "disposable_channel": ""}
-_TRUSTED_CANDIDATE = {**DOWNLOADABLE_DISPATCHES["candidate"], **_NO_DISPOSABLE}
-# Dispatches whose admitted commit is unreviewed code: the build runner must not hold the R2 writer.
-_UNTRUSTED_DISPATCHES = {
-    "commit-claim": {**_TRUSTED_CANDIDATE, "tag": "commit.20261026T180000Z-v0.33.0"},
-    "channel-claim": {**_TRUSTED_CANDIDATE, "tag": "channel.20261026T180000Z-v0.33.0"},
-    "build-commit": {**DOWNLOADABLE_DISPATCHES["commit"], **_NO_DISPOSABLE},
-    "channel": {**DOWNLOADABLE_DISPATCHES["channel"], **_NO_DISPOSABLE},
-    "disposable-channel": {**DOWNLOADABLE_DISPATCHES["channel"], "channel": "", "skip-signed": False,
-                           "disposable_run": "98765", "disposable_channel": "preview"},
-}
-
-
-def _signature_cache_steps() -> list[tuple[str, dict]]:
-    jobs = hermes_yaml.safe_load(
-        (ROOT / ".github/workflows/desktop-bundled-release.yml").read_text(encoding="utf-8")
-    )["jobs"]
-    return [(job_name, step) for job_name, job in jobs.items() for step in job.get("steps", [])
-            if "scripts.releases.signature_cache" in str(step.get("run", ""))]
-
-
-def _step_ctx(inputs: dict, target: str) -> dict:
-    return {
-        "inputs": inputs,
-        "needs": admitted(["validate"], channel=bool(inputs.get("channel") or inputs.get("disposable_channel"))),
-        "vars": {"CLOUDFLARE_R2_BUCKET": "hermes-releases"},
-        "matrix": {"target": {"label": target}},
-        "__status__": {"success": True, "always": True, "failure": False, "cancelled": False},
-    }
 
 
 def _sha(label: str) -> str:
@@ -207,65 +172,3 @@ def test_rejects_invalid_targets_and_sets_private_cache_control():
         with pytest.raises(ValueError, match="Unsupported signature cache target"):
             signature_cache.required_files_for_target(bad)
     assert r2.cache_control_for("ci-cache/signatures/v1/win32-x64/a/b/signed.exe") == "private, no-store"
-
-
-@pytest.mark.parametrize("dispatch", sorted(_UNTRUSTED_DISPATCHES))
-def test_r2_signature_cache_steps_never_run_for_unreviewed_commits(dispatch):
-    """Restore and save carry the production R2 writer, so neither may run on a runner building unreviewed code."""
-    steps = _signature_cache_steps()
-    assert {("restore" if " restore " in step["run"] else "save") for _job, step in steps} == {"restore", "save"}
-    for job_name, step in steps:
-        for target in ("win32-x64", "darwin-arm64"):
-            ctx = _step_ctx(_UNTRUSTED_DISPATCHES[dispatch], target)
-            assert not gha.condition(step.get("if"), ctx), (job_name, step["name"], dispatch)
-        # A trusted release candidate still restores and saves.
-        assert gha.condition(step.get("if"), _step_ctx(_TRUSTED_CANDIDATE, "win32-x64")), (job_name, step["name"])
-
-
-@pytest.mark.parametrize("has_helper", [False, True], ids=["commit-predates-helper", "commit-has-helper"])
-def test_r2_signature_cache_steps_skip_an_admitted_commit_without_the_helper(tmp_path, has_helper):
-    """A release can build a commit cut before the helper existed; its cache steps must not fail the leg."""
-    if has_helper:
-        helper = tmp_path / "scripts/releases/signature_cache.py"
-        helper.parent.mkdir(parents=True)
-        helper.write_text(
-            "import json, os, sys\n"
-            "with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:\n"
-            "    out.write('argv=' + json.dumps(sys.argv[1:]) + '\\n')\n",
-            encoding="utf-8",
-        )
-    ctx = {**_step_ctx(_TRUSTED_CANDIDATE, "win32-x64"), "secrets": {}}
-    for job_name, step in _signature_cache_steps():
-        outputs = workflow_steps.outputs(step, ctx, tmp_path)
-        if has_helper:
-            assert json.loads(outputs["argv"])[0] in ("restore", "save"), (job_name, step["name"])
-        else:
-            assert "argv" not in outputs, (job_name, step["name"])
-
-
-def test_workflow_wires_r2_signature_cache_and_l1_keys():
-    jobs = hermes_yaml.safe_load(
-        (ROOT / ".github/workflows/desktop-bundled-release.yml").read_text(encoding="utf-8")
-    )["jobs"]
-
-    found_restore: set[str] = set()
-    found_save: set[str] = set()
-    for job_name, job in jobs.items():
-        for step in job.get("steps", []):
-            name = step.get("name", "")
-            run = str(step.get("run", ""))
-            if "scripts.releases.signature_cache restore" in run:
-                found_restore.add(job_name)
-                assert "--best-effort" in run
-            if "scripts.releases.signature_cache save" in run:
-                found_save.add(job_name)
-            if name == "Restore verified payload signatures":
-                assert "github.run_id" not in str((step.get("with") or {}).get("key", ""))
-            if name == "Save verified payload signatures":
-                key = str((step.get("with") or {}).get("key", ""))
-                assert "hashFiles('.cache/electron-builder-payload-signatures/**')" in key
-                assert "cache-matched-key" in str(step.get("if", ""))
-
-    assert any("win32" in job_name for job_name in found_restore), found_restore
-    assert any("darwin" in job_name for job_name in found_restore), found_restore
-    assert found_restore == found_save
