@@ -101,6 +101,24 @@ def _aad(meta: dict, slot: dict) -> bytes:
                                   "passphrase": params})
 
 
+SCRYPT_N, SCRYPT_R, SCRYPT_P = 2 ** 15, 8, 1  # the old fork's parameters
+
+
+def wrap_master_key(meta: dict, key: bytes, passphrase: str | bytes) -> dict:
+    """A v2 passphrase slot of *meta* (which already holds ``salt`` and ``verifier``) that
+    *passphrase* unwraps to *key*."""
+    import secrets
+
+    from hermes_security import vault
+
+    slot = {"kdf": "scrypt", "kdf_n": SCRYPT_N, "kdf_r": SCRYPT_R, "kdf_p": SCRYPT_P,
+            "salt": vault.b64e(secrets.token_bytes(vault.SALT_BYTES))}
+    salt, n, r, p = _kdf(slot)
+    nonce = secrets.token_bytes(12)
+    sealed = AESGCM(vault.derive_root_key(passphrase, salt, n, r, p)).encrypt(nonce, key, _aad(meta, slot))
+    return {**slot, "nonce": vault.b64e(nonce), "sealed": vault.b64e(sealed)}
+
+
 def unlock_master_key(meta: dict, passphrase: str | bytes) -> bytes:
     """The master key *passphrase* opens, or :class:`WrongPassphraseError`."""
     from hermes_security import vault

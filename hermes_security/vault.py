@@ -221,6 +221,40 @@ def require_unlocked(path: Path | str) -> Vault:
     return vault
 
 
+def new_key_material(passphrase: str | bytes) -> tuple[dict, bytes]:
+    """Fresh key material for a home that becomes encrypted: a random master key wrapped by
+    *passphrase* in a v2 slot (the old fork's format), and the master key itself."""
+    from hermes_security.passphrase import METADATA_V2, authenticate_metadata, wrap_master_key
+
+    if not passphrase:
+        raise ValueError("An encrypted home needs a non-empty passphrase")
+    key, salt = secrets.token_bytes(KEY_BYTES), secrets.token_bytes(SALT_BYTES)
+    meta = {"version": METADATA_V2, "salt": b64e(salt), "verifier": b64e(make_verifier(key, salt))}
+    meta["passphrase"] = wrap_master_key(meta, key, passphrase)
+    return authenticate_metadata(meta, key), key
+
+
+def make_verifier(root_key: bytes, salt: bytes) -> bytes:
+    nonce = secrets.token_bytes(NONCE_BYTES)
+    return nonce + AESGCM(_verifier_key(root_key, salt)).encrypt(nonce, VERIFIER_PLAINTEXT, b"hermes-vault-verifier")
+
+
+def adopt_new_home(home: Path | str, meta: dict, key: bytes) -> Vault:
+    """Write freshly made key material into *home* and hold its key in this process."""
+    from hermes_security.passphrase import verify_master_key
+
+    home = Path(home).expanduser().resolve()
+    verify_master_key(meta, key)
+    write_meta(home, meta)
+    return _publish(home, key)
+
+
+def forget(home: Path | str) -> None:
+    """Drop this process's key for *home* (a home that was just decrypted has none any more)."""
+    with _LOCK:
+        _VAULTS.pop(Path(home).expanduser().resolve(), None)
+
+
 def record_meta(vault: Vault, **fields: object) -> None:
     """Add *fields* to the home's key material, keeping v2 metadata authenticated."""
     from hermes_security.passphrase import authenticate_metadata, verify_master_key

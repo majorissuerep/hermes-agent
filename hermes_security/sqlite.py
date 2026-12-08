@@ -107,12 +107,16 @@ def connect(db_path: Path | str, *args: Any, **kwargs: Any):
 
     target = database_path(db_path)
     vault = require_unlocked(target.parent)
-    key = vault.derive_key(f"{_PURPOSE}:{vault.relpath(target)}")
+    key = database_key(vault, vault.relpath(target))
     sqlcipher = driver()
     factory = kwargs.get("factory")
     if factory is None or not issubclass(factory, sqlcipher.Connection):
         kwargs["factory"] = _CONNECTION
-    conn = sqlcipher.connect(str(db_path) if kwargs.get("uri") else str(target), *args, **kwargs)
+    return _keyed(sqlcipher.connect(str(db_path) if kwargs.get("uri") else str(target), *args, **kwargs), key)
+
+
+def _keyed(conn, key: bytes):
+    """*conn* with *key* applied and proven, and its temporaries kept in memory."""
     try:
         conn.execute(f"PRAGMA key = \"x'{key.hex()}'\"")
         conn.execute("SELECT count(*) FROM sqlite_master")  # a wrong key fails now
@@ -125,6 +129,23 @@ def connect(db_path: Path | str, *args: Any, **kwargs: Any):
         conn.close()
         raise
     return conn
+
+
+def database_key(vault, rel: str) -> bytes:
+    """The key of the database at *rel* (relative to the vault's home)."""
+    return vault.derive_key(f"{_PURPOSE}:{rel}")
+
+
+def connect_keyed(path: Path | str, key: bytes):
+    """A SQLCipher connection to *path* under an explicit *key* (a conversion's staged copy, which
+    lives outside the path its key is derived from)."""
+    return _keyed(driver().connect(str(path), factory=connection_class()), key)
+
+
+def plain_connect(path: Path | str, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+    """The stdlib ``sqlite3.connect``, even once :func:`guard_stdlib_connect` is installed: a conversion
+    reads a plain database, or writes the plain copy of an encrypted one, on purpose."""
+    return (_STDLIB_CONNECT or sqlite3.connect)(str(path), *args, **kwargs)
 
 
 def connection_class():
