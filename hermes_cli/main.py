@@ -443,12 +443,12 @@ def _apply_profile_override() -> None:
             and not _startup_fast.is_desktop_ssh_backend_argv(argv)
             and not _s6_supervised_gateway_run(argv)):
         try:
-            from hermes_constants import get_default_hermes_root
+            from hermes_constants import ENCRYPTED_HOME_SENTINEL, get_default_hermes_root
 
             active_path = get_default_hermes_root() / "active_profile"
             if active_path.exists():
                 name = active_path.read_text(encoding="utf-8-sig").strip()
-                if name and name != "default":
+                if name not in ("", "default", ENCRYPTED_HOME_SENTINEL):  # the sentinel: no sticky profile
                     profile_name = name  # consume stays 0: nothing to strip
                     from_sticky_profile = True
         except (UnicodeDecodeError, OSError):

@@ -13,10 +13,12 @@ Which files change and how is ``hermes_security.inventory``. While a conversion 
 
 Phases: ``prepare`` builds the rollback copy and the converted files and verifies each one (an
 envelope or record stream round-trips, a database's schema and rows match); the home is untouched.
-``commit`` replaces each file with ``os.replace`` (decrypting then removes ``.hermes-vault`` and
-verifies that nothing sealed is left; encrypting writes it before the first). Ctrl-C, SIGTERM, SIGHUP or an error roll back in
-process; a crash leaves the journal, and the next ``hermes`` start rolls back (:func:`recover`)
-before it reads anything. Rolling back needs no key: it only moves the original files back.
+``commit`` replaces each file with ``os.replace``: decrypting then removes ``.hermes-vault`` and the
+default-package sentinel (``hermes_security.sentinel``) and verifies that nothing sealed is left;
+encrypting writes both before the first (the sentinel only in the Hermes root). Ctrl-C, SIGTERM,
+SIGHUP or an error roll back in process; a crash leaves the journal, and the next ``hermes`` start
+rolls back (:func:`recover`) before it reads anything. Rolling back needs no key: it only moves the
+original files back.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ import signal
 import threading
 from pathlib import Path
 
-from hermes_security import inventory
+from hermes_security import inventory, sentinel
 from hermes_security.detect import META_FILENAME, SQLITE_HEADER, vault_home
 from hermes_security.errors import VaultError, VaultIntegrityError
 from hermes_security.inventory import JOURNAL, WORKDIR, ConversionRefused, Item
@@ -56,7 +58,7 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def _write_durably(path: Path, data: bytes, mode: int = 0o600) -> None:
+def write_durably(path: Path, data: bytes, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), mode)
@@ -114,7 +116,7 @@ def _put_back(source: Path, target: Path) -> None:
 # Journal and exclusion -------------------------------------------------------------------------
 
 def _write_journal(home: Path, journal: dict) -> None:
-    _write_durably(home / JOURNAL, json.dumps(journal, sort_keys=True).encode("utf-8"))
+    write_durably(home / JOURNAL, json.dumps(journal, sort_keys=True).encode("utf-8"))
 
 
 def _read_journal(home: Path) -> dict | None:
@@ -199,8 +201,11 @@ def _roll_back(home: Path, journal: dict) -> None:
         if damaged:
             raise VaultIntegrityError(f"These files could not be put back: {damaged[:5]}; the copies at {rollback} "
                                       "are kept, restore them by hand")
-        if journal["operation"] == "encrypt":
-            (home / META_FILENAME).unlink(missing_ok=True)
+        if journal["operation"] == "encrypt":  # the key material it wrote, or a write a crash cut short
+            for name in _key_material_files(home):
+                (home / name).unlink()
+            if sentinel.FILENAME not in manifest:  # it was written where no active_profile was
+                sentinel.remove(home)
             _fsync_dir(home)
     shutil.rmtree(home / WORKDIR, ignore_errors=True)
     (home / JOURNAL).unlink(missing_ok=True)
@@ -208,7 +213,7 @@ def _roll_back(home: Path, journal: dict) -> None:
 
 
 def _journal_temps(home: Path) -> list[Path]:
-    """Journal writes a crash cut short (``_write_durably``'s temp file, names only)."""
+    """Journal writes a crash cut short (``write_durably``'s temp file, names only)."""
     return list(home.glob(f".{JOURNAL}.tmp-*"))
 
 
@@ -363,7 +368,7 @@ def _open_item(home: Path, vault, item: Item, staged: Path) -> None:
         plain = _open_envelope(vault, raw, item)
     else:
         plain = _open_stream(vault, raw, item)
-    _write_durably(staged, plain, source.stat().st_mode & 0o777)
+    write_durably(staged, plain, source.stat().st_mode & 0o777)
 
 
 def _seal_item(home: Path, vault, item: Item, staged: Path) -> None:
@@ -383,7 +388,7 @@ def _seal_item(home: Path, vault, item: Item, staged: Path) -> None:
         back = b"".join(decode_stream(sealed, vault=vault, purpose=item.purpose, where=item.rel))
     if back != plain:
         raise VaultIntegrityError(f"{item.rel}: the sealed copy does not open to the original")
-    _write_durably(staged, sealed, 0o600)
+    write_durably(staged, sealed, 0o600)
 
 
 # Whole-home conversion -------------------------------------------------------------------------
@@ -417,7 +422,7 @@ def _make_rollback_copy(home: Path, rollback: Path, rels: list[str]) -> None:
         manifest[rel] = _sha256(rollback / rel)
     for directory in {(rollback / rel).parent for rel in rels}:
         _fsync_dir(directory)
-    _write_durably(rollback / MANIFEST, json.dumps({"home": str(home), "files": manifest}, sort_keys=True).encode())
+    write_durably(rollback / MANIFEST, json.dumps({"home": str(home), "files": manifest}, sort_keys=True).encode())
 
 
 def _replace_all(home: Path, rollback: Path, items: list[Item]) -> None:
@@ -441,19 +446,27 @@ def _nothing_appeared(home: Path, found: list[Item], converted: list[Item]) -> N
 
 
 def _key_material_files(home: Path) -> list[str]:
-    """``.hermes-vault`` and what an interrupted write of it left (a passphrase-wrapped key each)."""
-    return sorted(path.name for path in home.glob(f"{META_FILENAME}*") if path.is_file() and not path.is_symlink())
+    """``.hermes-vault`` and what an interrupted write of it left (``vault.write_meta``'s temp files):
+    a passphrase-wrapped key each."""
+    found = [*home.glob(META_FILENAME), *home.glob(f".{META_FILENAME}.*")]
+    return sorted(path.name for path in found if path.is_file() and not path.is_symlink())
+
+
+def _locks(home: Path) -> list[str]:
+    """What only an encrypted home holds besides its sealed files: the key material and the sentinel
+    that keeps the default package out."""
+    return [*_key_material_files(home), *([sentinel.FILENAME] if sentinel.present(home) else [])]
 
 
 def _verify_decrypted(home: Path, converted: list[Item]) -> None:
-    """Refuse (and so roll back) unless the committed home holds nothing sealed and no key material: every
-    envelope and encrypted database is gone (a record stream cannot be told from a plain log by its first
-    bytes, so those must be the ones just converted)."""
+    """Refuse (and so roll back) unless the committed home holds nothing sealed, no key material and no
+    sentinel: every envelope and encrypted database is gone (a record stream cannot be told from a plain
+    log by its first bytes, so those must be the ones just converted)."""
     found = inventory.to_open(home)
-    sealed = sorted(item.rel for item in found if item.kind != "frames")
-    if sealed or _key_material_files(home):
-        raise ConversionRefused(f"{', '.join([*sealed, *_key_material_files(home)][:5])} is still encrypted after "
-                                "decrypting; close every Hermes process and try again")
+    left = [*sorted(item.rel for item in found if item.kind != "frames"), *_locks(home)]
+    if left:
+        raise ConversionRefused(f"{', '.join(left[:5])} is still encrypted after decrypting; close every "
+                                "Hermes process and try again")
     _nothing_appeared(home, found, converted)
 
 
@@ -498,16 +511,16 @@ def decrypt(vault) -> None:
         _quiesce_databases(home, items, connect)
         rollback, staged = _rollback_dir(home), home / WORKDIR / "new"
         rels = [item.rel for item in items]
-        key_material = _key_material_files(home)
+        locks = _locks(home)
 
         def stage() -> None:
-            _make_rollback_copy(home, rollback, [*rels, *key_material])
+            _make_rollback_copy(home, rollback, [*rels, *locks])
             for item in items:
                 _open_item(home, vault, item, staged / item.rel)
 
         def commit() -> None:
             _replace_all(home, rollback, items)
-            for name in key_material:
+            for name in locks:
                 (home / name).unlink()
             _fsync_dir(home)
             _verify_decrypted(home, items)
@@ -533,23 +546,29 @@ def encrypt(home: Path | str, meta: dict, key: bytes):
         vault = Vault(home, key)
         rollback, staged = _rollback_dir(home), home / WORKDIR / "new"
         rels = [item.rel for item in items]
+        guarded = sentinel.is_root(home)
+        sticky = [sentinel.FILENAME] if guarded and (home / sentinel.FILENAME).is_file() else []
 
         def stage() -> None:
-            _make_rollback_copy(home, rollback, rels)
+            _make_rollback_copy(home, rollback, [*rels, *sticky])
             for item in items:
                 _seal_item(home, vault, item, staged / item.rel)
 
         def commit() -> None:
             adopt_new_home(home, meta, key)
+            if guarded:
+                replaced.append(sentinel.install(home))
             _replace_all(home, rollback, items)
             _nothing_appeared(home, inventory.to_seal(home, sealed_ok=True), items)
 
         journal = {"operation": "encrypt", "phase": "prepare", "files": rels}
+        replaced: list[str | None] = []
         try:
             _converting(home, journal, (("prepare", stage), ("commit", commit)))
         except BaseException:
             forget(home)
             raise
+    sentinel.tell_replaced(next(iter(replaced), None))
     from hermes_security.vault import require_unlocked
 
     return require_unlocked(home)

@@ -190,7 +190,7 @@ def _warn_profile_fallback_once() -> None:
         active = active_path.read_text(encoding="utf-8").strip() if active_path.exists() else ""
     except (UnicodeDecodeError, OSError):
         active = ""
-    if active and active != "default":
+    if active not in ("", "default", ENCRYPTED_HOME_SENTINEL):
         # Direct stderr, not logging: runs at import time (often before logging is
         # configured) and root-logger propagation would double-emit.
         msg = (
@@ -414,6 +414,11 @@ def named_profile_is_deleted(profile_home: str | Path) -> bool:
 _PROFILE_IDENTITY_MARKERS = ("config.yaml", ".env", "SOUL.md", "profile.yaml", "auth.json", "state.db")
 # Canonical named-profile id grammar; every profile-directory gate imports this one object.
 PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+# What an encrypted root home keeps in ``active_profile`` (``hermes_security.sentinel``): not a profile
+# name but the sentence the default Hermes package prints when it refuses that home. To this build it
+# means "no sticky profile".
+ENCRYPTED_HOME_SENTINEL = ("this home is encrypted, open it with the hermes fork that made it "
+                           "(to use it here, decrypt it with that build: hermes setup -y)")
 
 
 def named_profile_has_identity(profile_home: str | Path) -> bool:
@@ -732,7 +737,7 @@ def profile_cli_selector() -> str:
         sticky = (get_default_hermes_root() / "active_profile").read_text(encoding="utf-8-sig").strip()
     except (OSError, UnicodeDecodeError):
         sticky = ""
-    return "-p default " if sticky and sticky != "default" else ""
+    return "" if sticky in ("", "default", ENCRYPTED_HOME_SENTINEL) else "-p default "
 
 
 def secure_parent_dir(path: Path) -> None:

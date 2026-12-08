@@ -32,6 +32,7 @@ FAILING_JOB = "Reconcile the payroll ledger for Northwind"
 # until it is sealed or justified here.
 PUBLIC = (
     ".hermes-vault",  # key material: salt, verifier, wrapped key (public by design)
+    "active_profile",  # the fixed sentence that keeps the default package out (hermes_security.sentinel)
     "skills/*", ".skills_prompt_snapshot.json",  # skills stay plain, as in the earlier fork builds
     "cache/*.json", "cache/*.failed", "cache/*.lock", "cache/scratch/*",  # catalogs and probes
     "models_dev_cache.*", "plugin-update-checks/*", "source-checks/*", "installs/*",

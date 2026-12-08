@@ -28,9 +28,8 @@ from hermes_cli.profiles_export_scrub import (
     scrub_export_secrets as _scrub_export_secrets)
 from hermes_cli.profiles_run_elsewhere import own_profile_dir_when_unlistable, without_profiles_run_elsewhere
 from hermes_constants import (
-    LOCAL_RUNTIME_ROOT_DIRS, PROFILE_ID_RE, clear_named_profile_deleted, mark_named_profile_deleted,
-    named_profile_delete_incomplete, named_profile_has_identity, named_profile_is_deleted, named_profile_is_live,
-)
+    ENCRYPTED_HOME_SENTINEL, LOCAL_RUNTIME_ROOT_DIRS, PROFILE_ID_RE, clear_named_profile_deleted, mark_named_profile_deleted,
+    named_profile_delete_incomplete, named_profile_has_identity, named_profile_is_deleted, named_profile_is_live)
 from hermes_cli.config_backend import (
     config_cache_version, config_cache_version_or_none, config_exists, require_file_tooling)
 from hermes_cli.profiles_cache import _PROFILE_FILE_CACHE, _cached_profile_read, json_safe_dumps
@@ -1945,19 +1944,20 @@ def get_active_profile(root: Path | None = None) -> str:
     path = root / "active_profile" if root is not None else _get_active_profile_path()
     try:
         name = path.read_text(encoding="utf-8-sig").strip()
-        if not name:
-            return "default"
-        return name
+        return "default" if name in ("", ENCRYPTED_HOME_SENTINEL) else name  # the sentinel: no sticky profile
     except (FileNotFoundError, UnicodeDecodeError, OSError):
         return "default"
 
 
 def set_active_profile(name: str) -> None:
-    """Set the sticky active profile (``default`` = remove the file)."""
+    """Set the sticky active profile (``default`` = remove the file, or keep an encrypted root's sentinel)."""
+    from hermes_security.sentinel import keeps_sentinel
     canon = _canon_valid(name)
     if canon != "default" and not profile_exists(canon):
         raise _missing_profile_error(canon, get_profile_dir(canon))
     path = _get_active_profile_path()
+    if keeps_sentinel(path.parent, canon):  # refuses any other profile there
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     if canon == "default":
         path.unlink(missing_ok=True)

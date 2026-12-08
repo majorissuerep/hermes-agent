@@ -118,8 +118,8 @@ def _finish_interrupted_conversion(home: Path) -> None:
 
 def open_home(argv: list[str]) -> None:
     """Open this process's home: undo an interrupted conversion, refuse settings this build cannot
-    vouch for, ask ``hermes setup``'s encryption question, unlock an encrypted home (or refuse it),
-    and say which stored settings this build will not use."""
+    vouch for, ask ``hermes setup``'s encryption question, unlock an encrypted home (or refuse it)
+    and keep the default package out of it, and say which stored settings this build will not use."""
     from hermes_cli.newer_home_guard import refuse_newer_home
     from hermes_constants import get_hermes_home
 
@@ -140,8 +140,12 @@ def open_home(argv: list[str]) -> None:
         _open_encrypted(home, state)
     elif choice is not None:
         setup_encryption.apply(choice, home, state, _unlock_and_guard)
-    if vault_home(home) is not None:
+    owner = vault_home(home)
+    if owner is not None:
         refuse_newer_home(argv)  # its settings version was sealed until now
+        from hermes_security.sentinel import guard
+
+        guard(owner)  # an encrypted root keeps the default package out (encryption-at-rest.md §5)
     tell_retired_providers(argv, home)
 
 

@@ -6,10 +6,14 @@ committed file) and after its commit point. An interrupt (Ctrl-C) rolls back in 
 runs). Either way the home must be byte-for-byte what it was, open with its passphrase (when it
 was encrypted) and hold its data; no converted copy or plaintext rollback copy may stay behind. A
 finished decryption keeps no encrypted copy either: nothing sealed or passphrase-protected remains.
+
+Every home here is the Hermes root (``HERMES_HOME``), so each conversion also writes or removes the
+sentinel that keeps the default package out (``hermes_security.sentinel``) at its boundaries.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -20,13 +24,26 @@ from pathlib import Path
 
 import pytest
 
-from hermes_security import convert, io, vault
+from hermes_security import convert, io, sentinel, vault
 from hermes_security.detect import ENVELOPE_MAGIC, SQLITE_HEADER
 from hermes_security.inventory import JOURNAL, WORKDIR
 
 PASSPHRASE = "correct horse"
 SECRET = "the launch moves to March"
 REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def _home_is_the_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "user" / ".hermes"))
+
+
+@contextlib.contextmanager
+def _patched(target, name: str, value):
+    """*value* in place of ``target.name`` for a block (``monkeypatch.undo()`` would also drop HERMES_HOME)."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(target, name, value)
+        yield
 
 
 def _plain_home(root: Path) -> Path:
@@ -71,9 +88,10 @@ def _nothing_encrypted_left(home: Path) -> None:
     database (the plain home's logs and transcripts are compared byte for byte by the callers)."""
     beside = sorted(p.name for p in home.parent.iterdir() if p.name != home.name)
     assert not beside, f"the decryption left {beside} beside the home"
+    assert not (home / sentinel.FILENAME).exists(), "the default package is still kept out of the plain home"
     for path in home.rglob("*"):
         rel = path.relative_to(home).as_posix()
-        assert not path.name.startswith(".hermes-vault"), f"key material remains: {rel}"
+        assert "hermes-vault" not in path.name, f"key material remains: {rel}"
         if not path.is_file() or not path.stat().st_size:
             continue
         head = path.read_bytes()[:len(SQLITE_HEADER)]
@@ -121,16 +139,19 @@ def _fault_points(home: Path, run) -> int:
         return real(*args, **kwargs)
 
     os.replace = counting
+    root = os.environ["HERMES_HOME"]
+    os.environ["HERMES_HOME"] = str(probe / home.name)  # the probe converts the root as the home would
     try:
         run(probe / home.name)
     finally:
+        os.environ["HERMES_HOME"] = root
         os.replace = real
         vault.forget_all()
         shutil.rmtree(probe)
     return len(calls)
 
 
-def _interrupt_at(monkeypatch, k: int) -> None:
+def _interrupted_at(k: int):
     real, calls = os.replace, [0]
 
     def interrupting(*args, **kwargs):
@@ -139,7 +160,7 @@ def _interrupt_at(monkeypatch, k: int) -> None:
             raise KeyboardInterrupt
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(os, "replace", interrupting)
+    return _patched(os, "replace", interrupting)
 
 
 @pytest.mark.platforms("linux", "macos")
@@ -152,6 +173,7 @@ def test_encrypting_seals_every_file_with_content_and_round_trips(tmp_path):
     assert not [rel for rel, data in after.items() if SECRET.encode() in data]
     for rel in ("config.yaml", ".env", "memories/MEMORY.md", "cron/jobs.json", ".hermes_history"):
         assert after[rel].startswith(ENVELOPE_MAGIC), rel
+    assert sentinel.present(home), "the default package is not kept out of the encrypted root"
     assert not after["state.db"].startswith(SQLITE_HEADER)
     assert after["skills/notes/SKILL.md"] == before["skills/notes/SKILL.md"]
     assert after["gateway_state.json"] == before["gateway_state.json"]
@@ -164,7 +186,7 @@ def test_encrypting_seals_every_file_with_content_and_round_trips(tmp_path):
     (home / ".env").write_bytes(after[".env"])
     vault.forget_all()
 
-    (home / ".hermes-vault.interrupted").write_bytes((home / ".hermes-vault").read_bytes())  # a cut-short write
+    (home / "..hermes-vault.k3x9q2").write_bytes((home / ".hermes-vault").read_bytes())  # a write cut short
     convert.decrypt(vault.unlock(home, PASSPHRASE))
     _no_scratch_left(home)
     _nothing_encrypted_left(home)
@@ -181,22 +203,20 @@ def test_encrypting_seals_every_file_with_content_and_round_trips(tmp_path):
 
 
 @pytest.mark.platforms("linux", "macos")
-def test_an_interrupted_encryption_leaves_the_plain_home_as_it_was(tmp_path, monkeypatch):
+def test_an_interrupted_encryption_leaves_the_plain_home_as_it_was(tmp_path):
     home = _plain_home(tmp_path / "user")
     before = _files(home)
     points = _fault_points(home, _encrypted)
     assert points >= 10
     for k in range(points):
-        _interrupt_at(monkeypatch, k)
-        with pytest.raises(KeyboardInterrupt):
+        with _interrupted_at(k), pytest.raises(KeyboardInterrupt):
             _encrypted(home)
-        monkeypatch.undo()
         assert _files(home) == before, f"interrupt at replace #{k} changed the home"
         _no_scratch_left(home)
 
 
 @pytest.mark.platforms("linux", "macos")
-def test_an_interrupted_decryption_leaves_the_encrypted_home_as_it_was(tmp_path, monkeypatch):
+def test_an_interrupted_decryption_leaves_the_encrypted_home_as_it_was(tmp_path):
     home = _encrypted(_plain_home(tmp_path / "user"))
     before = _files(home)
 
@@ -205,10 +225,8 @@ def test_an_interrupted_decryption_leaves_the_encrypted_home_as_it_was(tmp_path,
 
     points = _fault_points(home, decrypting)
     for k in range(points):
-        _interrupt_at(monkeypatch, k)
-        with pytest.raises(KeyboardInterrupt):
+        with _interrupted_at(k), pytest.raises(KeyboardInterrupt):
             decrypting(home)
-        monkeypatch.undo()
         vault.forget_all()
         assert _files(home) == before, f"interrupt at replace #{k} changed the home"
         _no_scratch_left(home)
@@ -277,7 +295,7 @@ def test_a_crash_while_decrypting_is_undone_at_the_next_start(tmp_path):
 
 
 @pytest.mark.platforms("linux", "macos")
-def test_a_crash_after_the_commit_point_keeps_the_conversion_and_no_plaintext_copy(tmp_path, monkeypatch):
+def test_a_crash_after_the_commit_point_keeps_the_conversion_and_no_plaintext_copy(tmp_path):
     home = _plain_home(tmp_path / "user")
     real_rmtree = shutil.rmtree
 
@@ -286,10 +304,8 @@ def test_a_crash_after_the_commit_point_keeps_the_conversion_and_no_plaintext_co
             raise SystemExit("crash")
         return real_rmtree(path, *args, **kwargs)
 
-    monkeypatch.setattr(shutil, "rmtree", dying)
-    with pytest.raises(SystemExit):
+    with _patched(shutil, "rmtree", dying), pytest.raises(SystemExit):
         _encrypted(home)
-    monkeypatch.undo()
     assert (home / WORKDIR / "old").exists() and not (home / JOURNAL).exists()
     assert not convert.recover(home)  # the commit point passed: nothing to undo, only scratch to remove
     _no_scratch_left(home)
@@ -298,7 +314,7 @@ def test_a_crash_after_the_commit_point_keeps_the_conversion_and_no_plaintext_co
 
 
 @pytest.mark.platforms("linux", "macos")
-def test_a_crash_after_decrypting_committed_keeps_no_encrypted_copy(tmp_path, monkeypatch):
+def test_a_crash_after_decrypting_committed_keeps_no_encrypted_copy(tmp_path):
     home = _encrypted(_plain_home(tmp_path / "user"))
     real_rmtree = shutil.rmtree
 
@@ -307,10 +323,8 @@ def test_a_crash_after_decrypting_committed_keeps_no_encrypted_copy(tmp_path, mo
             raise SystemExit("crash")
         return real_rmtree(path, *args, **kwargs)
 
-    monkeypatch.setattr(shutil, "rmtree", dying)
-    with pytest.raises(SystemExit):
+    with _patched(shutil, "rmtree", dying), pytest.raises(SystemExit):
         convert.decrypt(vault.unlock(home, PASSPHRASE))
-    monkeypatch.undo()
     assert (home / WORKDIR / "old" / ".hermes-vault").exists() and not (home / JOURNAL).exists()
     assert not convert.recover(home)  # the commit point passed: the encrypted rollback copy is only scratch
     _no_scratch_left(home)

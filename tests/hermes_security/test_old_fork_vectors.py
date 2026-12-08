@@ -79,7 +79,7 @@ def test_the_first_unlock_upgrades_v1_key_material_to_authenticated_v2(old_fork_
     assert v2["version"] == 2 and v2["passphrase"]["sealed"] and v2["authentication"]
     assert "settings_lineage" not in v2, "an unauthenticated marker was vouched for"
     assert v2["salt"] != v1["salt"] and not any(name.startswith("kdf") for name in v2)
-    assert [p.name for p in old_fork_home.glob(".hermes-vault*")] == [".hermes-vault"]
+    assert [p.name for p in old_fork_home.glob("*hermes-vault*")] == [".hermes-vault"]
 
     vault.forget_all()
     with pytest.raises(WrongPassphraseError):
@@ -93,8 +93,7 @@ def test_the_first_unlock_upgrades_v1_key_material_to_authenticated_v2(old_fork_
         vault.unlock(old_fork_home, passphrase)
 
 
-def test_an_interrupted_upgrade_leaves_v1_key_material_that_still_opens(old_fork_home, old_fork_manifest,
-                                                                        monkeypatch):
+def test_an_interrupted_upgrade_leaves_v1_key_material_that_still_opens(old_fork_home, old_fork_manifest):
     before = (old_fork_home / ".hermes-vault").read_bytes()
     real = os.replace
 
@@ -103,11 +102,10 @@ def test_an_interrupted_upgrade_leaves_v1_key_material_that_still_opens(old_fork
             raise KeyboardInterrupt
         return real(source, target, *args, **kwargs)
 
-    monkeypatch.setattr(os, "replace", interrupted)
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.MonkeyPatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(os, "replace", interrupted)
         vault.unlock(old_fork_home, old_fork_manifest["passphrase"])
-    monkeypatch.undo()
-    assert [p.name for p in old_fork_home.glob(".hermes-vault*")] == [".hermes-vault"]
+    assert [p.name for p in old_fork_home.glob("*hermes-vault*")] == [".hermes-vault"]
     assert (old_fork_home / ".hermes-vault").read_bytes() == before
     vault.unlock(old_fork_home, old_fork_manifest["passphrase"])
     assert io.read_text(old_fork_home / "memories" / "MEMORY.md") == old_fork_manifest["memory"]
