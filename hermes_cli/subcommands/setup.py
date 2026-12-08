@@ -20,6 +20,10 @@ def build_setup_parser(subparsers, *, cmd_setup: Callable) -> None:
         "--non-interactive", action="store_true",
         help="Non-interactive mode (use defaults/env vars)")
     setup_parser.add_argument(
+        "-y", "--keep-unencrypted", action="store_true",
+        help="Keep this home unencrypted without asking; an encrypted home is unlocked and "
+        "decrypted in place (an encrypted backup is kept beside it)")
+    setup_parser.add_argument(
         "--reset", action="store_true", help="Reset configuration to defaults")
     setup_parser.add_argument(
         "--reconfigure", action="store_true",

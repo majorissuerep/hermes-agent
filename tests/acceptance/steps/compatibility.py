@@ -106,9 +106,12 @@ def _fork_first_request(world: World) -> dict:
 
 @then(parsers.parse('the session "{session}" can be resumed with its full history'))
 def session_resumes(world: World, session: str) -> None:
+    """Resumed by the build the user last started on the home (the fork, unless a step started another)."""
     before = len(world.model.main_requests())
     world.model.push(Text("Here is what we planned."))
-    resumed = run_fork(world, "chat", "--resume", world.snapshots["session_id"], "-q", "what did we plan?", "--yolo")
+    args = ("chat", "--resume", world.snapshots["session_id"], "-q", "what did we plan?", "--yolo")
+    started = world.snapshots.get("started build")
+    resumed = started.run(world.home, *args, timeout=240) if started else run_fork(world, *args)
     assert resumed.returncode == 0, f"the session did not resume:\n{resumed.output[-2000:]}"
     sent = json.dumps(world.model.main_requests()[before].get("messages", []))
     assert session in sent, f"the resumed session lost its first message {session!r}"

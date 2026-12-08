@@ -297,6 +297,11 @@ def fetch_policy(home: Path) -> str:
     profile: a whole-profile bind at boot would freeze the launch environment before boot sets it up."""
     if os.environ.get("HERMES_DISABLE_LAZY_INSTALLS", "").strip().lower() in ("1", "true", "yes"):
         return "denied"
+    from hermes_security.detect import vault_home
+    if vault_home(home) is not None:
+        # The detached installer holds no key: it could neither read an encrypted home's sealed
+        # config.yaml nor record or enable a plugin in it without writing that file in the clear.
+        return "denied"
     from gateway.config_loader import read_yaml_layers
     try:
         security = read_yaml_layers(home).get("security")

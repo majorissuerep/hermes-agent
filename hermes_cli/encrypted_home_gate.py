@@ -95,22 +95,52 @@ def _unlock(owner: Path, shown: str) -> None:
         _refuse(f"✗ The encrypted home {shown} cannot be unlocked: {exc}. Nothing was changed.")
 
 
-def open_home(argv: list[str]) -> None:
-    """Open this process's home: refuse settings this build cannot vouch for, unlock an encrypted
-    home (or refuse it), and say which stored settings this build will not use."""
-    from hermes_cli.newer_home_guard import refuse_newer_home
+def _finish_interrupted_conversion(home: Path) -> None:
+    """Put back a home whose encryption or decryption a crash interrupted, before anything reads it
+    (``hermes_security.convert``). A plain home costs two ``stat`` calls and a short directory scan."""
+    from hermes_security.convert import ConversionBusy, leftovers, recover
 
-    refuse_newer_home(argv)
-    if any(arg in _ALLOWED for arg in argv[:1]):
+    if not leftovers(home):
         return
-    from hermes_cli.retired_providers import tell_retired_providers
-    from hermes_constants import get_hermes_home
-    from hermes_security.detect import HomeEncryption, home_encryption
+    from hermes_constants import display_hermes_home
+    from hermes_security.errors import VaultError
 
+    shown = display_hermes_home(home)
+    try:
+        if recover(home):
+            print(f"ℹ An interrupted change of encryption was undone: {shown} is as it was before.", file=sys.stderr)
+    except ConversionBusy:
+        _refuse(f"✗ `hermes setup` is changing the encryption of {shown} right now. Start Hermes again when it "
+                "has finished.")
+    except (VaultError, OSError) as exc:
+        _refuse(f"✗ An interrupted change of encryption of {shown} could not be undone: {exc}")
+
+
+def open_home(argv: list[str]) -> None:
+    """Open this process's home: undo an interrupted conversion, refuse settings this build cannot
+    vouch for, ask ``hermes setup``'s encryption question, unlock an encrypted home (or refuse it),
+    and say which stored settings this build will not use."""
+    from hermes_cli.newer_home_guard import refuse_newer_home
+    from hermes_constants import get_hermes_home
+
+    allowed = any(arg in _ALLOWED for arg in argv[:1])
     home = get_hermes_home()
+    if not allowed:
+        _finish_interrupted_conversion(home)
+    refuse_newer_home(argv)
+    if allowed:
+        return
+    from hermes_cli import setup_encryption
+    from hermes_cli.retired_providers import tell_retired_providers
+    from hermes_security.detect import HomeEncryption, home_encryption, vault_home
+
     state = home_encryption(home)
-    if state is not HomeEncryption.PLAIN:
+    choice = setup_encryption.requested(argv)
+    if state is HomeEncryption.LOST_KEYS or (state is HomeEncryption.ENCRYPTED and choice is None):
         _open_encrypted(home, state)
+    elif choice is not None:
+        setup_encryption.apply(choice, home, state, _unlock_and_guard)
+    if vault_home(home) is not None:
         refuse_newer_home(argv)  # its settings version was sealed until now
     tell_retired_providers(argv, home)
 
@@ -124,6 +154,10 @@ def _open_encrypted(home: Path, state) -> None:
     if state is HomeEncryption.LOST_KEYS or owner is None:
         _refuse_lost_keys(shown, owner)
         return
+    _unlock_and_guard(owner, shown)
+
+
+def _unlock_and_guard(owner: Path, shown: str) -> None:
     _unlock(owner, shown)
     from hermes_security.sqlite import guard_stdlib_connect
 

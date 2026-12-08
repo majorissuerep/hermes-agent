@@ -13,4 +13,5 @@ from tests.acceptance.steps.session_start import *
 from tests.acceptance.steps.settings_history import *
 from tests.acceptance.steps.tool_output import *
 from tests.acceptance.steps.vault import *
+from tests.acceptance.steps.voluntary_encryption import *
 from tests.acceptance.steps.world import *

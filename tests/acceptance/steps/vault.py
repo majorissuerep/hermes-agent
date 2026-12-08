@@ -27,7 +27,8 @@ _CREATED = re.compile(r"Created job:\s*(\S+)")
 _QUIET_TELEMETRY = (("telemetry.shared_metrics.enabled", "false"), ("telemetry.shared_metrics.send", "false"))
 
 
-@given(parsers.parse('an encrypted home with passphrase "{passphrase}"'))
+# A regex, so it cannot also match the longer "... with passphrase "x" holding a session ..." steps.
+@given(parsers.re(r'an encrypted home with passphrase "(?P<passphrase>[^"]+)"'))
 def encrypted_home(world: World, passphrase: str) -> None:
     old_fork_home(world, _ENCRYPTING_BUILD, passphrase)
     world.snapshots["passphrase"] = passphrase

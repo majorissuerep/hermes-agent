@@ -126,6 +126,10 @@ def _admitted(source: Path, *, new: bool) -> bool:
     return not core_requirement_error(declaration)
 
 
+# An encrypted home's key material (hermes_security.detect.META_FILENAME), in the home or an ancestor.
+_ENCRYPTED_HOME_KEYS = ".hermes-vault"
+
+
 class PluginSelection:
     def __init__(self, selection: dict):
         self.configs = selection_snapshot()
@@ -134,6 +138,9 @@ class PluginSelection:
         if not self.home.is_relative_to(dependency_home_root().resolve()):
             raise ValueError("config path is outside Hermes state")
         self.path = self.home / "config.yaml"
+        if any((directory / _ENCRYPTED_HOME_KEYS).is_file() for directory in (self.home, *self.home.parents)):
+            raise ValueError(f"{self.home} is an encrypted Hermes home: its config.yaml is sealed, and this "
+                             "worker holds no key to rewrite it; the plugin selection was not changed")
         self.previous = read_bytes_or_none(self.path)  # config-reader: ok — pm publication: byte-level compare-and-swap rewrite of the local file
         expected = selection.get("expected_config")
         actual = hashlib.sha256(self.previous).hexdigest() if self.previous is not None else "missing"

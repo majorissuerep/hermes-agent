@@ -122,6 +122,18 @@ class TerminalSession:
     def type_line(self, text: str) -> None:
         os.write(self._primary, text.encode() + b"\r")
 
+    def press_escape(self) -> None:
+        os.write(self._primary, b"\x1b")
+
+    @property
+    def running(self) -> bool:
+        return self._process.poll() is None
+
+    def kill(self) -> None:
+        """The terminal and everything started from it die at once (a power cut, a killed window)."""
+        os.killpg(self._process.pid, signal.SIGKILL)
+        self.wait_exit(30)
+
     def _watch_listeners(self) -> None:
         while not self._stopped.is_set():
             try:
