@@ -2,67 +2,31 @@
 
 from __future__ import annotations
 
-import errno
 import json
-import tarfile
-from pathlib import Path
 
 from pytest_bdd import given, parsers, then, when
 
-from tests.acceptance.drivers.builds import Home, home_processes
+from tests.acceptance.drivers.builds import home_processes
+from tests.acceptance.drivers.origin_homes import OLD_FORK_BUILD, extract_old_fork_home, fixture_manifest, serve_on_port
 from tests.acceptance.steps.compatibility import home_bytes
 from tests.acceptance.steps.unlock import run_fork, unlocked_run
 from tests.acceptance.steps.world import World
-from tests.fakes.fake_llm_provider import FakeLLMServer, Text
-from tests.waiting import wait_until
+from tests.fakes.fake_llm_provider import Text
 
-FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
-# The only earlier fork build a committed fixture home comes from.
-_FORK_BUILD = "395a0c5af1"
 _ENVELOPE = b"HRMVAULT\0"
-
-
-def _fixture(build: str, suffix: str) -> Path:
-    """The fixture made by *build*, named by a commit prefix as a user would quote it."""
-    matches = sorted(FIXTURES.glob(f"old-fork-home-{build}*{suffix}"))
-    assert len(matches) == 1, f"expected one fixture home for build {build}, found {[m.name for m in matches]}"
-    return matches[0]
-
-
-def _manifest(build: str) -> dict:
-    return json.loads(_fixture(build, ".json").read_text(encoding="utf-8"))
-
-
-# Scenarios of other features run in parallel processes and serve the same fixture port: the port
-# itself is their mutex, so a scenario waits its turn (they take seconds, not minutes).
-_PORT_WAIT_S = 900
 
 
 def _serve_fixture_model(world: World, port: int) -> None:
     """The fixture's encrypted config names this port, so the fake provider must answer there."""
-    def started() -> FakeLLMServer | None:
-        server = FakeLLMServer(prompt_tokens_fn=lambda body: len(json.dumps(body)) // 4, port=port)
-        try:
-            server.start()
-        except OSError as exc:
-            if exc.errno != errno.EADDRINUSE:
-                raise
-            return None
-        return server
-
-    server = wait_until(started, timeout=_PORT_WAIT_S, interval=0.5, what=f"the fixture's model port {port}")
+    server = serve_on_port(port, prompt_tokens_fn=lambda body: len(json.dumps(body)) // 4)
     world.cleanups.append(server.stop)
     world.model = server
 
 
 @given(parsers.parse('an encrypted home created by the fork build {build} with passphrase "{passphrase}"'))
 def old_fork_home(world: World, build: str, passphrase: str) -> None:
-    manifest = _manifest(build)
+    home, manifest = extract_old_fork_home(build, world.root / "user")
     assert manifest["passphrase"] == passphrase, "the fixture was made with another passphrase"
-    home = Home(world.root / "user" / ".hermes", world.root / "user")
-    home.user_home.mkdir(parents=True)
-    with tarfile.open(_fixture(build, ".tar.gz")) as tar:
-        tar.extractall(home.user_home, filter="data")
     world.home = home
     world.snapshots.update(manifest=manifest, home_bytes=home_bytes(home), session_id=manifest["session_id"],
                            **{"earlier answer": f"Billing refactor planned: {manifest['session']}"})
@@ -111,9 +75,9 @@ def unlock_refused(world: World) -> None:
 
 @given("an encrypted fork home holding a credential for a provider the normalized build does not offer")
 def fork_home_with_retired_credential(world: World) -> None:
-    manifest = _manifest(_FORK_BUILD)
+    manifest = fixture_manifest(OLD_FORK_BUILD)
     assert manifest.get("retired_provider"), "the fixture holds no credential for a retired provider"
-    old_fork_home(world, _FORK_BUILD, manifest["passphrase"])
+    old_fork_home(world, OLD_FORK_BUILD, manifest["passphrase"])
 
 
 @when("the user starts the normalized build on that home and unlocks it")

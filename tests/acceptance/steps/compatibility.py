@@ -10,11 +10,11 @@ from pytest_bdd import given, parsers, then, when
 from ruamel.yaml import YAML
 
 from tests.acceptance.drivers.builds import REPO_ROOT, Build, Home, default_package, latest_release_tag
+from tests.acceptance.drivers.origin_homes import SKILL_MARK, fill_package_home
 from tests.acceptance.steps.unlock import run_fork
 from tests.acceptance.steps.world import World
 from tests.fakes.fake_llm_provider import Text, ToolCall, write_hermes_home
 
-_SKILL_MARK = "WEEKLY-REPORT-COMPAT-BODY"
 _RESUME = re.compile(r"--resume\s+(\S+)")
 
 
@@ -50,28 +50,10 @@ _CREDENTIAL = "sk-acceptance-home-credential"
 
 
 def _fill_home(world: World, package: Build, session: str, memory: str, skill: str) -> None:
-    stored = package.run(world.home, "config", "set", "model.api_key", _CREDENTIAL, timeout=120)
-    if stored.returncode != 0:
-        raise RuntimeError(f"{package.name} could not store the provider credential: {stored.output[-2000:]}")
-    outcome = _chat(world, package, "-q", session, responses=(
-        ToolCall("memory", {"target": "user", "operations": [{"action": "add", "content": f"User {memory}"}]}),
-        Text(f"Itinerary drafted for: {session}"),
-    ))
-    found = _RESUME.search(outcome.output)
-    if not found:
-        raise RuntimeError(f"{package.name} printed no session id:\n{outcome.output[-2000:]}")
-    folder = world.home.path / "skills" / "productivity" / skill
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "SKILL.md").write_text(
-        f"---\nname: {skill}\ndescription: \"Write the weekly status report.\"\nversion: 1.0.0\n---\n\n"
-        f"# Weekly report\n\n{_SKILL_MARK}: gather the notes, then summarise them.\n", encoding="utf-8")
-    # The user quits the default package before switching: its on-demand runtime would otherwise keep
-    # serving this home for its idle window, and the fork would talk to it instead of opening the home.
-    stopped = package.run(world.home, "gateway", "stop", timeout=120)
-    if stopped.returncode != 0:
-        raise RuntimeError(f"{package.name} could not stop its runtime: {stopped.output[-2000:]}")
-    world.snapshots.update(session=session, session_id=found.group(1), memory=memory, skill=skill,
-                           settings_before=_settings(world.home), **{"earlier answer": f"Itinerary drafted for: {session}"})
+    known = fill_package_home(package, world.home, world.model, session=session, memory=memory, skill=skill,
+                              credential=_CREDENTIAL)
+    world.snapshots.update(session=session, session_id=known.session_id, memory=memory, skill=skill,
+                           settings_before=_settings(world.home), **{"earlier answer": known.earlier_answer})
 
 
 @given("a home created by the latest default Hermes release")
@@ -132,7 +114,7 @@ def skill_listed_and_runs(world: World, skill: str) -> None:
     _chat(world, world.fork, "-q", "write the weekly report",
           responses=(ToolCall("skill_view", {"name": skill}), Text("done")))
     later = json.dumps([r.get("messages") for r in world.model.main_requests()[before:]])
-    assert _SKILL_MARK in later, f"the skill {skill!r} did not load"
+    assert SKILL_MARK in later, f"the skill {skill!r} did not load"
 
 
 @then("the model and provider the user chose are still selected")
