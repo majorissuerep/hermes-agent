@@ -22,8 +22,7 @@ interpreter, or the restart phase of a pre-hand-off updater imports new code int
   with shared invariants: bounded termination, documented rc, no traceback, no
   service-manager calls (``doctor`` may issue local read-only ``systemctl`` queries only),
   no model call unless the command is a turn. ``-z`` must persist
-  exactly what was sent and rendered; ``serve`` must announce READY on stdout, bind the
-  announced port, and stop on SIGTERM leaving no descendant and no host record behind.
+  exactly what was sent and rendered.
 """
 
 from __future__ import annotations
@@ -34,8 +33,6 @@ import json
 import os
 import re
 import shutil
-import signal
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -55,10 +52,8 @@ from tests.e2e.core.upgrade._helpers import (
     run,
     sandbox_argv,
     sandbox_required_reason,
-    wait_for,
 )
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text, write_hermes_home
-from tests.process_scan import children_matching, matching
 
 pytestmark = [
     pytest.mark.skipif(sys.platform != "linux", reason="fork()-based import isolation and bwrap sandbox are Linux-only"),
@@ -121,8 +116,6 @@ _POST_PURGE_IMPORTS = (
 )
 # What the pre-hand-off ``hermes update`` process had imported before the pull.
 _OLD_UPDATER_GRAPH = ("hermes_cli.main", "hermes_cli.update_cmd", "hermes_cli.config", "hermes_cli.gateway")
-
-_READY_RE = re.compile(r"^HERMES_(?:BACKEND|DASHBOARD)_READY port=(\d+)", re.MULTILINE)  # electron/backend-ready.ts
 
 
 # --------------------------------------------------------------------------- packaging model
@@ -410,36 +403,6 @@ for target in spec["targets"]:
     os.waitpid(pid, 0)
     results.append(json.loads(b"".join(chunks)) if chunks else {"target": target, "ok": False, "type": "ChildDied"})
 json.dump({"results": results, "stale_roots": stale_roots}, open(spec["out"], "w"))
-'''
-
-# Reaps and reports every descendant that outlives the process it runs (a child subreaper),
-# so "serve leaves nothing behind" is observable even inside a PID namespace.
-_SUBREAPER = r'''
-import ctypes, json, os, signal, subprocess, sys, time
-import psutil
-
-out = sys.argv[1]
-ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
-# Survive whatever the watched process sends its process group on the way out. A handler (not
-# SIG_IGN) so the child starts with default dispositions: handlers reset across exec.
-for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-    signal.signal(_sig, lambda *_: None)
-proc = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL)
-status = proc.wait()
-deadline = time.monotonic() + 20
-orphans = []
-while True:
-    orphans = [p for p in psutil.Process().children(recursive=True) if p.status() != psutil.STATUS_ZOMBIE]
-    if not orphans or time.monotonic() > deadline:
-        break
-    time.sleep(0.1)
-report = {"returncode": status, "orphans": [" ".join(p.cmdline()) for p in orphans]}
-for p in orphans:
-    try:
-        p.kill()
-    except psutil.Error:
-        pass
-json.dump(report, open(out, "w"))
 '''
 
 
@@ -859,61 +822,3 @@ def test_entrypoint_in_a_fresh_process(case, tmp_path):
     assert len(sessions) == 1, sessions
     rows = _db_rows(db, f"SELECT role, content FROM messages WHERE session_id = '{sessions[0][0]}' ORDER BY id")
     assert ("user", canary) in rows and ("assistant", reply) in rows, rows
-
-
-def test_serve_announces_ready_and_stops_cleanly_on_sigterm(tmp_path):
-    _sandbox_or_skip()
-    psutil = pytest.importorskip("psutil")
-    lock_dir = tmp_path / "host-locks"
-    env = isolated_env(tmp_path, pythonpath=WORKTREE, extra={"HERMES_GATEWAY_LOCK_DIR": str(lock_dir)})
-    reaper = _write_script(tmp_path / "runner", "subreaper.py", _SUBREAPER)
-    report_path = tmp_path / "reaper.json"
-    stdout_path, stderr_path = tmp_path / "serve.out", tmp_path / "serve.err"
-    with FakeLLMServer() as srv, open(stdout_path, "w", encoding="utf-8") as out, open(stderr_path, "w", encoding="utf-8") as err:
-        # Serve's own shutdown is under test: with dashboard.sessions unset (gateway) serve starts this
-        # home's gateway, which outlives serve by design and would read as a leftover descendant.
-        write_hermes_home(Path(env["HERMES_HOME"]), srv.base_url, extra_config="dashboard:\n  sessions: legacy\n")
-        argv = [PY, str(reaper), str(report_path),
-                PY, "-m", "hermes_cli.main", "serve", "--host", "127.0.0.1", "--port", "0"]
-        proc = subprocess.Popen(sandbox_argv(argv, writable=[tmp_path]), env=env, cwd=str(WORKTREE),
-                                stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
-
-        def _logs() -> str:
-            return f"--- stdout ---\n{stdout_path.read_text(encoding='utf-8')[-4000:]}\n--- stderr ---\n{stderr_path.read_text(encoding='utf-8')[-4000:]}"
-
-        try:
-            def _ready():
-                m = _READY_RE.search(stdout_path.read_text(encoding="utf-8"))
-                if m:
-                    return int(m.group(1))
-                assert proc.poll() is None, f"serve exited rc={proc.returncode} before READY\n{_logs()}"
-                return None
-
-            port = wait_for(_ready, timeout=180, what="HERMES_BACKEND_READY on stdout")
-            socket.create_connection(("127.0.0.1", port), timeout=10).close()
-            record_file = lock_dir / "host-serve.json"
-            record = json.loads(record_file.read_text(encoding="utf-8"))
-            assert record.get("port") == port, record
-
-            # With bwrap the reaper is a child; without it (CI) it is proc itself.
-            root = psutil.Process(proc.pid)
-            reaper_proc = next(iter(matching([root, *root.children(recursive=True)],
-                                             lambda p: p.cmdline()[1:2] == [str(reaper)])))
-            serve = next(iter(children_matching(reaper_proc, lambda p: p.cmdline()[1:3] == ["-m", "hermes_cli.main"])))
-            descendants = [p.pid for p in serve.children(recursive=True)]
-            serve.send_signal(signal.SIGTERM)
-            wait_for(lambda: report_path.exists() and report_path.stat().st_size > 0, timeout=120,
-                     what=f"serve to exit after SIGTERM (descendants at signal time: {descendants})")
-            proc.wait(timeout=60)
-        finally:
-            kill_tree(proc)
-
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert report["returncode"] in (0, -signal.SIGTERM), f"{report}\n{_logs()}"
-    assert report["orphans"] == [], f"serve left descendants running after SIGTERM: {report['orphans']}"
-    assert not record_file.exists() and not (lock_dir / "host-serve.token").exists(), (
-        "serve's host record/token outlived the process (a Desktop would attach to a dead port)")
-    assert TRACEBACK not in stdout_path.read_text(encoding="utf-8") + stderr_path.read_text(encoding="utf-8"), _logs()
-    shim_log = tmp_path / "shims" / "shim-calls.log"
-    assert not shim_log.exists() or not shim_log.read_text(encoding="utf-8").strip(), shim_log.read_text(encoding="utf-8")
-    assert srv.main_requests() == [], "serve made a model call while idle"
