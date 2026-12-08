@@ -90,7 +90,8 @@ def provider():
 def updated(tmp_path_factory, provider):
     root = tmp_path_factory.mktemp("pm-hygiene")
     sb, origin = P.install_head(root)
-    P.configure(sb, provider.base_url)
+    # execute_code is not in the lean terminal default: the user enables its toolset.
+    P.configure(sb, provider.base_url, extra="platform_toolsets:\n  cli: [hermes-cli, code_execution]\n")
     logs = _seed_stray_venvs(sb)
     target = P.publish_dependency_release(origin, root, 1)
     up = P.update(sb, env=P.lazy_env(sb))
