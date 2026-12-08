@@ -1,4 +1,4 @@
-"""Auto-decompose billing bounds, proven against a REAL ``hermes gateway run`` embedded dispatcher.
+"""Auto-decompose billing bounds, proven against a REAL ``hermes gateway run --idle-exit`` embedded dispatcher.
 
 The gateway (no messaging platforms -> a kanban/cron-only process) ticks the embedded dispatcher
 every second; each tick auto-decomposes triage cards through the auxiliary model, which is the
@@ -137,7 +137,8 @@ def gateway(b: Board) -> Iterator[subprocess.Popen]:
                 "HERMES_STATE_DB_GUARD_BYPASS": "1"})
     log_path = b.root / "gateway.log"
     with open(log_path, "wb") as log:
-        proc = subprocess.Popen([PY, "-m", "hermes_cli.main", "gateway", "run"], cwd=str(b.root),
+        # This build's local runtime (`gateway run` without --idle-exit is the refused messaging gateway).
+        proc = subprocess.Popen([PY, "-m", "hermes_cli.main", "gateway", "run", "--idle-exit"], cwd=str(b.root),
                                 env=env, stdout=log, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, start_new_session=True)
     try:

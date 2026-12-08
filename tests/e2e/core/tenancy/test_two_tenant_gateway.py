@@ -5,7 +5,7 @@ with profile A's terminal settings", "my secondary profile answered with the lau
 "deleting a profile killed the shared gateway", "a restart re-pinned one profile's env for all"
 (#89315, #101719, #105396, #111151, #102769, #107692).
 
-Harness: a real ``hermes gateway run`` child process with ``gateway.multiplex_profiles: true`` serving
+Harness: a real ``hermes gateway run --idle-exit`` child process with ``gateway.multiplex_profiles: true`` serving
 the launch profile ``default`` plus ``alpha`` and ``beta``. Each profile owns its own loopback provider
 (accepting only its own key), and a distinct value for EVERY per-profile knob: provider key (same env
 var NAME, different value), API-server key, a non-secret .env marker, model id, MEMORY.md, SOUL.md,
@@ -46,6 +46,9 @@ pytest.importorskip("aiohttp")
 pytestmark = pytest.mark.spawns_gateway_lookalike
 
 NAMES = ("default", "alpha", "beta")
+# The host as this build runs it: its local runtime (`gateway run` without --idle-exit is refused); the
+# api_server platform and multiplexing below are its configuration, the idle exit (600 s) outlasts the test.
+GATEWAY_RUN = ("gateway", "run", "--idle-exit")
 
 
 class MultiplexGateway:
@@ -70,7 +73,7 @@ class MultiplexGateway:
     def _spawn(self) -> None:
         log = open(self.log_path, "a", encoding="utf-8")
         self.proc = subprocess.Popen(
-            [sys.executable, "-m", "hermes_cli.main", "gateway", "run"], cwd=str(self.home),
+            [sys.executable, "-m", "hermes_cli.main", *GATEWAY_RUN], cwd=str(self.home),
             env=H.hermetic_env(self.home), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             start_new_session=True,
         )
@@ -200,8 +203,8 @@ def test_multiplexed_gateway_never_crosses_tenants(fleet, request: pytest.Fixtur
     # Phase 3: profile churn next to the live host never restarts or kills it.
     created = H.run_hermes(["profile", "create", "gamma"], home)
     assert created.returncode == 0, created.stderr[-2000:]
-    attach = H.run_hermes(["-p", "gamma", "gateway", "run"], home, timeout=150)
-    assert "[harness] killed" not in attach.stderr, "`-p gamma gateway run` started a second gateway"
+    attach = H.run_hermes(["-p", "gamma", *GATEWAY_RUN], home, timeout=150)
+    assert "[harness] killed" not in attach.stderr, "`-p gamma gateway run --idle-exit` started a second gateway"
     assert gw.proc.pid == host_pid and gw.proc.poll() is None, "profile create/attach replaced the host"  # type: ignore[union-attr]
     deleted = H.run_hermes(["profile", "delete", "gamma", "--yes"], home)
     assert deleted.returncode == 0, deleted.stderr[-2000:]
