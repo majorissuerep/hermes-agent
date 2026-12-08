@@ -32,7 +32,11 @@ class HomeEncryption(enum.Enum):
 
 def vault_home(path: Path | str) -> Path | None:
     """The directory holding the key material that covers *path* (itself or an ancestor)."""
-    candidate = Path(path).expanduser().resolve(strict=False)
+    try:
+        candidate = Path(path).expanduser()
+    except RuntimeError:  # "~name" of no such user: a folder named that way, read as written
+        candidate = Path(path)
+    candidate = candidate.resolve(strict=False)
     for directory in (candidate, *candidate.parents):
         if (directory / META_FILENAME).is_file():
             return directory
