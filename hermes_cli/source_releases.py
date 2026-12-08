@@ -183,3 +183,22 @@ def highest_stable_tag(git_cmd, remote: str, cwd=None) -> tuple[str, str]:
         raise ValueError(f"{remote} has no annotated vX.Y.Z release tag")
     tag = max(releases, key=lambda name: tuple(int(part) for part in name[1:].split(".")))
     return tag, releases[tag]
+
+
+def resolve_source_release(channel: str, git_cmd=None, cwd=None, *, repository=None,
+                           pointer: bool = True) -> tuple[str | None, str | None]:
+    """``(tag, commit)`` of ``channel``'s release, or ``(None, None)`` when there is none.
+
+    A pre-PM updater still running when its checkout is swapped for this tree loads this name
+    (tests/compat/old_updater_surface.json). Only ``stable`` has releases here: the highest annotated
+    tag origin advertises (or the mirror's, without a checkout). ``repository`` and ``pointer`` (the
+    retired R2 channel pointers) are kept for those callers and change nothing.
+    """
+    if channel != "stable":
+        return None, None
+    git, remote = (git_cmd, "origin") if git_cmd is not None else (["git"], REPOSITORY_URL)
+    try:
+        return highest_stable_tag(git, remote, cwd)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        logger.warning("Could not resolve the %s source release: %s", channel, exc)
+        return None, None
