@@ -629,20 +629,39 @@ if not _pm_repair:
             print(f"hermes: {exc}; run `hermes pm repair`", file=sys.stderr)
             raise SystemExit(unbootable_launch_exit_code(_root)) from None
 install_happy_eyeballs_socket_connect()
-from hermes_cli.newer_home_guard import refuse_newer_home  # after activation: it reads YAML
 
-# Before the scratch export writes into the home; a `-p` home is checked once main resolves it.
-refuse_newer_home(sys.argv[1:], before_profile_override=True)
+
+def _opened_for_this_process(home: Path) -> bool:
+    """Whether the Hermes process this one works for already opened *home*: the parent that passed
+    these checks (or ``hermes``' startup gate) on it, or the owner that bound this managed worker's
+    session config. Such a process reads nothing of the home here: a safe-mode worker must not open
+    the profile's settings at all (``agent.safe_worker_policy``)."""
+    from hermes_constants import home_opened
+
+    worker_policy = sys.modules.get("agent.safe_worker_policy")  # bound before this import, or never
+    return home_opened(home) or (worker_policy is not None and worker_policy.worker_config_snapshot() is not None)
 
 
 def prepare_home_io() -> None:
-    """Point temp files at the home's scratch dir; for an encrypted home, write nothing yet (main's
-    startup gate unlocks it, then exports the scratch dir) and keep every database it holds SQLCipher
-    in this process, unlocked or not: none may be created in the clear."""
-    from hermes_constants import get_hermes_home
-    from hermes_security.detect import HomeEncryption, home_encryption  # crypto-free
+    """Refuse a home whose settings come from a newer Hermes before the scratch export writes into it
+    (a ``-p`` home is checked once main resolves it), then point temp files at its scratch dir. For an
+    encrypted home, write nothing yet (main's startup gate unlocks it, then exports the scratch dir)
+    and keep every database it holds SQLCipher in this process, unlocked or not: none may be created
+    in the clear. Stat calls only on a home the process this one works for already opened."""
+    from hermes_constants import get_hermes_home, mark_home_opened
+    from hermes_security.detect import HomeEncryption, home_encryption, vault_home  # crypto-free
 
-    if home_encryption(get_hermes_home()) is HomeEncryption.PLAIN:
+    home = get_hermes_home()
+    if _opened_for_this_process(home):
+        vouched, plain = False, vault_home(home) is None
+    else:
+        from hermes_cli.newer_home_guard import refuse_newer_home
+
+        vouched = refuse_newer_home(sys.argv[1:], before_profile_override=True)
+        plain = home_encryption(home) is HomeEncryption.PLAIN
+    if plain:
+        if vouched:
+            mark_home_opened(home)
         export_scratch_tmp_env()
         return
     from hermes_security.sqlite import guard_stdlib_connect

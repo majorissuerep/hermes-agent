@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from hermes_constants import get_hermes_home
-from hermes_security import sqlite as encrypted
 from storage_errors import is_sqlite_lock_error
 
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
@@ -146,6 +145,8 @@ def is_sqlite_wal_reset_vulnerable(version_info: Optional[tuple] = None) -> bool
 def _wal_reset_vulnerable(conn: sqlite3.Connection) -> bool:
     """:func:`is_sqlite_wal_reset_vulnerable` for the library behind *conn*: an encrypted home's
     SQLCipher connection links its own SQLite, whatever version the stdlib module has."""
+    from hermes_security import sqlite as encrypted  # a run-time service: neutral modules import none at load
+
     if encrypted.is_encrypted_connection(conn):
         return _is_sqlite_wal_reset_vulnerable(encrypted.library_version_info(conn))
     return is_sqlite_wal_reset_vulnerable()
@@ -843,6 +844,8 @@ def open_db(
     path.parent.mkdir(parents=True, exist_ok=True)
     # Resolved at call time: fd-leak tests patch ``sqlite3.connect`` through the caller's module. An
     # encrypted home's databases are SQLCipher, opened with their key.
+    from hermes_security import sqlite as encrypted
+
     connect = encrypted.connect if encrypted.is_encrypted_database(path) else sqlite3.connect
     conn = connect(path, timeout=busy_timeout_ms / 1000, check_same_thread=check_same_thread)
     try:

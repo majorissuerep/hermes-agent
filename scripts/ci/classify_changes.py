@@ -428,6 +428,11 @@ _UPDATE_DEPENDENCIES = (
     original_path("sqlite_support.py"),  # the guard opens the restored state.db read-only to check its tables
     "hermes_cli/config_backend.py",  # update_channel writes the channel key through the seam
     "hermes_cli/env_loader.py",  # update_proxy_env keeps proxy keys a .env load wrote
+    # update_cmd_force_stop reads the killed gateway's processes.json, sealed in an encrypted home.
+    "hermes_security/__init__.py",
+    "hermes_security/errors.py",
+    "hermes_security/io.py",
+    "hermes_security/detect.py",  # io's sealed-file test
     "agent/proxy_bypass.py",  # update_proxy_env reads NO_PROXY entries with it
     "hermes_cli/relay_plugin_migrate.py",
     "hermes_cli/macos_tcc_anchor.py",

@@ -267,6 +267,21 @@ def get_process_hermes_home() -> Path:
     return _expand_hermes_home(val) if val else _get_platform_default_hermes_home()
 
 
+# The home a Hermes process opened (startup checks passed, unlocked if encrypted), inherited by its
+# children: a child on the same home has nothing left to check (``hermes_bootstrap.prepare_home_io``).
+HOME_OPENED_ENV = "HERMES_HOME_OPENED"
+
+
+def mark_home_opened(home: Path) -> None:
+    """Record for this process's children that *home* is open (see :data:`HOME_OPENED_ENV`)."""
+    os.environ[HOME_OPENED_ENV] = str(Path(home).resolve())
+
+
+def home_opened(home: Path) -> bool:
+    """Whether the Hermes process this one runs under already opened *home*."""
+    return os.environ.get(HOME_OPENED_ENV) == str(Path(home).resolve())
+
+
 # Host-pinned identity of the profile this process serves as its own (None: follow HERMES_HOME).
 _PINNED_PROCESS_HERMES_HOME: str | None = None
 

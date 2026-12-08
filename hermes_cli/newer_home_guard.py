@@ -12,6 +12,7 @@ every upgrade step over the user's settings; this build refuses and names what i
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 from typing import NoReturn
@@ -23,18 +24,33 @@ EXIT_UNKNOWN_SETTINGS = 4
 
 
 _NO_STAMP = object()
+_SEALED = object()
+# The stamp as every Hermes release writes it: a top-level ``_config_version: <whole number>`` line.
+_WRITTEN_STAMP = re.compile(r"^_config_version:[ \t]+(0|[1-9][0-9]*)[ \t]*(?:#.*)?$", re.MULTILINE)
 
 
 def _stamp(config: Path) -> object:
     """The ``_config_version`` a config file carries (any YAML value), read without loading the full
-    config stack; ``_NO_STAMP`` when the file is absent, sealed, unreadable or carries none."""
+    config stack; ``_SEALED`` while the file is sealed, ``_NO_STAMP`` when it is absent, unreadable or
+    carries none.
+
+    Read before dependency activation too (``hermes_bootstrap`` runs it for ``hermes pm`` with no
+    dependency environment), so the stamp a release wrote is parsed with the standard library and only
+    another spelling of it needs the YAML parser."""
     from hermes_security.errors import VaultError
     from hermes_security.io import read_text
 
     try:
         text = read_text(config, encoding="utf-8-sig")
-    except (FileNotFoundError, UnicodeDecodeError, VaultError):
-        return _NO_STAMP  # sealed: checked again once the startup gate has unlocked it (or refused it)
+    except (FileNotFoundError, UnicodeDecodeError):
+        return _NO_STAMP
+    except VaultError:
+        return _SEALED  # checked again once the startup gate has unlocked it (or refused it)
+    if "_config_version" not in text:
+        return _NO_STAMP
+    written = _WRITTEN_STAMP.findall(text)
+    if len(written) == 1 and text.count("_config_version") == 1:
+        return int(written[0])
     from ruamel.yaml import YAML
     from ruamel.yaml.error import YAMLError
 
@@ -60,25 +76,28 @@ def _refuse_unknown(found: object) -> NoReturn:
     raise SystemExit(EXIT_UNKNOWN_SETTINGS)
 
 
-def refuse_newer_home(argv: list[str], *, before_profile_override: bool = False) -> None:
+def refuse_newer_home(argv: list[str], *, before_profile_override: bool = False) -> bool:
     """Exit before anything touches the home when its settings come from a newer Hermes. Called
     *before_profile_override* (the bootstrap), a ``-p``/``--profile`` launch is left to the later call
-    that knows which home it is."""
+    that knows which home it is. True when this call vouched for the home's settings; False when it
+    left them to a later call (a command that reads nothing from the home, a home the profile override
+    has yet to resolve, or settings still sealed)."""
     if any(arg in _ALLOWED for arg in argv[:2]):
-        return
+        return False
     if before_profile_override and any(a in ("-p", "--profile") or a.startswith("--profile=") for a in argv):
-        return
-    from hermes_cli.config_defaults import DEFAULT_CONFIG
+        return False
     from hermes_constants import display_hermes_home, get_hermes_home
 
-    known = DEFAULT_CONFIG.get("_config_version", 0)
     found = _stamp(get_hermes_home() / "config.yaml")
-    if found is _NO_STAMP:
-        return
+    if found is _NO_STAMP or found is _SEALED:
+        return found is _NO_STAMP
     if not isinstance(found, int) or isinstance(found, bool) or found < 1:
         _refuse_unknown(found)
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    known = DEFAULT_CONFIG.get("_config_version", 0)
     if found <= known:
-        return
+        return True
     from hermes_cli.version_info import get_version_info
 
     print(
