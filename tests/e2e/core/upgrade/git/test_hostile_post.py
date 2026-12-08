@@ -10,7 +10,7 @@ release and breaks something that runs AFTER the checkout moved, for real:
     the web UI stale and the updater must build it. A config migration is owed too
     (``_config_version`` lowered by one): one failed step must not skip later independent ones.
 (b) a gateway that refuses to restart: a credential-free, platform-less (cron-only) ``hermes
-    gateway run`` lives in the same PID namespace as the updater (``handoff._nshost``). The release
+    gateway run --idle-exit`` (the terminal's own local runtime) lives in the same PID namespace as the updater (``handoff._nshost``). The release
     makes ``hermes_cli.gateway.run_gateway`` exit 1 before booting while
     ``$HOME/.e2e-break-gateway-boot`` exists. The updater drains the OLD gateway (pre-update code,
     no fault) and its relaunch boots the NEW code, which refuses to start: the restart fails for real,
@@ -401,7 +401,7 @@ def test_gateway_that_cannot_reboot_is_an_owed_restart_not_a_failed_update(w):
     _clear_toggles(w)
     with _namespace(w) as host:
         try:
-            gw = host.spawn([w.sb.hermes, "gateway", "run"], log=w.sb.root / "gateway-b.log")  # sandbox-writable
+            gw = host.spawn([w.sb.hermes, *I.GATEWAY_RUN], log=w.sb.root / "gateway-b.log")  # sandbox-writable
             before_sha = w.head()
             try:
                 ident = H.wait_for(lambda: _serving(w, before_sha), timeout=240, interval=1.0,
@@ -432,7 +432,7 @@ def test_gateway_that_cannot_reboot_is_an_owed_restart_not_a_failed_update(w):
                 f"a later command does not warn that a gateway restart is still owed:\n{diag}"
 
             # The fault clears; the next plain update retries the owed restart. The gateway was a
-            # manual `gateway run` with no supervisor, but the pre-swap pause recorded its argv, so the
+            # manual `gateway run --idle-exit` with no supervisor, but the pre-swap pause recorded its argv, so the
             # retry relaunches it on HEAD. The obligation may discharge only because a gateway now
             # serves HEAD, never while none does.
             _toggle(w, BREAK_GATEWAY, False)

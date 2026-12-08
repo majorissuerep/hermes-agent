@@ -381,8 +381,9 @@ def cell(column: str, root: Path, provider_url: str, *, extra: dict | None = Non
 
 
 def start_gateway(inst: Install, *args: str) -> dict:
-    """``hermes gateway run`` as a user starts it by hand; returns its ``identify`` answer."""
-    inst.spawn("gateway", "gateway", "run", *args)
+    """``hermes gateway run --idle-exit`` (this build's local runtime) as a user starts it by hand;
+    returns its ``identify`` answer."""
+    inst.spawn("gateway", *I.GATEWAY_RUN, *args)
     try:
         wait_for(lambda: health(inst.port), timeout=240, what="the gateway API server /health")
         ident = wait_for(lambda: identify(inst.hermes_home), timeout=60, what="control-socket identify")

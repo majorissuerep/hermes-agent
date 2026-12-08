@@ -162,14 +162,14 @@ def arm_pending_tail(sb: I.Sandbox) -> None:
 
 
 class Gateway:
-    """``hermes gateway run`` in the sandbox (the user's foreground/systemd ``ExecStart``)."""
+    """``hermes gateway run --idle-exit`` in the sandbox (the terminal's own local runtime)."""
 
     def __init__(self, sb: I.Sandbox, env: dict[str, str], log: Path, argv0: list[str] | None = None):
         self.sb, self.log = sb, log
         (sb.hermes_home / "gateway_state.json").unlink(missing_ok=True)
         self._out = log.open("w")
         self.proc = subprocess.Popen(
-            H.sandbox_argv([*(argv0 or []), sb.hermes, "gateway", "run"], writable=[sb.root]),
+            H.sandbox_argv([*(argv0 or []), sb.hermes, *I.GATEWAY_RUN], writable=[sb.root]),
             env=env, cwd=str(sb.root), stdin=subprocess.DEVNULL, stdout=self._out, stderr=subprocess.STDOUT,
             text=True, start_new_session=True)
 

@@ -46,6 +46,10 @@ SERVED_URLS = (OFFICIAL_HTTPS, OFFICIAL_SSH, FORGE_HTTPS, FORGE_SSH, UPSTREAM_HT
 NETWORK_DENIED = "file:///nonexistent/hermes-e2e-git-network-denied/"
 _REMOTE_PREFIXES = ("https://", "ssh://", "git://", "git@")
 TRACEBACK = "Traceback (most recent call last)"
+# A gateway a user runs beside the updater, as this build has it: the terminal's own local runtime.
+# `hermes gateway run` without `--idle-exit` is the messaging gateway, refused here; the idle exit
+# (gateway.unmanaged_idle_exit_seconds, 600 s) outlasts any cell.
+GATEWAY_RUN = ("gateway", "run", "--idle-exit")
 FAKE_KEY = "sk-fake-e2e-install-update"
 
 
