@@ -111,8 +111,8 @@ def test_model_discovery_probes_the_configured_anthropic_endpoint(rig, via: str)
         relay.stop()
 
 
-def _oauth_rig(rig, script) -> Rig:
-    r = rig(script)
+def _oauth_rig(rig, script, **kw) -> Rig:
+    r = rig(script, **kw)
     (r.hermes_home / ".env").write_text(f"ANTHROPIC_TOKEN={OAUTH_TOKEN}\n", encoding="utf-8")
     return r
 
@@ -154,9 +154,11 @@ def test_oauth_wire_names_map_back_to_real_tools(rig) -> None:
 
 def test_oauth_deferred_alias_resolves_through_tool_describe(rig) -> None:
     """The deferred catalog advertises ``chat_history_lookup`` (the OAuth alias of
-    ``session_search``); asking ``tool_describe`` for that exact name must return its schema."""
+    ``session_search``); asking ``tool_describe`` for that exact name must return its schema.
+    ``session_search`` is not in the lean terminal default: the session enables it, deferred by default."""
     r = _oauth_rig(rig, [Reply([ToolUse("mcp__tool_describe", {"names": ["chat_history_lookup"]})]),
-                         Reply([Text("DESCRIBED")])])
+                         Reply([Text("DESCRIBED")])],
+                   config={"platform_toolsets": {"cli": ["hermes-cli", "session_search"]}})
     proc = r.run("-z", "Look up how to recall past chats.")
     assert proc.returncode == 0 and "DESCRIBED" in proc.stdout, proc.stderr[-2000:]
     mains = r.srv.main_requests()
