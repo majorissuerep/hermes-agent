@@ -8,12 +8,9 @@ died on ``FileNotFoundError: <install>/environments/<env>/workspace/pm/uv.lock``
 ``pm/uv.lock`` (the copy dropped every file named ``uv.lock``), so ANY ``hermes pm`` command run
 by the selected generation's own ``hermes`` (the one on PATH for every child a Hermes process
 spawns, and the one a unit pointing at the managed environment runs) died before it started.
-After a dependency-changing ``hermes update``:
-
-* ``hermes gateway install --force`` (service manager is a failing shim: the unit write is what
-  is exercised) leaves the install bootable: ``hermes pm status`` / ``pm doctor`` run and
-  ``hermes gateway run`` reaches running;
-* ``hermes pm status`` / ``pm doctor`` also run from the managed environment's ``hermes``.
+After a dependency-changing ``hermes update``, ``hermes pm status`` / ``pm doctor`` run from the
+managed environment's ``hermes``. (``hermes gateway install`` installs the messaging gateway's
+service, which this terminal build refuses.)
 """
 
 from __future__ import annotations
@@ -62,19 +59,6 @@ def updated(tmp_path_factory, provider):
     P.ok(P.update(sb, env=P.lazy_env(sb)), "hermes update failed")
     assert P.selected_generation(sb) != installed, "harness: the update did not select a new generation"
     return sb
-
-
-def test_gateway_install_force_leaves_the_install_bootable(updated):
-    sb = updated
-    cp = P.run_env(sb, [sb.hermes, "gateway", "install", "--force"], P.lazy_env(sb), timeout=600)
-    assert I.TRACEBACK not in cp.stdout + cp.stderr, I.describe(cp)
-    bad = _pm_failures(sb, sb.hermes)
-    assert not bad, "hermes pm commands fail after `gateway install --force`:\n" + "\n".join(bad)
-    gw = P.Gateway(sb, P.lazy_env(sb), sb.root / "after-install-force.log")
-    try:
-        gw.wait_running()
-    finally:
-        gw.stop()
 
 
 def test_pm_commands_run_from_the_managed_environment(updated):
