@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -64,6 +65,52 @@ def test_tampered_v2_key_material_is_refused(old_fork_home):
     (old_fork_home / ".hermes-vault").write_text(json.dumps(meta), encoding="utf-8")
     with pytest.raises(VaultIntegrityError):
         vault.unlock(old_fork_home, vector["passphrase"])
+
+
+def test_the_first_unlock_upgrades_v1_key_material_to_authenticated_v2(old_fork_home, old_fork_manifest):
+    passphrase = old_fork_manifest["passphrase"]
+    meta_path = old_fork_home / ".hermes-vault"
+    v1 = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert v1["version"] == 1
+    meta_path.write_text(json.dumps(dict(v1, settings_lineage="upstream")), encoding="utf-8")  # unauthenticated
+
+    vault.unlock(old_fork_home, passphrase)
+    v2 = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert v2["version"] == 2 and v2["passphrase"]["sealed"] and v2["authentication"]
+    assert "settings_lineage" not in v2, "an unauthenticated marker was vouched for"
+    assert v2["salt"] != v1["salt"] and not any(name.startswith("kdf") for name in v2)
+    assert [p.name for p in old_fork_home.glob(".hermes-vault*")] == [".hermes-vault"]
+
+    vault.forget_all()
+    with pytest.raises(WrongPassphraseError):
+        vault.unlock(old_fork_home, "wrong horse")
+    vault.unlock(old_fork_home, passphrase)  # the same passphrase opens the same data
+    assert io.read_text(old_fork_home / "memories" / "MEMORY.md") == old_fork_manifest["memory"]
+    assert json.loads(meta_path.read_text(encoding="utf-8")) == v2  # upgraded once
+    vault.forget_all()
+    meta_path.write_text(json.dumps(dict(v2, settings_lineage="forged")), encoding="utf-8")
+    with pytest.raises(VaultIntegrityError):
+        vault.unlock(old_fork_home, passphrase)
+
+
+def test_an_interrupted_upgrade_leaves_v1_key_material_that_still_opens(old_fork_home, old_fork_manifest,
+                                                                        monkeypatch):
+    before = (old_fork_home / ".hermes-vault").read_bytes()
+    real = os.replace
+
+    def interrupted(source, target, *args, **kwargs):
+        if Path(target).name == ".hermes-vault":
+            raise KeyboardInterrupt
+        return real(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        vault.unlock(old_fork_home, old_fork_manifest["passphrase"])
+    monkeypatch.undo()
+    assert [p.name for p in old_fork_home.glob(".hermes-vault*")] == [".hermes-vault"]
+    assert (old_fork_home / ".hermes-vault").read_bytes() == before
+    vault.unlock(old_fork_home, old_fork_manifest["passphrase"])
+    assert io.read_text(old_fork_home / "memories" / "MEMORY.md") == old_fork_manifest["memory"]
 
 
 def test_a_sealed_file_moved_to_another_path_fails_authentication(old_fork_home, old_fork_manifest):

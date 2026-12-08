@@ -184,11 +184,21 @@ def _publish(home: Path, key: bytes) -> Vault:
 
 
 def unlock(home: Path | str, passphrase: str | bytes) -> Vault:
-    """Open the encrypted home rooted at *home* with *passphrase* (raises ``WrongPassphraseError``)."""
-    from hermes_security.passphrase import unlock_master_key
+    """Open the encrypted home rooted at *home* with *passphrase* (raises ``WrongPassphraseError``).
+
+    v1 key material (fork builds before the passphrase slot) is rewritten as v2 on its first unlock,
+    atomically: an interruption leaves the v1 file, which opens as before."""
+    from hermes_security.passphrase import unlock_master_key, upgraded_to_v2
 
     home = Path(home).expanduser().resolve()
-    return _publish(home, unlock_master_key(load_meta(home), passphrase))
+    meta = load_meta(home)
+    key = unlock_master_key(meta, passphrase)
+    if meta["version"] == 1:
+        try:
+            write_meta(home, upgraded_to_v2(meta, key, passphrase))
+        except OSError as exc:
+            raise VaultIntegrityError(f"its key material could not be upgraded ({exc.strerror or exc})") from exc
+    return _publish(home, key)
 
 
 def adopt_key(home: Path | str, key: bytes) -> Vault:

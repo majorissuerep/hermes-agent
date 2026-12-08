@@ -4,6 +4,8 @@ Two metadata versions exist on disk. v1: the master key IS scrypt(passphrase, sa
 AES-GCM verifier. v2: a passphrase slot wraps a master key (so the passphrase can change without
 re-encrypting data) and an HMAC under the master key authenticates the whole metadata. Both open
 to the same kind of 32-byte master key; encrypted files do not depend on the metadata version.
+v1 metadata is rewritten as v2 the first time its passphrase opens it (:func:`upgraded_to_v2`), so
+everything recorded in it from then on is authenticated.
 """
 
 from __future__ import annotations
@@ -143,3 +145,30 @@ def unlock_master_key(meta: dict, passphrase: str | bytes) -> bytes:
     except WrongPassphraseError as exc:
         raise WrongPassphraseError("The passphrase does not open this home") from exc
     return key
+
+
+# v1 fields that v2 replaces, and a v1 settings marker nothing ever authenticated (see upgraded_to_v2).
+_V1_ONLY = frozenset({"version", "salt", "verifier", "kdf", "kdf_n", "kdf_r", "kdf_p", "settings_lineage"})
+
+
+def upgraded_to_v2(meta: dict, key: bytes, passphrase: str | bytes) -> dict:
+    """The v1 key material *meta* rewritten as v2 for the same *passphrase* and master *key*: what fork
+    build 395a0c5af1 wrote when a v1 passphrase changed (a fresh verifier salt, so the v1 KDF salt is
+    gone, and a passphrase slot wrapping the unchanged master key), so every encrypted file still opens.
+
+    v1 carries no authentication, so a ``settings_lineage`` found in it cannot be told from a forged one
+    and is not carried over: the next finished settings upgrade records it again, authenticated."""
+    import secrets
+
+    from hermes_security import vault
+
+    if meta.get("version") != 1:
+        raise ValueError("only v1 key material is upgraded")
+    salt = secrets.token_bytes(vault.SALT_BYTES)
+    upgraded = {name: value for name, value in meta.items() if name not in _V1_ONLY}
+    upgraded.update(version=METADATA_V2, salt=vault.b64e(salt), verifier=vault.b64e(vault.make_verifier(key, salt)))
+    upgraded["passphrase"] = wrap_master_key(upgraded, key, passphrase)
+    upgraded = authenticate_metadata(upgraded, key)
+    if not hmac.compare_digest(unlock_master_key(upgraded, passphrase), key):
+        raise VaultIntegrityError("The upgraded key material does not open to the same key")
+    return upgraded
