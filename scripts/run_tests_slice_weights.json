@@ -133,7 +133,6 @@
  "tests/gateway/test_handoff_completion_parent_context.py": 32,
  "tests/gateway/test_handoff_local_receipt.py": 16,
  "tests/gateway/test_hold_stream_delivery.py": 16,
- "tests/gateway/test_hosted_room_auth_daemon.py": 8,
  "tests/gateway/test_hosted_stop_executor_recovery.py": 16,
  "tests/gateway/test_idle_reset_drops_held_burst.py": 16,
  "tests/gateway/test_internal_event_pin_wiring.py": 8,

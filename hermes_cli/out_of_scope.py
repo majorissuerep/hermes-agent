@@ -56,10 +56,12 @@ def _refuse(args: argparse.Namespace) -> NoReturn:
 
 
 def gateway_or_refuse(run_local_runtime: Callable[[argparse.Namespace], None]) -> Callable[[argparse.Namespace], None]:
-    """``hermes gateway``'s handler: only ``gateway run --idle-exit`` runs, the private, on-demand
-    session runtime the terminal starts for itself (no network listener, no messaging adapters)."""
+    """``hermes gateway``'s handler: ``gateway run --idle-exit`` runs the private, on-demand session runtime
+    the terminal starts for itself (no network listener, no messaging adapters), and ``gateway stop`` stops it
+    (the default package cannot use this build's runtime, so a user switching back stops it first)."""
     def handle(args: argparse.Namespace) -> None:
-        if getattr(args, "gateway_command", None) == "run" and getattr(args, "idle_exit", False):
+        verb = getattr(args, "gateway_command", None)
+        if (verb == "run" and getattr(args, "idle_exit", False)) or verb == "stop":
             run_local_runtime(args)
             return
         refuse("gateway")

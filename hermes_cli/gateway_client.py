@@ -395,7 +395,7 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
         url, protocols = gateway_ws_target(endpoint, ticket)
     elif remote:
         parsed = urlsplit(remote)
-        if parsed.scheme not in {"ws", "wss"} or not parsed.hostname:
+        if _unix_target(remote) is None and (parsed.scheme not in {"ws", "wss"} or not parsed.hostname):
             raise GatewayClientError("Invalid explicit gateway WebSocket URL; no local fallback")
         url = remote
     else:

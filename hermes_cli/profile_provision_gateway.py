@@ -65,11 +65,13 @@ def _where(remote: str) -> str:
         return "the running gateway"
     try:
         parts = urlsplit(remote)
+        if parts.scheme == "ws+unix":  # this build's private runtime socket (gateway_client.gateway_ws_target)
+            return "the local runtime"
         ok = parts.scheme in ("ws", "wss") and bool(parts.hostname) and (parts.port is None or parts.port > 0)
     except ValueError:  # an out-of-range port or a malformed authority; its message quotes the authority
         ok = False
     if not ok:
-        raise GatewayCreateError("HERMES_TUI_GATEWAY_URL is not a ws:// or wss:// URL with a host; nothing was created")
+        raise GatewayCreateError("HERMES_TUI_GATEWAY_URL is not a ws:// or wss:// URL with a host (or this build's ws+unix:// socket); nothing was created")
     from gateway.platforms.base_log_safety import safe_proxy_url_for_log  # a URL only: it loads gateway.platforms
     named = safe_proxy_url_for_log(remote)
     return f"the gateway at {named}" if named.startswith(("ws://", "wss://")) else "the HERMES_TUI_GATEWAY_URL gateway"
