@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from hermes_security.io import read_text, sealed_bytes
 from utils import atomic_write_text
 from approval.threat_patterns import first_threat_message as _first_threat_message
 
@@ -696,7 +697,7 @@ class MemoryStore:
             # STRICT on purpose: errors="replace" would hand read-modify-write callers a lossy view that a
             # subsequent save persists over the real bytes — the wipe class documented above. Undecodable
             # bytes must surface as read_ok=False.
-            return path.read_text(encoding="utf-8-sig"), True
+            return read_text(path, encoding="utf-8-sig"), True  # decrypted in an encrypted home
         except (OSError, UnicodeDecodeError):
             return "", False
 
@@ -740,8 +741,8 @@ class MemoryStore:
         while True:
             bak_path = path.with_suffix(stem + (f".{n}" if n else ""))
             try:
-                with open(bak_path, "x", encoding="utf-8") as fh:
-                    fh.write(raw)
+                with open(bak_path, "xb") as fh:  # sealed in an encrypted home, like the file it copies
+                    fh.write(sealed_bytes(bak_path, raw.encode("utf-8")))
                 return str(bak_path)
             except FileExistsError:
                 n += 1

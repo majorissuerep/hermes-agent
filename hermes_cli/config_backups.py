@@ -49,6 +49,7 @@ def backup_config(config_path: Path, reason: str, *, keep: int = DEFAULT_KEEP) -
     Skipped entirely for a config backend without file tooling (no local copies, D2).
     """
     from hermes_cli.config_backend import supports_file_tooling
+    from hermes_security.io import read_bytes, sealer
     if not supports_file_tooling():
         return None
     try:
@@ -67,12 +68,19 @@ def backup_config(config_path: Path, reason: str, *, keep: int = DEFAULT_KEEP) -
         existing = list_config_backups(config_path, reason)
         # Not filecmp.cmp: its process-wide cache keys on (size, mtime), so an equal-size edit
         # within one mtime tick of an earlier comparison is reported identical and never backed up.
-        if existing and config_path.read_bytes() == existing[0].read_bytes():  # config-reader: ok — file tooling, gated above
+        # Compared as plaintext: an encrypted home's copies are sealed for their own paths.
+        current = read_bytes(config_path)  # config-reader: ok — file tooling, gated above
+        if existing and current == read_bytes(existing[0]):
             return None
         dest = root / f"{config_path.name}.{reason}.{time.strftime('%Y%m%d-%H%M%S')}"
         if dest.is_symlink() or dest.exists():  # never write through a planted link
             return None
-        shutil.copy2(config_path, dest)  # config-reader: ok — file tooling, gated above
+        seal = sealer(dest)
+        if seal is None:
+            shutil.copy2(config_path, dest)  # config-reader: ok — file tooling, gated above
+        else:
+            with open(dest, "xb") as copy:
+                copy.write(seal(current))
         # copy2 carries the source mode over, so a config.yaml left 0644 by an editor would yield a
         # world-readable copy of the user's credentials. Apply the same owner-only policy as config.yaml.
         from hermes_cli.config import _secure_file
@@ -99,8 +107,9 @@ def load_newest_good_backup(config_path: Path) -> Optional[dict]:
     if not newest:
         return None
     try:
+        from hermes_security.io import open_text
         from utils import fast_safe_load
-        with newest[0].open(encoding="utf-8") as f:
+        with open_text(newest[0], encoding="utf-8") as f:
             data = fast_safe_load(f)
     except Exception as exc:
         logger.warning("Last-known-good backup %s is unreadable: %s", newest[0], exc)

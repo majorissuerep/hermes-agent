@@ -185,25 +185,49 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
     remaining(deadline)
     logs = home / "logs"
     logs.mkdir(parents=True, exist_ok=True)
-    if sys.platform == "darwin":  # LAN access must outlive the app that asked for the gateway
+    from hermes_security.detect import vault_home
+    encrypted = vault_home(home) is not None
+    # launchd cannot carry the key pipe an encrypted home's daemon unlocks with.
+    if sys.platform == "darwin" and not encrypted:  # LAN access must outlive the app that asked for the gateway
         if job := start_gateway_job(command, env=env, cwd=root, log_path=logs / "gateway-stdio.log",
                                     deadline=deadline):
             return job
+    return _spawn_daemon(command, root, env, logs, deadline, encrypted=encrypted, home=home)
+
+
+def _spawn_daemon(command: list[str], root: Path, env: dict, logs: Path, deadline: float, *,
+                  encrypted: bool, home: Path) -> subprocess.Popen:
+    """Start the daemon process. An encrypted home's daemon gets the unlocked key through a one-shot
+    pipe (``hermes_security.handoff``) and no stdio log: raw early output would land in the clear."""
     try:
-        output = (logs / "gateway-stdio.log").open("ab", buffering=0)
+        output = subprocess.DEVNULL if encrypted else (logs / "gateway-stdio.log").open("ab", buffering=0)
     except OSError as exc:
         raise RuntimeStartError("stdio_log_unavailable", detail=os_refusal(exc)) from exc
-    with output:
+    from hermes_security.errors import VaultLockedError
+    from hermes_security.handoff import prepare_child_key
+    try:
+        handoff = prepare_child_key(home) if encrypted else None
+    except VaultLockedError:
+        raise RuntimeStartError("encrypted_home_locked", detail=(
+            "this home is encrypted and this process holds no key for it; quit and start `hermes` again "
+            "from a terminal to unlock it")) from None
+    pass_fds = () if handoff is None else (handoff[0],)
+    env.update(handoff[1] if handoff else {})
+    try:
         remaining(deadline)  # a spent deadline is the caller's "deadline", not a refusal
-        try:
-            child = subprocess.Popen(command, cwd=root, env=env, close_fds=True,
-                                     stdin=subprocess.DEVNULL, stdout=output, stderr=output,
-                                     # detached-spawn: ok — a gateway daemon launch must outlive its launcher
-                                     **windows_detach_popen_kwargs())
-        except OSError as exc:
-            # Only CreateProcess's own refusal is the job's verdict.
-            reason = "windows_breakaway_unavailable" if sys.platform == "win32" else "spawn_failed"
-            raise RuntimeStartError(reason, detail=os_refusal(exc)) from exc
+        child = subprocess.Popen(command, cwd=root, env=env, close_fds=True, pass_fds=pass_fds,
+                                 stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                                 # detached-spawn: ok — a gateway daemon launch must outlive its launcher
+                                 **windows_detach_popen_kwargs())
+    except OSError as exc:
+        # Only CreateProcess's own refusal is the job's verdict.
+        reason = "windows_breakaway_unavailable" if sys.platform == "win32" else "spawn_failed"
+        raise RuntimeStartError(reason, detail=os_refusal(exc)) from exc
+    finally:
+        for fd in pass_fds:
+            os.close(fd)
+        if output is not subprocess.DEVNULL:
+            output.close()
     # The caller only polls the daemon while it starts. A dashboard or attached client can outlive
     # an idle-exit daemon, which would then stay a zombie of that client.
     reap_in_background(child)

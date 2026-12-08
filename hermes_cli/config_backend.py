@@ -225,8 +225,9 @@ class FileBackend:
 
     @staticmethod
     def read_path(path: Path) -> Any:
+        from hermes_security.io import open_text
         from utils import fast_safe_load
-        with open(path, encoding="utf-8-sig") as f:
+        with open_text(path, encoding="utf-8-sig") as f:
             return fast_safe_load(f)
 
     @staticmethod

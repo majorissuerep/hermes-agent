@@ -8,6 +8,7 @@ spill, VACUUM's scratch database) are kept in memory, never in plaintext temp fi
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from hermes_security.errors import VaultError
 _PURPOSE = "sqlcipher"
 _MEMORY_TEMPORARIES = "SELECT temp_store = 2 AND NOT sqlite_compileoption_used('TEMP_STORE=0') FROM pragma_temp_store"
 _DRIVER: Any = None
+_CONNECTION: Any = None
 
 
 class SQLCipherUnavailableError(VaultError):
@@ -36,9 +38,28 @@ def _rebase_exceptions(driver: Any) -> None:
             ours.__bases__ = (std,)
 
 
+def _connection_class(sqlcipher: Any) -> Any:
+    """sqlcipher3's ``Connection`` that also accepts ``sqlite3.Row`` as its row factory.
+
+    The state layer sets ``conn.row_factory = sqlite3.Row`` everywhere; the stdlib Row only
+    accepts stdlib cursors, so it is swapped for sqlcipher3's own (same mapping interface)."""
+    base = sqlcipher.Connection
+
+    class EncryptedConnection(base):
+        @property
+        def row_factory(self):
+            return base.row_factory.__get__(self)
+
+        @row_factory.setter
+        def row_factory(self, value):
+            base.row_factory.__set__(self, sqlcipher.Row if value is sqlite3.Row else value)
+
+    return EncryptedConnection
+
+
 def driver() -> Any:
     """The sqlcipher3 DB-API module, proven to be a real SQLCipher build."""
-    global _DRIVER
+    global _DRIVER, _CONNECTION
     if _DRIVER is not None:
         return _DRIVER
     try:
@@ -53,6 +74,7 @@ def driver() -> Any:
     finally:
         probe.close()
     _rebase_exceptions(sqlcipher)
+    _CONNECTION = _connection_class(sqlcipher)
     _DRIVER = sqlcipher
     return sqlcipher
 
@@ -78,8 +100,9 @@ def is_encrypted_database(db_path: Path | str) -> bool:
     return vault_home(database_path(db_path).parent) is not None
 
 
-def connect(db_path: Path | str, **kwargs: Any):
-    """Open (creating if needed) the SQLCipher database at *db_path* with its home's key."""
+def connect(db_path: Path | str, *args: Any, **kwargs: Any):
+    """Open (creating if needed) the SQLCipher database at *db_path* with its home's key; the other
+    arguments are ``sqlite3.connect``'s."""
     from hermes_security.vault import require_unlocked
 
     target = database_path(db_path)
@@ -88,8 +111,8 @@ def connect(db_path: Path | str, **kwargs: Any):
     sqlcipher = driver()
     factory = kwargs.get("factory")
     if factory is None or not issubclass(factory, sqlcipher.Connection):
-        kwargs["factory"] = sqlcipher.Connection
-    conn = sqlcipher.connect(str(db_path) if kwargs.get("uri") else str(target), **kwargs)
+        kwargs["factory"] = _CONNECTION
+    conn = sqlcipher.connect(str(db_path) if kwargs.get("uri") else str(target), *args, **kwargs)
     try:
         conn.execute(f"PRAGMA key = \"x'{key.hex()}'\"")
         conn.execute("SELECT count(*) FROM sqlite_master")  # a wrong key fails now
@@ -105,11 +128,17 @@ def connect(db_path: Path | str, **kwargs: Any):
 
 
 def connection_class():
-    return driver().Connection
+    """The connection class an encrypted database opens with (factories must derive from it)."""
+    driver()
+    return _CONNECTION
 
 
 def row_class():
     return driver().Row
+
+
+def is_encrypted_connection(connection) -> bool:
+    return _DRIVER is not None and isinstance(connection, _DRIVER.Connection)
 
 
 def library_version_info(connection) -> tuple[int, ...]:
@@ -117,3 +146,26 @@ def library_version_info(connection) -> tuple[int, ...]:
     if _DRIVER is not None and isinstance(connection, _DRIVER.Connection):
         return _DRIVER.sqlite_version_info
     return sqlite3.sqlite_version_info
+
+
+_STDLIB_CONNECT: Any = None
+
+
+def guard_stdlib_connect() -> None:
+    """Route every ``sqlite3.connect`` of a database inside an encrypted home to :func:`connect`.
+
+    Installed once the startup gate has unlocked an encrypted home. The state layer, cron, projects,
+    kanban and plugins open their databases with ``sqlite3.connect`` in many places; the guard keeps
+    every one of them from creating a plaintext database beside the encrypted ones. Databases outside
+    the encrypted home (a user's own files, ``:memory:``) are opened exactly as before."""
+    global _STDLIB_CONNECT
+    if _STDLIB_CONNECT is not None:
+        return
+    stdlib_connect = _STDLIB_CONNECT = sqlite3.connect
+
+    def guarded_connect(database, *args, **kwargs):
+        if isinstance(database, (str, os.PathLike)) and is_encrypted_database(database):
+            return connect(database, *args, **kwargs)
+        return stdlib_connect(database, *args, **kwargs)
+
+    sqlite3.connect = guarded_connect

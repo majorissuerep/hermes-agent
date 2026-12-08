@@ -28,6 +28,7 @@ from persistence.sqlite._state.common import (
     FTS_REBUILD_DEFERRAL_KEY, path_is_under, stat_db_file_identity as _stat_db_file_identity
 )
 from persistence.sqlite._state.lockguard import own_descriptors
+from hermes_security.sqlite import is_encrypted_database
 from sqlite_support import is_zeroed_sqlite_file
 
 # Tests pin the "hermes_state" logger name.
@@ -756,6 +757,11 @@ def has_invalid_sqlite_header_preopen(path: Path, *, probe_bytes: int = 100, for
     """A pre-existing state.db whose first page is not SQLite: 0-byte, NUL, or clobbered page 0
     (#102198).  Zeroed files are the subset :func:`is_zeroed_state_db` names."""
     head = _preopen_header(path, probe_bytes, force)
+    if head is not None and is_encrypted_database(path):
+        # An encrypted home's database is SQLCipher: its first page is ciphertext, never the SQLite
+        # header. Only a zeroed file is invalid; any other is opened with its key, and a file the key
+        # does not open fails that open, so an encrypted store is never moved aside as "damaged".
+        return not any(head)
     return head is not None and not head.startswith(b"SQLite format 3")
 
 

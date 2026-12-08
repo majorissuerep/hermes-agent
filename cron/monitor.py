@@ -69,7 +69,9 @@ def _read_last_output(job_id: str) -> str:
     try:
         path = _snapshot_path(job_id)
         if path.exists():
-            return path.read_text(encoding="utf-8-sig")
+            from hermes_security.io import read_text
+
+            return read_text(path, encoding="utf-8-sig")  # decrypted in an encrypted home
     except Exception as exc:
         logger.warning("Monitor: failed to read last output for %r: %s", job_id, exc)
     return ""
@@ -78,10 +80,11 @@ def _read_last_output(job_id: str) -> str:
 def _write_last_output(job_id: str, output: str) -> None:
     try:
         from cron.jobs import _ensure_cron_dir
+        from hermes_security.io import write_text
 
         path = _snapshot_path(job_id)
         _ensure_cron_dir(path.parent)
-        path.write_text(output, encoding="utf-8")
+        write_text(path, output, encoding="utf-8")  # sealed in an encrypted home
     except Exception as exc:
         logger.warning("Monitor: failed to persist last output for %r: %s", job_id, exc)
 

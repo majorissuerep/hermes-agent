@@ -43,7 +43,10 @@ from hermes_constants import (
     apply_secure_dir_policy, get_managed_system)
 # Re-export from hermes_constants — canonical definition lives there.
 from hermes_constants import LAUNCH_ONLY_ENV_KEYS, get_hermes_home, is_launch_only_env_key, get_process_hermes_home
-from utils import atomic_replace, fast_safe_load, file_cache_version, file_signature, mkstemp_beside
+from utils import fast_safe_load, file_cache_version, file_signature
+from hermes_cli.env_file_io import read_env_lines, read_env_text_lines, write_env_lines
+from hermes_security.errors import VaultError
+from hermes_security.io import read_text, sealed_bytes, write_text
 from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_int, _quoted_bool
 from hermes_cli.config_issues import ConfigIssue, _issue
 from hermes_cli.config_env_refs import _env_ref_lookup, one_override_scope_per_read
@@ -525,13 +528,13 @@ def _ensure_default_soul_md(home: Path) -> None:
     soul_path = home / "SOUL.md"
     if soul_path.exists():
         try:
-            existing = soul_path.read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeDecodeError):
+            existing = read_text(soul_path, encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError, VaultError):  # never rewrite what cannot be read
             return
         if not is_legacy_template_soul(existing):
             return
     try:
-        soul_path.write_text(DEFAULT_SOUL_MD, encoding="utf-8")
+        write_text(soul_path, DEFAULT_SOUL_MD, encoding="utf-8")  # sealed in an encrypted home
     except OSError:
         if not soul_path.is_symlink():
             raise
@@ -543,8 +546,8 @@ def _ensure_default_soul_md(home: Path) -> None:
         # here: the write above succeeds through it.
         fd, tmp_name = tempfile.mkstemp(prefix=".SOUL.md.", suffix=".seed", dir=str(home))
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(DEFAULT_SOUL_MD)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(sealed_bytes(soul_path, DEFAULT_SOUL_MD.encode("utf-8")))
             os.replace(tmp_name, soul_path)
         except OSError:
             with suppress(OSError):
@@ -2341,22 +2344,15 @@ def sanitize_env_file() -> int:
     if not env_path.exists():
         return 0
     with _env_write_lock(env_path):
-        with open(env_path, encoding="utf-8-sig", errors="replace") as f:
-            original_lines = f.readlines()
+        original_lines = read_env_text_lines(env_path)
         sanitized = _sanitize_env_lines(original_lines)
         if sanitized == original_lines:
             return 0
         fixes = abs(len(sanitized) - len(original_lines)) or sum(
             1 for a, b in zip(original_lines, sanitized) if a != b)
-        _write_env_lines(env_path, sanitized, preserve_mode=False)
+        write_env_lines(env_path, sanitized, preserve_mode=False)
     invalidate_env_cache()
     return fixes
-
-
-def _read_env_lines(env_path: Path) -> list:
-    """Read ``.env`` lines, normalized: explicit UTF-8 (not Windows' cp1252), a BOM (Notepad's) tolerated."""
-    with open(env_path, encoding="utf-8-sig", errors="replace") as f:
-        return _sanitize_env_lines(f.readlines())
 
 
 _ENV_WRITE_LOCK_HOLDERS: dict[str, Any] = {}
@@ -2399,36 +2395,6 @@ def _env_write_lock(env_path: Path):
         f"Timed out waiting for the environment file lock ({env_path})",
     ):
         yield
-
-
-def _write_env_lines(env_path: Path, lines: list, *, preserve_mode: bool, newline: Optional[str] = None) -> None:
-    """Atomically replace ``.env`` (tmp + fsync + rename); ``newline=""`` keeps the lines' own endings. ``preserve_mode``
-    keeps the file's mode (0640 for Docker mounts) over ``_secure_file``'s 0600; a new file is always secured."""
-    original_mode = None
-    try:
-        original_mode = stat.S_IMODE(env_path.stat().st_mode) if preserve_mode else None
-    except OSError:
-        pass
-    fd, tmp_path = mkstemp_beside(env_path, suffix=".tmp", prefix=".env_")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
-            f.writelines(lines)
-            f.flush()
-            os.fsync(f.fileno())
-        atomic_replace(tmp_path, env_path)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    if original_mode is not None:
-        try:
-            os.chmod(env_path, original_mode)
-        except OSError:
-            pass
-    else:
-        _secure_file(env_path)
 
 
 def _quote_env_value(value: str) -> str:
@@ -2538,7 +2504,7 @@ def save_env_value(key: str, value: str, env_path: Optional[Path] = None):
     ensure_hermes_home()
     env_path = Path(env_path) if env_path is not None else get_env_path()
     with _env_write_lock(env_path):
-        lines = _read_env_lines(env_path) if env_path.exists() else []
+        lines = read_env_lines(env_path) if env_path.exists() else []
         serialized_value = _quote_env_value(value)
 
         idx = next((i for i, line in enumerate(lines) if _env_line_defines_key(line, key)), None)
@@ -2549,7 +2515,7 @@ def save_env_value(key: str, value: str, env_path: Optional[Path] = None):
                 lines[-1] += "\n"
             lines.append(f"{key}={serialized_value}\n")
 
-        _write_env_lines(env_path, lines, preserve_mode=env_path.exists())
+        write_env_lines(env_path, lines, preserve_mode=env_path.exists())
     _publish_env_value(key, value)
     invalidate_env_cache()
 
@@ -2576,13 +2542,13 @@ def remove_env_value(key: str) -> bool:
 
     from hermes_cli.env_loader import remove_whole_dotenv_assignments
     with _env_write_lock(env_path):  # a quoted value over several lines: whole assignments, as dotenv reads them
-        found = remove_whole_dotenv_assignments(env_path, key, _write_env_lines)
+        found = remove_whole_dotenv_assignments(env_path, key, write_env_lines)
         if found is None:
-            lines = _read_env_lines(env_path)
+            lines = read_env_lines(env_path)
             new_lines = [line for line in lines if not _env_line_defines_key(line, key)]
             found = len(new_lines) < len(lines)
             if found:
-                _write_env_lines(env_path, new_lines, preserve_mode=True)
+                write_env_lines(env_path, new_lines, preserve_mode=True)
     _publish_env_value(key, None)
     invalidate_env_cache()
     return found

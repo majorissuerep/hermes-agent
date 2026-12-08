@@ -637,5 +637,10 @@ from hermes_constants import get_hermes_home
 from hermes_security.detect import HomeEncryption, home_encryption  # crypto-free
 
 # An encrypted home is not written before main's gate unlocks it; main exports the scratch dir then.
+# Its databases are SQLCipher in every process, unlocked or not: none may be created in the clear.
 if home_encryption(get_hermes_home()) is HomeEncryption.PLAIN:
     export_scratch_tmp_env()
+else:
+    from hermes_security.sqlite import guard_stdlib_connect
+
+    guard_stdlib_connect()

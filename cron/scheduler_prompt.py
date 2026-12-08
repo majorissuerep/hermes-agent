@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from hermes_security.io import read_text
 from hermes_time import now as _hermes_now
 from typing import Optional
 
@@ -166,7 +167,7 @@ def _inject_context_from(job: dict, prompt: str) -> tuple[str, bool]:
             )
             latest_output = ""
             for output_file in output_files:
-                candidate = output_file.read_text(encoding="utf-8-sig")
+                candidate = read_text(output_file, encoding="utf-8-sig")  # decrypted in an encrypted home
                 # Only the run header describes suppression; script/agent payloads can
                 # quote these markers. Keep error documents useful for recovery context.
                 header = candidate.split("\n---\n", 1)[0].split("\n## Prompt", 1)[0]

@@ -16,11 +16,13 @@ _READ_RETRY_DELAYS_S = (0.02, 0.04, 0.08, 0.1, 0.1, 0.1)
 def read_store_text(path: Path) -> str:
     """``path.read_text`` (``utf-8-sig``) that rides out a transient Windows sharing hold: the reader-side twin of
     ``utils.files.atomic_replace``'s rename retry. Any other error, and any error off Windows, raises at once."""
+    from hermes_security.io import read_text  # decrypts the store of an encrypted home
+
     for delay in _READ_RETRY_DELAYS_S:
         try:
-            return path.read_text(encoding="utf-8-sig")
+            return read_text(path, encoding="utf-8-sig")
         except PermissionError:
             if os_family() != "win32":
                 raise
             time.sleep(delay + random.SystemRandom().uniform(0, 0.5 * delay))  # jitter: concurrent readers decorrelate
-    return path.read_text(encoding="utf-8-sig")
+    return read_text(path, encoding="utf-8-sig")

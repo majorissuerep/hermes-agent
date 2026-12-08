@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from hermes_constants import get_hermes_home
+from hermes_security import sqlite as encrypted
 from storage_errors import is_sqlite_lock_error
 
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
@@ -140,6 +141,14 @@ def is_sqlite_wal_reset_vulnerable(version_info: Optional[tuple] = None) -> bool
     """True when the linked SQLite has the WAL-reset bug (3.7.0–3.51.2; fixed 3.51.3+, backports 3.50.7 /
     3.44.6). Pre-WAL libraries are safe. https://sqlite.org/wal.html#walresetbug"""
     return _is_sqlite_wal_reset_vulnerable(sqlite3.sqlite_version_info if version_info is None else version_info)
+
+
+def _wal_reset_vulnerable(conn: sqlite3.Connection) -> bool:
+    """:func:`is_sqlite_wal_reset_vulnerable` for the library behind *conn*: an encrypted home's
+    SQLCipher connection links its own SQLite, whatever version the stdlib module has."""
+    if encrypted.is_encrypted_connection(conn):
+        return _is_sqlite_wal_reset_vulnerable(encrypted.library_version_info(conn))
+    return is_sqlite_wal_reset_vulnerable()
 
 
 def sqlite_source_id() -> str:
@@ -376,12 +385,12 @@ def apply_wal_with_fallback(conn: sqlite3.Connection, *, db_label: str = "state.
             # Preserve its observed mode; defer configuration-driven transitions.
             current_mode = _on_disk_journal_mode(conn)
             if current_mode == "wal":
-                if is_sqlite_wal_reset_vulnerable():
+                if _wal_reset_vulnerable(conn):
                     return _apply_delete_for_wal_reset_bug(conn, db_label=db_label)
                 _apply_wal_companions(conn)
                 return "wal"
             if current_mode == "delete" and not require_wal and _database_has_content(conn):
-                if is_sqlite_wal_reset_vulnerable():
+                if _wal_reset_vulnerable(conn):
                     _log_wal_reset_bug_once(db_label, kept_wal=False)
                 return "delete"
         configured = resolve_journal_mode()
@@ -391,7 +400,7 @@ def apply_wal_with_fallback(conn: sqlite3.Connection, *, db_label: str = "state.
 
     # Vulnerable SQLite: never enable WAL on non-WAL files (configured mode resolved first so an explicit DELETE
     # request is still verified).
-    if is_sqlite_wal_reset_vulnerable():
+    if _wal_reset_vulnerable(conn):
         return _apply_delete_for_wal_reset_bug(conn, db_label=db_label, require_delete=configured == "delete")
     # Read-only probe (no flock/checkpoint/WAL-SHM unlink): WAL-init must not unlink files other connections hold.
     current_mode = _on_disk_journal_mode(conn)
@@ -832,8 +841,10 @@ def open_db(
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Resolved at call time: fd-leak tests patch ``sqlite3.connect`` through the caller's module.
-    conn = sqlite3.connect(path, timeout=busy_timeout_ms / 1000, check_same_thread=check_same_thread)
+    # Resolved at call time: fd-leak tests patch ``sqlite3.connect`` through the caller's module. An
+    # encrypted home's databases are SQLCipher, opened with their key.
+    connect = encrypted.connect if encrypted.is_encrypted_database(path) else sqlite3.connect
+    conn = connect(path, timeout=busy_timeout_ms / 1000, check_same_thread=check_same_thread)
     try:
         conn.row_factory = row_factory
         conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")

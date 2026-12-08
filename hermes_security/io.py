@@ -15,6 +15,7 @@ falls back to plaintext or to an empty file.
 
 from __future__ import annotations
 
+from io import BytesIO, StringIO
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
@@ -53,8 +54,8 @@ def purpose_for(rel: str) -> str | None:
             return "state"
         return None
     top = parts[0]
-    if top == "memories" and len(parts) == 2 and name.endswith(".md"):
-        return "memory"
+    if top == "memories" and len(parts) == 2 and not name.endswith(".lock"):
+        return "memory"  # MEMORY.md, USER.md and their drift snapshots (MEMORY.md.bak.<ts>)
     if top == "backups" and parts[1] == "config":
         return "config"
     if top == "cron" and (name == "jobs.json" or parts[1] == "output"):
@@ -96,15 +97,47 @@ def open_sealed(path: Path | str, raw: bytes) -> bytes:
     return require_unlocked(owner).open(raw, purposes=purposes, relpath=rel)
 
 
+# Readers below keep the exact primitive a plain home used before (``Path.read_text``, ``open``...),
+# so a plain home's reads, errors and test seams are unchanged; only a sealed file takes the
+# decrypting path.
+
 def read_bytes(path: Path | str) -> bytes:
-    """Like ``Path.read_bytes``, decrypting a sealed file (raises ``FileNotFoundError`` likewise)."""
+    """``Path.read_bytes``, decrypting a sealed file (raises ``FileNotFoundError`` likewise)."""
+    if sealed_purpose(path) is None:
+        return Path(path).read_bytes()
     with open(path, "rb") as handle:
         raw = handle.read()
     return open_sealed(path, raw)
 
 
-def read_text(path: Path | str, encoding: str = "utf-8") -> str:
-    return read_bytes(path).decode(encoding)
+def read_text(path: Path | str, encoding: str = "utf-8", errors: str | None = None) -> str:
+    """``Path.read_text``, decrypting a sealed file."""
+    if sealed_purpose(path) is None:
+        return Path(path).read_text(encoding=encoding, errors=errors)
+    return read_bytes(path).decode(encoding, errors or "strict")
+
+
+def open_text(path: Path | str, encoding: str = "utf-8", errors: str | None = None):
+    """``open(path, encoding=...)`` for reading; a sealed file is decrypted into memory."""
+    if sealed_purpose(path) is None:
+        return open(path, encoding=encoding, errors=errors)
+    return StringIO(read_text(path, encoding, errors), newline=None)
+
+
+def open_binary(path: Path | str):
+    """``open(path, "rb")``; a sealed file is decrypted into memory."""
+    if sealed_purpose(path) is None:
+        return open(path, "rb")
+    return BytesIO(read_bytes(path))
+
+
+def write_text(path: Path | str, text: str, encoding: str = "utf-8") -> None:
+    """``Path.write_text`` (not atomic, like it), sealing a sealed file."""
+    seal = sealer(path)
+    if seal is None:
+        Path(path).write_text(text, encoding=encoding)
+    else:
+        Path(path).write_bytes(seal(text.encode(encoding)))
 
 
 def sealer(path: Path | str) -> Callable[[bytes], bytes] | None:
@@ -119,3 +152,11 @@ def sealer(path: Path | str) -> Callable[[bytes], bytes] | None:
 
     vault = require_unlocked(owner)
     return lambda plaintext: vault.seal(plaintext, purpose=purpose, relpath=rel)
+
+
+def sealed_bytes(path: Path | str, data: bytes) -> bytes:
+    """*data* as a writer must put it at *path*: sealed when the file is sealed, else unchanged."""
+    seal = sealer(path)
+    return data if seal is None else seal(data)
+
+

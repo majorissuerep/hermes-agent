@@ -115,5 +115,8 @@ def open_home(argv: list[str]) -> None:
         _refuse_lost_keys(shown, owner)
         return
     _unlock(owner, shown)
+    from hermes_security.sqlite import guard_stdlib_connect
+
+    guard_stdlib_connect()  # no database of this home may now be created or opened in the clear
     refuse_newer_home(argv)  # its settings version was sealed until now
 

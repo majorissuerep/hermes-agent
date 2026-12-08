@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from contextlib import suppress
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any
 
@@ -416,6 +416,16 @@ def rmtree_readonly(path: str | Path, *, ignore_errors: bool = False) -> None:
             raise
 
 
+def _sealed_write(write, seal, *, binary: bool, encoding: str):
+    """*write*'s payload captured in memory and sealed (``hermes_security.io.sealer``): a file an
+    encrypted home keeps sealed never reaches the disk in the clear, not even as a temp file."""
+    buffer = BytesIO() if binary else StringIO()
+    write(buffer)
+    payload = buffer.getvalue()
+    sealed = seal(payload if binary else payload.encode(encoding))
+    return lambda f: f.write(sealed)
+
+
 def _atomic_write(path: Path, write, *, prefix: str, encoding: str = "utf-8", mode: int | None = None,
                   preserve_owner: bool = True, binary: bool = False, fsync_dir: bool = False) -> None:
     """Temp file + fsync + :func:`atomic_replace`, then re-apply owner/mode.
@@ -436,8 +446,12 @@ def _atomic_write(path: Path, write, *, prefix: str, encoding: str = "utf-8", mo
     # writers may retain that home in a context variable, so a plain mkdir here
     # would resurrect the profile before the write can fail.
     from hermes_constants import mkdir_under_hermes_home
+    from hermes_security.io import sealer
 
     mkdir_under_hermes_home(path.parent)
+    seal = sealer(path)
+    if seal is not None:
+        write, binary = _sealed_write(write, seal, binary=binary, encoding=encoding), True
     if mode is None and not path.exists():
         mode = default_new_file_mode()
     original_owner = preserve_file_owner(path) if preserve_owner else None
@@ -573,8 +587,10 @@ def _roundtrip_load(path: Path):
     indents, plus *path* loaded through it (empty map when missing/blank)."""
     from ruamel.yaml.comments import CommentedMap
 
+    from hermes_security.io import read_text
+
     yaml_rt = yaml.roundtrip_yaml()
-    data = yaml_rt.load(path.read_text(encoding="utf-8")) if path.exists() else None
+    data = yaml_rt.load(read_text(path)) if path.exists() else None
     return yaml_rt, data if isinstance(data, CommentedMap) else CommentedMap(data or {})
 
 
@@ -822,7 +838,9 @@ def atomic_roundtrip_yaml_save(path: str | Path, new_state: dict, *,
 
     mkdir_under_hermes_home(path.parent)
     require_readable_config_before_write(path)
-    creating = not path.exists() or not path.read_text(encoding="utf-8").strip()
+    from hermes_security.io import read_text
+
+    creating = not path.exists() or not read_text(path).strip()
     yaml_rt, existing = _roundtrip_load(path)
 
     def _unchanged(current: Any, value: Any) -> bool:
@@ -898,7 +916,9 @@ def load_yaml_file_readonly(path: str | Path) -> Any:
     cached = _YAML_FILE_CACHE.get(key)
     if cached is not None and cached[0] == sig:
         return cached[1]
-    with open(path, encoding="utf-8") as f:
+    from hermes_security.io import open_text
+
+    with open_text(path, encoding="utf-8") as f:
         data = fast_safe_load(f)
     with _YAML_FILE_CACHE_LOCK:
         _YAML_FILE_CACHE[key] = (sig, data)

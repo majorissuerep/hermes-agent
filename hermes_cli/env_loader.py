@@ -425,7 +425,9 @@ def parse_dotenv_text(text: str) -> list[tuple[str, str | None]]:
 
 def _parse_dotenv_file(path: Path) -> list[tuple[str, str | None]]:
     """``(name, raw value)`` assignments of one dotenv file, uninterpolated, in file order."""
-    raw = path.read_bytes()
+    from hermes_security.io import read_bytes
+
+    raw = read_bytes(path)  # decrypted in an encrypted home
     try:
         # utf-8-sig strips a leading BOM (PowerShell 5.1 / Notepad); plain utf-8 would keep U+FEFF on the
         # first key name and silently drop it from os.environ under its canonical name.
@@ -938,7 +940,9 @@ def remove_whole_dotenv_assignments(env_path: Path, key: str, write) -> bool | N
     (the blank lines before one included), written once by ``write(path, lines, preserve_mode=True, newline="")``.
     Returns whether one was removed, or None for any other file (the line-by-line edit is exact there). A file
     that is not UTF-8 with an assignment to remove raises :class:`DotenvNotUtf8`; with none it is left alone."""
-    raw = env_path.read_bytes()
+    from hermes_security.io import read_bytes
+
+    raw = read_bytes(env_path)
     if not dotenv_multiline(raw) and not _quoted_name(raw, key):
         return None
     try:

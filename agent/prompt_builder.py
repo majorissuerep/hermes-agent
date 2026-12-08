@@ -30,6 +30,7 @@ from agent.skill_utils import (
 )
 from approval.threat_patterns import scan_for_threats as _scan_for_threats
 from session_rules.turns import STEER_MARKER_CLOSE, STEER_MARKER_OPEN
+from hermes_security.io import read_text
 from utils import atomic_json_write, file_cache_version
 
 logger = logging.getLogger(__name__)
@@ -67,7 +68,7 @@ def _read_text_with_timeout(
 
     def _reader() -> None:
         try:
-            result.put((True, path.read_text(encoding=encoding)))
+            result.put((True, read_text(path, encoding=encoding)))  # SOUL.md is sealed in an encrypted home
         except Exception as exc:  # re-raised on the caller thread
             result.put((False, exc))
 

@@ -430,8 +430,10 @@ def load_env_file(env_path: Path, *, for_overwrite_check: bool = False) -> dict[
     from hermes_cli.profiles_run_elsewhere import home_runs_elsewhere
     if not for_overwrite_check and home_runs_elsewhere(Path(env_path).parent):
         return {}
+    from hermes_security.io import open_binary
+
     try:
-        with open(env_path, "rb") as handle:
+        with open_binary(env_path) as handle:  # decrypted in an encrypted home
             raw = handle.read()
     except OSError:
         # Gone or unreadable: drop any entry so a stale map cannot outlive the file. A read is no

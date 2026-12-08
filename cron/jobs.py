@@ -50,6 +50,7 @@ logger = logging.getLogger(__name__)
 from hermes_time import now as _hermes_now
 from hermes_time import get_timezone
 from hermes_cli.observability.shared_metrics_gateway import record_cron_missed
+from hermes_security.io import open_text, sealed_bytes
 from utils import atomic_replace, atomic_write_text, fsync_directory, mkstemp_beside
 
 # croniter is imported lazily (slow import, only needed for cron exprs). HAS_CRONITER stays a
@@ -1374,7 +1375,7 @@ def _parse_jobs_file(jobs_file: Path) -> tuple[Any, bool]:
     """Tolerant jobs.json parse -> ``(data, used_strict_fallback)``: utf-8-sig absorbs a BOM, strict
     failure retries with ``strict=False``. IO/fallback errors propagate (caller decides repair vs
     bail)."""
-    with open(jobs_file, "r", encoding="utf-8-sig") as f:
+    with open_text(jobs_file, encoding="utf-8-sig") as f:  # decrypted in an encrypted home
         raw = f.read()
     try:
         return json.loads(raw), False
@@ -1565,10 +1566,9 @@ def _stage_jobs_payload(jobs_file: Path, jobs: list[dict[str, Any]]) -> str:
     """Serialize the store payload to a fsynced temp file beside the resolved *jobs_file*; return its path."""
     fd, tmp_path = mkstemp_beside(jobs_file, suffix=".tmp", prefix=".jobs_")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(
-                {"jobs": jobs, "updated_at": _hermes_now().isoformat()},
-                f, indent=2, ensure_ascii=False)
+        with os.fdopen(fd, "wb") as f:
+            payload = json.dumps({"jobs": jobs, "updated_at": _hermes_now().isoformat()}, indent=2, ensure_ascii=False)
+            f.write(sealed_bytes(jobs_file, payload.encode("utf-8")))  # sealed in an encrypted home
             f.flush()
             os.fsync(f.fileno())
     except BaseException:

@@ -71,8 +71,8 @@ def test_a_plain_env_takes_the_line_by_line_path(dotenv, monkeypatch, data):
     """Control: no value over several lines, so the line reader writes exactly what it wrote before."""
     _write(dotenv, data)
     calls = []
-    real = config._write_env_lines
-    monkeypatch.setattr(config, "_write_env_lines", lambda *a, **kw: (calls.append(kw), real(*a, **kw))[1])
+    real = config.write_env_lines
+    monkeypatch.setattr(config, "write_env_lines", lambda *a, **kw: (calls.append(kw), real(*a, **kw))[1])
 
     assert config.remove_env_value(_KEY) is True
 

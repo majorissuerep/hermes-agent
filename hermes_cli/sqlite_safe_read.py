@@ -184,8 +184,14 @@ def connect_tracked(
     ``close()``). Use for any database that might be byte-probed (``state.db``, ``kanban.db``).
     Open and registration happen together under ``_live_lock`` so a concurrent
     :func:`read_header_bytes_preopen` cannot slip between them and cancel this connection's locks."""
+    from hermes_security import sqlite as encrypted
+
     opener = connect_fn if connect_fn is not None else sqlite3.connect
-    kwargs["factory"] = _tracking_factory(kwargs.get("factory", sqlite3.Connection))
+    base_factory = kwargs.get("factory", sqlite3.Connection)
+    if encrypted.is_encrypted_database(tracking_path if tracking_path is not None else path):
+        # An encrypted home's databases are SQLCipher, opened with their key, whatever the caller asked for.
+        opener, base_factory = encrypted.connect, encrypted.connection_class()
+    kwargs["factory"] = _tracking_factory(base_factory)
 
     with _live_lock:
         conn = opener(str(path), **kwargs)
@@ -216,9 +222,9 @@ def connect_tracked(
             return conn
         except Exception:
             try:
-                # Close via sqlite3 directly: the tracking entry was either never made or is
+                # Close via the driver directly: the tracking entry was either never made or is
                 # being unwound here.
-                sqlite3.Connection.close(conn)
+                next(c for c in type(conn).__mro__ if not issubclass(c, _TrackingMixin)).close(conn)
             except Exception:
                 pass
             raise
