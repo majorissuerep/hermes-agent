@@ -126,7 +126,7 @@ def supply_sealed_selections(root: Path, key: bytes | None) -> None:
     with key_for_child(key, env) as fds:
         done = subprocess.run([sys.executable, "-I", "-B", "-c", _SELECTION_HELPER, str(root)], env=env,
                               pass_fds=fds, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              timeout=_HELPER_TIMEOUT_S, check=False)
+                              encoding="utf-8", errors="replace", timeout=_HELPER_TIMEOUT_S, check=False)
     lines = done.stdout.strip().splitlines()
     if done.returncode != 0 or not lines:
         detail = (done.stderr.strip().splitlines() or ["no output"])[-1]
