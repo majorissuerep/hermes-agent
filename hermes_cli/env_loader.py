@@ -692,8 +692,15 @@ def bridge_config_scalars(cfg: dict, target) -> None:
 def _dotenv_assignments(path: Path) -> list:
     """``(name, raw value)`` pairs of one dotenv file as the loader will see it once
     ``_sanitize_env_file_if_needed`` has run: :func:`_parse_dotenv_file` plus the sanitizer's UTF-16
-    rewrite and NUL strip, for the pre-boot bootstrap reads that run before the sanitizer."""
-    raw = path.read_bytes()
+    rewrite and NUL strip, for the pre-boot bootstrap reads that run before the sanitizer. A sealed
+    ``.env`` this process cannot unlock yet has none: the post-unlock load reads it again."""
+    from hermes_security.errors import VaultLockedError
+    from hermes_security.io import read_bytes
+
+    try:
+        raw = read_bytes(path)
+    except VaultLockedError:
+        return []
     if raw.startswith(codecs.BOM_UTF16_LE) or raw.startswith(codecs.BOM_UTF16_BE):
         # Notepad "Unicode": ``_sanitize_env_file_if_needed`` rewrites it as UTF-8 before the loader
         # reads it, so parse it as that rewrite will -- bootstrap / stage2 run before the sanitizer
@@ -831,6 +838,11 @@ def _sanitize_env_file_if_needed(path: Path) -> None:
         from hermes_cli.config import _sanitize_env_lines
     except ImportError:
         return  # early bootstrap — config module not available yet
+    from hermes_security.io import sealed_purpose
+
+    if sealed_purpose(path) is not None:
+        _sanitize_sealed_env_file(path, _sanitize_env_lines)
+        return
 
     try:
         raw = path.read_bytes()
@@ -889,6 +901,23 @@ def _sanitize_env_file_if_needed(path: Path) -> None:
                 raise
     except Exception:
         pass  # best-effort — don't block gateway startup
+
+
+def _sanitize_sealed_env_file(path: Path, sanitize) -> None:
+    """The sanitizer for an encrypted home's sealed ``.env``: normalized in memory and re-sealed. A process
+    that cannot unlock the home leaves the file alone (decoding the envelope as text would destroy it)."""
+    from hermes_cli.env_file_io import write_env_lines
+    from hermes_security.errors import VaultError
+    from hermes_security.io import read_bytes
+
+    try:
+        text = read_bytes(path).decode("utf-8-sig", errors="replace")
+    except (OSError, VaultError):
+        return
+    original = io.StringIO(text, newline=None).readlines()
+    sanitized = sanitize([line.replace("\x00", "") for line in original])
+    if sanitized != original and not (original and original[0].startswith("\ufffd")):
+        write_env_lines(path, sanitized, preserve_mode=True)
 
 
 def dotenv_unreadable(path: Path) -> bool:
