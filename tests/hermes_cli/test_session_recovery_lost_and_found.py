@@ -240,7 +240,10 @@ def test_unreadable_schema_without_cli_names_the_sqlite3_requirement(
 
     from persistence.sqlite.admin import _lost_and_found as laf
 
+    # A host whose own sqlite3 is refused (e.g. WAL-reset vulnerable) leaves that reason behind in this
+    # process; the scenario is a host with NO sqlite3 at all, so the lookup and its reason both say so.
     monkeypatch.setattr(laf, "find_sqlite3_cli", lambda: None)
+    monkeypatch.setattr(laf, "find_sqlite3_cli_refusal", lambda: {"reason": "missing"})
     with pytest.raises(SessionRecoverySourceError) as excinfo:
         recover_session_database(
             source,
