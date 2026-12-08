@@ -34,8 +34,9 @@ rewrites anything beyond documented migrations), user values and comments surviv
 of that oracle, and long-value lines survive verbatim (#119844); no
 service-manager restart was attempted against anything outside the sandbox.
 
-The install's origin is the official URL rewritten (``url.<store>.insteadOf``) to the local
-store, so the updater takes the normal non-fork path and never touches the network.
+The install's origin is the official URL its installer clones, rewritten (``url.<store>.insteadOf``)
+to the local store, so the updater takes the normal non-fork path and never touches the network;
+every other git remote is denied.
 
 All processes run in the bubblewrap sandbox from ``_helpers`` (own PID namespace, no user
 systemd bus, real ~/.hermes read-only): the updater's all-profile gateway scan cannot reach a
@@ -93,9 +94,6 @@ def _git(*args: str, cwd: Path, check: bool = True) -> str:
 def _real_uv() -> str | None:
     cand = shutil.which("uv") or str(H.REAL_HOME / ".hermes" / "bin" / "uv")
     return cand if cand and Path(cand).exists() else None
-
-
-OFFICIAL_URL = "https://github.com/NousResearch/hermes-agent.git"
 
 
 class _Refs(NamedTuple):
@@ -309,7 +307,7 @@ def _make_origin(root: Path, base: str) -> Path:
     return origin
 
 
-def _write_wrappers(leg_root: Path, install: Path, hermes_home: Path) -> Path:
+def _write_wrappers(leg_root: Path, install: Path, hermes_home: Path, official_url: str) -> Path:
     """Managed uv (as the installer provisions it) and an armable PATH git wrapper."""
     real_uv = _real_uv()
     real_git = shutil.which("git")
@@ -331,7 +329,7 @@ def _write_wrappers(leg_root: Path, install: Path, hermes_home: Path) -> Path:
         "#!/bin/sh\n"
         # `git remote get-url` expands insteadOf before the updater classifies a
         # fork. Report the configured official URL; only transport is redirected.
-        f'if [ "$1" = remote ] && [ "$2" = get-url ] && [ "$3" = origin ]; then printf "%s\\n" "{OFFICIAL_URL}"; exit 0; fi\n'
+        f'if [ "$1" = remote ] && [ "$2" = get-url ] && [ "$3" = origin ]; then printf "%s\\n" "{official_url}"; exit 0; fi\n'
         f'if [ -f "{leg_root}/arm-pull" ] && echo " $* " | grep -q " merge --ff-only "; then\n'
         f'  rm -f "{leg_root}/arm-pull"\n'
         # Model a SIGKILL half-way through the fast-forward: git writes the tree in index order,
@@ -366,10 +364,12 @@ def make_leg(root: Path, template_home: Path | None, base: str | None = None) ->
     install = root / "install"
     _git("clone", "-q", "--shared", "-b", "main", str(origin), str(install), cwd=root)
     assert _git("rev-parse", "HEAD", cwd=install) == base
-    # Look like a normal (non-fork) install: origin is the official URL, rewritten in this repo's
-    # own config to the local store, so the updater takes the common path and never hits the network.
-    _git("remote", "set-url", "origin", OFFICIAL_URL, cwd=install)
-    _git("config", f"url.{origin}.insteadOf", OFFICIAL_URL, cwd=install)
+    # Look like a normal (non-fork) install: origin is the URL the start version's installer clones,
+    # rewritten in this repo's own config to the local store, so the updater takes the common path
+    # and never hits the network (the home's ~/.gitconfig denies every other git remote).
+    official_url = I.release_origin_url(base)
+    _git("remote", "set-url", "origin", official_url, cwd=install)
+    _git("config", f"url.{origin}.insteadOf", official_url, cwd=install)
     uv = _real_uv()
     assert uv is not None  # _upgrade_prerequisites checked the tool before staging.
     with (install / "pyproject.toml").open("rb") as manifest:
@@ -390,8 +390,9 @@ def make_leg(root: Path, template_home: Path | None, base: str | None = None) ->
     if template_home is not None:
         shutil.rmtree(hermes_home)
         shutil.copytree(template_home, hermes_home, symlinks=True, ignore=_sockets)
-    wrap = _write_wrappers(root, install, hermes_home)
+    wrap = _write_wrappers(root, install, hermes_home, official_url)
     env = H.isolated_env(root, extra_path=[wrap])
+    Path(env["GIT_CONFIG_GLOBAL"]).write_text(I.gitconfig(), encoding="utf-8")
     return Leg(root=root, origin=origin, install=install, env=env, hermes_home=hermes_home, wrap_dir=wrap)
 
 

@@ -3,7 +3,7 @@
 Every command runs in its own network namespace (no route, no DNS; proven per module by
 ``_seed.assert_isolated``). The proxy is what a corporate network runs: it tunnels ``CONNECT``,
 inspects TLS with the company's own root, may demand credentials, and refuses every host it has no
-route for, logging it. The installed checkout was cloned from the official GitHub URL and follows
+route for, logging it. The installed checkout was cloned from the fork's official GitHub mirror and follows
 ``main``, so the update's git fetch and every lazy blob fetch of the partial clone
 (``github.com``) have to cross the proxy, and the cell reads the proxy's log to show they did and
 that no release record was read.
@@ -34,7 +34,7 @@ pytestmark = [
     pytest.mark.skipif(I.real_uv() is None, reason="uv required"),
 ]
 
-GIT_PATH = "/NousResearch/hermes-agent.git/"
+GIT_PATH = I.OFFICIAL_HTTPS.removeprefix("https://github.com") + "/"  # HEAD's installer clones the mirror
 
 
 @pytest.fixture(scope="module")
