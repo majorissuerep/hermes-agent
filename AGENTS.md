@@ -29,6 +29,10 @@ Behaviour is specified before it is built. Anything not specified is not impleme
 - **Loop, one scenario at a time.** Red: run the scenario on unchanged code; it must fail in a
   `Then` step for the stated reason (a missing step, import error or crash is not red). Green:
   change production code until it passes. Commit, naming the feature file.
+- **Specs stay locked.** These are practices, not tools: an approved feature changes only with the
+  owner's approval, and so does the check behind it (`tests/acceptance/steps/`, `drivers/`, owned in
+  `.github/CODEOWNERS`). Adding a step for a new phrase is fine; loosening an existing one is not.
+  Writing around the editor (shell, scripts) changes nothing about this.
 - **Assertion strength.** Run `mutmut` on the functions you changed; a surviving mutant means a
   `Then` step checks too little. Strengthen the step, never the feature.
 - **Evidence.** Report the exact runs, their results and what was not verified (platform,

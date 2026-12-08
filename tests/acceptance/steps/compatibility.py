@@ -191,3 +191,39 @@ def home_unchanged(world: World) -> None:
     before, after = world.snapshots["home_bytes"], home_bytes(world.home)
     changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
     assert not changed, f"the fork changed {changed[:10]}"
+
+
+@given("a home that started on the default Hermes package and has never been encrypted")
+def plain_default_package_home(world: World) -> None:
+    from tests.acceptance.steps.homes import platform_settings
+
+    package, home = _package_home(world, latest_release_tag())
+    for key, value in (("TELEGRAM_BOT_TOKEN", "123456:acceptance-fake-token"), ("TELEGRAM_ALLOWED_USERS", "4242")):
+        done = package.run(home, "config", "set", key, value, timeout=120)
+        if done.returncode != 0:
+            raise RuntimeError(f"{package.name} could not store a setting: {done.output[-2000:]}")
+    world.snapshots["telegram settings"] = platform_settings(home, "telegram")
+
+
+@given(parsers.parse('the user has worked on the fork and added a session "{session}"'))
+def fork_session(world: World, session: str) -> None:
+    world.model.push(Text(f"Noted on the fork: {session}"))
+    outcome = world.fork.run(world.home, "chat", "-q", session, "--yolo", timeout=240)
+    found = _RESUME.search(outcome.output)
+    if outcome.returncode != 0 or not found:
+        raise RuntimeError(f"the fork session failed:\n{outcome.output[-2000:]}")
+    world.snapshots.update(session_id=found.group(1), **{"earlier answer": f"Noted on the fork: {session}"})
+
+
+@when("the user stops the fork's local runtime and starts the default Hermes package on that home")
+def stop_fork_start_package(world: World) -> None:
+    stopped = world.fork.run(world.home, "gateway", "stop", timeout=120)
+    assert stopped.returncode == 0, f"the fork's runtime did not stop:\n{stopped.output[-2000:]}"
+    world.snapshots["started build"] = world.snapshots["package"]
+
+
+@then("settings the fork does not use are still there with their original values")
+def unused_settings_kept(world: World) -> None:
+    from tests.acceptance.steps.homes import platform_settings
+
+    assert platform_settings(world.home, "telegram") == world.snapshots["telegram settings"]
