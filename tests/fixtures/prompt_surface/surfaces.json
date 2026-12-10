@@ -100,7 +100,7 @@
       "stable": 479,
       "volatile": 779
     },
-    "tool_tokens": 8917,
+    "tool_tokens": 9816,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -108,6 +108,7 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "process_manage",
@@ -155,7 +156,7 @@
       "stable": 613,
       "volatile": 780
     },
-    "tool_tokens": 8917,
+    "tool_tokens": 9816,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -163,6 +164,7 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "process_manage",
@@ -187,7 +189,7 @@
       "stable": 700,
       "volatile": 780
     },
-    "tool_tokens": 8917,
+    "tool_tokens": 9816,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -195,6 +197,7 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "process_manage",

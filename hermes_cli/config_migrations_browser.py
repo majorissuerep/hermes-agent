@@ -4,6 +4,7 @@ AGENT_BROWSER_* settings a home's .env gave agent-browser move to the ``browser.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 from typing import Any
@@ -131,7 +132,7 @@ def agent_browser_env_pending() -> bool:
     return bool(move_agent_browser_env(Path(get_hermes_home()), dict(browser))[0])
 
 
-def adopt_agent_browser_env(home, config: dict) -> list[str]:
+def adopt_agent_browser_env(home, config: dict, *, pinned_out: list[str] | None = None) -> list[str]:
     """*config* is about to give *home* its first ``_config_version`` outside a config step, so the v52 step
     will never move this home's AGENT_BROWSER_* settings: move them into *config* now. Once only, because
     every later write carries the stamp. Returns the moves; a pinned profile becomes a startup notice."""
@@ -140,9 +141,15 @@ def adopt_agent_browser_env(home, config: dict) -> list[str]:
     if moved:
         config["browser"] = browser
     if pinned:
-        from hermes_cli.left_core_migration import defer_startup_notice
-        for note in pinned:
-            defer_startup_notice(f"{note[0].upper()}{note[1:]}.")
+        formatted = [f"{note[0].upper()}{note[1:]}." for note in pinned]
+        if pinned_out is not None:
+            pinned_out.extend(formatted)
+        else:
+            from pathlib import Path
+
+            from hermes_cli.left_core_migration import defer_startup_notice
+            for note in formatted:
+                defer_startup_notice(note, home=Path(home))
     return moved
 
 
@@ -165,31 +172,27 @@ def _drop_retired_keys(browser: dict, added: list, messages: list, notices: list
         added.append("removed browser.extension_control")
 
 
-def drop_retired_browser_keys(results: dict[str, Any], quiet: bool) -> None:
+def drop_retired_browser_keys(config: dict[str, Any], results: dict[str, Any], quiet: bool, *,
+                              effects: list) -> None:
     """Step 52's key removal on every migration pass, whatever the stamp says.
 
     Earlier fork builds stamped 52 for another change, so a stamp of 52 does not prove step 52 ran
     (``hermes_cli.settings_lineage`` reads an encrypted fork home's 52 as 51; a plaintext copy of one
     carries no such evidence). Both keys are read by nothing since step 52, so dropping them again
     changes no behaviour. The step's other half, moving AGENT_BROWSER_* settings, is value-based and
-    stays a one-time step."""
-    from hermes_cli.config_migrations import _persist_migration, read_raw_config
-
-    config = read_raw_config()
+    stays a one-time step. Changes *config* in place; the caller writes it once."""
     browser = config.get("browser")
     if not isinstance(browser, dict) or not ({"backend", "extension_control"} & browser.keys()):
         return
     added, messages, notices = [], [], []
     _drop_retired_keys(browser, added, messages, notices)
-    _persist_migration(config)
     results["config_added"].extend(added)
     results.setdefault("notices", []).extend(notices)
     if not quiet:
-        for message in messages:
-            print(message)
+        effects.extend(functools.partial(print, message) for message in messages)
 
 
-def migrate_to_52(results: dict[str, Any], quiet: bool) -> None:
+def migrate_to_52(config: dict[str, Any], results: dict[str, Any], quiet: bool) -> None:
     # 51 -> 52: agent-browser and the built-in browser_* tools left Hermes; browser_exec is the only
     # browser. `browser.backend` chose between the two, so it is dropped (an `off`, the opt-out of
     # browser_exec, gets a notice saying how to turn browsing off now). The AGENT_BROWSER_* settings
@@ -200,12 +203,13 @@ def migrate_to_52(results: dict[str, Any], quiet: bool) -> None:
     # browser-extension control lane dispatched to the removed tools, so its key goes too.
     from pathlib import Path
 
-    from hermes_cli.config_migrations import _persist_migration, read_raw_config
+    from hermes_cli.config_migrations import _keep, _print
     from hermes_cli.left_core_migration import record_core_use
     from hermes_constants import get_hermes_home
 
-    config = read_raw_config()
-    browser = config.get("browser") if isinstance(config.get("browser"), dict) else {}
+    browser = config.get("browser")
+    if not isinstance(browser, dict):
+        browser = {}
     # notices: what the user must read even when nothing prints this migration (boot runs it quietly).
     added, messages, notices = [], [], []
     _drop_retired_keys(browser, added, messages, notices)
@@ -220,11 +224,11 @@ def migrate_to_52(results: dict[str, Any], quiet: bool) -> None:
     used = record_core_use(Path(get_hermes_home()), config, 52)
     if not added and not used:
         return
+    _keep()
     if added:
         config["browser"] = browser
-    _persist_migration(config)
     results["config_added"].extend(added)
     results.setdefault("notices", []).extend(notices)
     if not quiet:
         for message in messages:
-            print(message)
+            _print(message)

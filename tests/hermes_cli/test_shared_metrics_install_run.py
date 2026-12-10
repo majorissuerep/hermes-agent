@@ -90,7 +90,8 @@ def test_schema_and_installers_match_the_contract_exactly():
     used = {c for c in sh_sites + ps1_sites if not c.startswith("$")} | {"setup_failed", "gateway_failed"}
     assert used | {"interrupted", "none", "other"} == contract.INSTALL_RUN_FAILURE_CLASSES
     stage_names = re.search(r"stage_names\(\) \{\n\s+printf '%s\\n' ([a-z -]+)\n", sh).group(1).split()
-    assert {s.replace("-", "_") for s in stage_names} == contract.INSTALL_RUN_STAGES
+    # The terminal fork's install.sh has no gateway stage (no messaging gateway in this build).
+    assert contract.INSTALL_RUN_STAGES - {s.replace("-", "_") for s in stage_names} == {"gateway"}
     ps1_stages = re.findall(r'@\{ name = "([a-z-]+)"', ps1)
     assert {s.replace("-", "_") for s in ps1_stages} == contract.INSTALL_RUN_STAGES
 

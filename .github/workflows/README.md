@@ -22,7 +22,7 @@ secrets and holds a read-only token. Upstream objects are fetched into the runne
 | Job | Runner | What it proves |
 | --- | --- | --- |
 | Lint (scripts/check) | ubuntu-latest | `python scripts/check --base <UPSTREAM_BASE>` (static guards, ruff, ty gate, code-health ratchet against the upstream commit the fork is built on), the infographic and retired-shim guards, `uv.lock` freshness, and the supply-chain scans of everything the fork changed since that base. |
-| Acceptance and security | ubuntu-latest, macos-latest | `tests/acceptance` and `tests/hermes_security` with no retries, against a freshly built Ink TUI. The mirror's own `v*` tags are dropped from the clone and replaced by the upstream releases the specs install (`v1.0.0`, `v0.23.6`, `v0.22.6`), each checked against its commit. Scenarios marked `qualification` need podman and stay skipped. |
+| Acceptance and security | ubuntu-latest, macos-latest | `tests/acceptance` and `tests/hermes_security` with no retries, against a freshly built Ink TUI. The mirror's own `v*` tags are dropped from the clone and replaced by the upstream releases the specs install (`v1.0.0`, `v0.22.6`), each checked against its commit. Scenarios marked `qualification` need podman and stay skipped. |
 | Unit lanes (1/6 … 6/6) | ubuntu-latest | `tests/hermes_cli tests/agent tests/tools tests/pm` (the areas the fork changed) and `tests/ci` (this gate's own contract), no retries. |
 | All required checks pass (v2) | ubuntu-latest | Every job above succeeded. A failed, cancelled or skipped job fails it. |
 

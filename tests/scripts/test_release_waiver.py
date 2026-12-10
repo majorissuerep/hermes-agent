@@ -6,8 +6,7 @@ staging, Docker and publication jobs, and jobs that are green or absent, are ref
 """
 import json
 
-
-from scripts.releases import stable, waiver
+from scripts.releases import stable
 
 LEG = "Install and update E2E / windows: installer-script -> hermes-update (v0.22.0 -> HEAD) / e2e"
 COMMIT = "c" * 40

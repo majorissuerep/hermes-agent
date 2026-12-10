@@ -531,7 +531,7 @@ stage_result() {
 # is never listed: --include-desktop selects the desktop product inside
 # `products` instead of adding a second build stage.
 stage_names() {
-    printf '%s\n' prerequisites repository venv python-deps config products setup gateway complete
+    printf '%s\n' prerequisites repository venv python-deps config products setup complete
 }
 
 # "title|category|needs_user_input".
@@ -553,7 +553,6 @@ stage_record() {
         config)        echo "Prepare config and skills|configuration|false" ;;
         products)      products_record ;;
         setup)         echo "Configure API keys and settings|configuration|true" ;;
-        gateway)       echo "Configure gateway service|configuration|true" ;;
         desktop)       echo "Build desktop app|runtime|false" ;;
         complete)      echo "Finish install|runtime|false" ;;
     esac
@@ -1208,16 +1207,6 @@ stage_setup() {
     "$INSTALL_DIR/.hermes/bin/hermes" setup </dev/tty || fail "setup failed" setup_failed
 }
 
-stage_gateway() {
-    if [ "$NON_INTERACTIVE" = true ]; then return 0; fi
-    if ! has_terminal; then
-        log "gateway setup skipped (no terminal); run 'hermes gateway install' after install"
-        return 0
-    fi
-    # Setup installs the service when it handles the gateway; ask only if it did not.
-    "$INSTALL_DIR/.hermes/bin/hermes" gateway install --if-missing </dev/tty || fail "gateway installation failed" gateway_failed
-}
-
 stage_complete() {
     local commit
     drop_git_location_env
@@ -1266,7 +1255,7 @@ run_stage() (
         trap 'stage_signal "$?" 143' TERM
         trap 'stage_signal "$?" 129' HUP
     fi
-    if [ "$NON_INTERACTIVE" = true ] && { [ "$STAGE" = setup ] || [ "$STAGE" = gateway ]; }; then
+    if [ "$NON_INTERACTIVE" = true ] && [ "$STAGE" = setup ]; then
         STAGE_SKIPPED=true
         STAGE_REASON="needs user input"
         exit 0
@@ -1279,7 +1268,6 @@ run_stage() (
         config) stage_config ;;
         products) stage_products ;;
         setup) stage_setup ;;
-        gateway) stage_gateway ;;
         desktop) stage_desktop ;;
         complete) stage_complete ;;
         *) STAGE_REASON="unknown stage: $1"; printf '%s\n' "$STAGE_REASON" >&2; exit 2 ;;

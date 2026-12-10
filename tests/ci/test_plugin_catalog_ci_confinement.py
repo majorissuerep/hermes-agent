@@ -1,15 +1,5 @@
-"""The catalog admission gate must validate the pinned clone's own files only.
+"""The catalog admission gate's self-updater allowlist admits only the reviewed file."""
 
-These tests execute the real ``run:`` lines of plugin-catalog-ci.yml (each calls a
-``scripts/ci/catalog_*.py`` script under ``$GITHUB_WORKSPACE``) against fixture git
-repos: the changed-entries step against a PR merge commit, and the
-pinned-source step against an origin repo served under an https URL through a
-git ``url.insteadOf`` rewrite. One case per closed bypass, plus the legitimate
-flows that must keep passing.
-"""
-
-import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -18,39 +8,6 @@ import pytest
 pytestmark = pytest.mark.platforms("linux")
 
 ROOT = Path(__file__).resolve().parents[2]
-# CATALOG_CI_WORKFLOW points the harness at another workflow copy (e.g.
-# `git show origin/main:...`) to prove a case fails on the old gate.
-WORKFLOW = Path(os.environ.get(
-    "CATALOG_CI_WORKFLOW", ROOT / ".github/workflows/plugin-catalog-ci.yml"))
-
-
-def _git(cwd: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-c", "user.email=t@t", "-c", "user.name=t", *args],
-        cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
-
-
-def _commit(repo: Path, msg: str = "x") -> str:
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-qm", msg)
-    return _git(repo, "rev-parse", "HEAD")
-
-
-# ── pinned-source step ────────────────────────────────────────────────────────
-
-@pytest.fixture
-def origin(tmp_path):
-    repo = tmp_path / "origin"
-    (repo / "plugin").mkdir(parents=True)
-    (repo / "plugin" / "plugin.yaml").write_text("name: fixture\n", encoding="utf-8")
-    (repo / "plugin.yaml").write_text("name: root-fixture\n", encoding="utf-8")
-    _git(repo, "init", "-q")
-    _commit(repo)
-    (tmp_path / "mktmp").mkdir()  # mktemp lands here so escape paths are predictable
-    return repo
-
-
-# ── changed-entries step ──────────────────────────────────────────────────────
 
 
 def test_self_updater_allowlist_matches_only_the_reviewed_file(tmp_path, monkeypatch):

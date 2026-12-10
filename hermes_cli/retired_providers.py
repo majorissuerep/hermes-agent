@@ -26,7 +26,7 @@ _CONVERSATION_COMMANDS = frozenset({"chat"})
 
 
 def _stored_env_names(home: Path) -> set[str]:
-    from hermes_cli.env_loader import parse_dotenv_text
+    from hermes_cli.dotenv_parser import parse_dotenv_text
     from hermes_security.io import read_bytes
 
     try:

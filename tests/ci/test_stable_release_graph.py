@@ -1,17 +1,7 @@
 """The release workflow's dependency graph enforces publication ordering."""
 import json
-from pathlib import Path
-
-from ruamel.yaml import YAML
 
 from scripts.releases import lanes as lane_set
-
-
-ROOT = Path(__file__).resolve().parents[2]
-
-
-def workflow(name):
-    return YAML(typ="base").load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
 
 
 def test_admit_emits_the_same_lanes_and_jobs_the_gate_reads(tmp_path):

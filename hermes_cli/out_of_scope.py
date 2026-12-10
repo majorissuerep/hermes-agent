@@ -69,7 +69,25 @@ def gateway_or_refuse(run_local_runtime: Callable[[argparse.Namespace], None]) -
     return handle
 
 
+def _refuse_gateway(_args: argparse.Namespace) -> NoReturn:
+    refuse("gateway")
+
+
+def confine_gateway_verbs(subparsers: argparse._SubParsersAction) -> None:
+    """Route every ``hermes gateway`` verb but ``run`` and ``stop`` to the refusal.
+
+    :func:`gateway_or_refuse` guards only verbs that fall through to ``hermes gateway``'s own handler;
+    verbs that carry their own (``ensure``, ``attach``, ``tickets``, ``service-status``, and any the
+    default package adds later) would otherwise start or report the messaging gateway here."""
+    gateway = subparsers.choices["gateway"]
+    verbs = next(action for action in gateway._actions if isinstance(action, argparse._SubParsersAction))
+    for verb, parser in verbs.choices.items():
+        if verb not in ("run", "stop"):
+            parser.set_defaults(func=_refuse_gateway)
+
+
 def register(subparsers: argparse._SubParsersAction) -> None:
+    confine_gateway_verbs(subparsers)
     for command, feature in OUT_OF_SCOPE.items():
         if command in _REGISTERED_BY_GATEWAY_PARSER:
             continue

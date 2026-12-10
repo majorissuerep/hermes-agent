@@ -131,14 +131,39 @@ CASES = {
     "root lockfile → frontend, not python": (["pnpm-lock.yaml"], _lanes(frontend=True, npm_lock=True, docker=True, nix=True)),
     # The workspace config (overrides, release-age policy) shifts the same trees.
     "workspace config → frontend, not python": (["pnpm-workspace.yaml"], _lanes(frontend=True, docker=True, nix=True)),
-    "nested lockfile → npm_lock": (["website/package-lock.json"], _lanes(site=True, npm_lock=True)),
-    # A website file the Python suite cannot read stays site-only.
-    "website config → site": (["website/docusaurus.config.ts"], _lanes(site=True)),
+    "docs app lockfile → site + npm_lock, not frontend": (
+        ["apps/docs/package-lock.json"],
+        _lanes(site=True, npm_lock=True),
+    ),
+    # The docs app has its own lane (site → docs-site-checks.yml); it must not
+    # select the whole-product TypeScript matrix merely because it lives under
+    # apps/ — that lane builds desktop/TUI/web and cannot fail on a docs change.
+    "docs app source → site, not frontend": (
+        ["apps/docs/src/components/CatalogFilters.tsx"],
+        _lanes(site=True),
+    ),
+    # A docs app file the Python suite cannot read stays site-only.
+    "docs app config → site": (["apps/docs/next.config.mjs"], _lanes(site=True)),
+    # Both published model catalogs are pinned byte-for-byte by the Python
+    # consumer contract, so either copy changing must run that suite.
+    "legacy model catalog copy → python + site": (
+        ["website/static/api/model-catalog.json"], _lanes(python=True, site=True),
+    ),
+    "canonical model catalog copy → python + site": (
+        ["apps/docs/public/api/model-catalog.json"], _lanes(python=True, site=True),
+    ),
+    "other catalog feeds → site only": (
+        ["apps/docs/public/api/plugins.json"], _lanes(site=True),
+    ),
+    "model catalog path lookalikes → site only": (
+        ["apps/docs/public/api/model-catalog.json.map", "website/static/api/model-catalog.json.map"],
+        _lanes(site=True),
+    ),
     # uv lock --check re-resolves against PyPI, so it must stay off for any
     # diff that can't desync the lockfile — a registry blip on a docs PR
     # otherwise shows up as a blocking "uv.lock out of sync" red X.
     "docs → no uv_lock": (
-        ["website/docs/developer-guide/plugins/index.md"],
+        ["apps/docs/content/en/developer-guide/plugins/index.md"],
         _lanes(python=True, site=True),
     ),
     "frontend → no uv_lock": (["apps/desktop/src/store/profile.ts"], _lanes(frontend=True)),
@@ -167,18 +192,18 @@ CASES = {
     # The published CIMD document is asserted about by the Python suite, so a
     # lone edit there must not skip the lane that would catch a bad edit.
     "cimd document → python + site": (
-        ["website/static/oauth/client-metadata.json"],
+        ["apps/docs/public/oauth/client-metadata.json"],
         _lanes(python=True, site=True),
     ),
     # A new docs page must reach llms.txt, and the generator that puts it there
     # has its own tests. Skipping Python on either is how the index drifted to
     # 53% coverage while every PR stayed green.
     "docs page → python + site": (
-        ["website/docs/user-guide/bot-mode.md"],
+        ["apps/docs/content/en/user-guide/bot-mode.md"],
         _lanes(python=True, site=True),
     ),
     "docs generator → python + site": (
-        ["website/scripts/generate-llms-txt.py"],
+        ["apps/docs/scripts/generate-llms-txt.py"],
         _lanes(python=True, scan=True, site=True),
     ),
     # SKILL.md reads like docs, but the skill-doc tests read skills/, so a
@@ -600,11 +625,6 @@ def test_every_desktop_update_path_file_starts_the_desktop_update_suite(path):
 
 
 _REPO = Path(__file__).resolve().parents[2]
-
-
-def _yaml(rel: str) -> dict:
-    yaml = pytest.importorskip("hermes_yaml")
-    return yaml.safe_load((_REPO / rel).read_text(encoding="utf-8-sig"))
 
 
 def _write_event(tmp_path, number: int | None = 88442) -> Path:

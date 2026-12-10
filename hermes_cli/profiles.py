@@ -29,7 +29,8 @@ from hermes_cli.profiles_export_scrub import (
 from hermes_cli.profiles_run_elsewhere import own_profile_dir_when_unlistable, without_profiles_run_elsewhere
 from hermes_constants import (
     ENCRYPTED_HOME_SENTINEL, LOCAL_RUNTIME_ROOT_DIRS, PROFILE_ID_RE, clear_named_profile_deleted, mark_named_profile_deleted,
-    named_profile_delete_incomplete, named_profile_has_identity, named_profile_is_deleted, named_profile_is_live)
+    named_profile_delete_incomplete, named_profile_has_identity, named_profile_is_deleted, named_profile_is_live,
+    profile_layout_root)
 from hermes_cli.config_backend import (
     config_cache_version, config_cache_version_or_none, config_exists, require_file_tooling)
 from hermes_cli.profiles_cache import _PROFILE_FILE_CACHE, _cached_profile_read, json_safe_dumps
@@ -489,7 +490,7 @@ def _iter_named_profile_dirs(*, incomplete_only: bool = False) -> list[Path]:
     cron/logging side-effects and pre-tombstone ghost shells leave marker-less dirs that must
     not be listed, served, ticked, or ``.env``-seeded — that seeding is what turned a ghost
     shell into a "real" profile on the next ``hermes update`` (#95188, #94823, #99392).
-    Incomplete deletes are shown only in the CLI recovery list, never served.
+    Incomplete deletes are shown only as recovery notices (CLI list, unfinished_deletes), never served.
     A named profile's process denied the profiles folder (a backend a plugin runs elsewhere) sees
     only its own, and none in the recovery list; any other process gets the error."""
     eligible = named_profile_delete_incomplete if incomplete_only else named_profile_is_live
@@ -1512,9 +1513,8 @@ _HERMES_ARGV_MARKERS = ("hermes_cli.main", "hermes-gateway", "tui_gateway")
 # `findOnPath('hermes')`) spawns the shim by handing the interpreter its path — then the
 # OS-reported argv[0] is the interpreter, not "hermes".
 _PYTHON_INTERPRETER_RE = re.compile(r"^python[\d.]*w?(\.exe)?$")
-# Console scripts this project ships (pyproject [project.scripts]) and the retired ``hermes-acp``, still
-# running if started before the update. argv[1] is matched against exact names, not ``startswith("hermes")``:
-# with a bare interpreter argv[0], argv[1] can be ANY user script ("hermes-notes.py").
+# Console scripts this project ships (pyproject [project.scripts]) and the retired ``hermes-acp`` (maybe still
+# running). Exact names, not ``startswith``: with a bare interpreter argv[0], argv[1] can be ANY user script.
 _HERMES_CONSOLE_SCRIPT_NAMES = frozenset({"hermes", "hermes-agent", "hermes-acp"})
 
 
@@ -2230,8 +2230,8 @@ def rename_profile(old_name: str, new_name: str) -> Path:
     # it serves a multiplexed secondary that has no gateway.pid; a writer outside ``mkdir_under_hermes_home``
     # can re-create the moved-away home, which the reconcile could re-adopt as a ghost (#109267). 1c. Release
     # this process's MCP stderr handle into the old home: Windows refuses to rename a dir holding an open file.
-    # 2. Everything before the move is undone on any exit (Ctrl-C in the service stop or owner wait, EXDEV, a
-    # racing writer); after it, the old name is never re-served.
+    # 2. A move that doesn't land (Ctrl-C in the service stop or owner wait, EXDEV, a racing writer) gives the
+    # name back unless a delete or rename took the home; after it lands, the old name is never re-served.
     from hermes_constants import hermes_home_key
     from hermes_cli.profiles_initialization import publish_staging
     from tools.mcp.runtime import shutdown_mcp_servers
@@ -2245,9 +2245,8 @@ def rename_profile(old_name: str, new_name: str) -> Path:
             _stop_gateway_process(old_dir)
         _stop_bot_desktop(old_dir)
         live_mux, old_identity = _live_default_multiplexer(), old_dir.lstat()
+        mark_named_profile_deleted(old_dir, incomplete=True)  # a bound writer can't rebuild it; create never replaces one
         if live_mux:
-            if not unfinished_delete:  # an unfinished delete's own record stays as it is
-                mark_named_profile_deleted(old_dir)
             _notify_multiplexer(old_canon)
         shutdown_mcp_servers(scope=hermes_home_key(old_dir))
         if live_mux and not wait_profile_unowned(old_dir):  # same owner wait as delete_profile
@@ -2260,11 +2259,10 @@ def rename_profile(old_name: str, new_name: str) -> Path:
             with contextlib.suppress(OSError):  # no new_dir: the move never landed
                 moved = os.path.samestat(new_dir.lstat(), old_identity)
         if moved:
+            clear_named_profile_deleted(new_dir)  # the old name's record stays incomplete: nothing after the move races it
+        elif not unfinished_delete and old_dir.is_dir():  # an unfinished delete, or a home a racing delete took
             clear_named_profile_deleted(old_dir)
-            clear_named_profile_deleted(new_dir)
-        elif not unfinished_delete:  # a delete that did not finish stays tombstoned and unregistered
             if live_mux:
-                clear_named_profile_deleted(old_dir)
                 _notify_multiplexer(old_canon)
             _maybe_register_gateway_service(old_canon)
             if service_removed:
@@ -2317,8 +2315,7 @@ def profile_root_for_env_home(env_home: str, default_root: Path) -> Path:
     env_home = env_home.strip()
     if not env_home:
         return default_root
-    env_path = Path(env_home)
-    return env_path.parent.parent if env_path.parent.name == "profiles" else env_path
+    return profile_layout_root(Path(env_home))
 
 
 def resolve_profile_env(profile_name: str) -> str:
