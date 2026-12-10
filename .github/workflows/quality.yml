@@ -26,7 +26,7 @@ env:
   UPSTREAM_URL: https://github.com/NousResearch/hermes-agent.git
   # The upstream commit this fork is built on: the code-health ratchet judges the fork's own
   # changes against it. Move it with every merge from upstream.
-  UPSTREAM_BASE: 37034c9e2285761f406b32dda91737d3c8f75592
+  UPSTREAM_BASE: db9f3792a806c77e907e30e0c21784c1f1164894
   HERMES_TEST_FILE_RETRIES: '0'
 
 defaults:
@@ -113,12 +113,11 @@ jobs:
       - name: Fetch the default-package release tags from upstream
         # The mirror's own v* tags are old fork releases, not default-package releases, so they are
         # dropped from this clone and replaced by exactly the upstream releases the specs install,
-        # each checked against the commit it was qualified with: the latest release (v1.0.0), the
-        # one this fork last merged (v0.23.6), and the first to stamp settings version 52 (v0.22.6).
+        # each checked against the commit it was qualified with: the latest release, which is also
+        # the one this fork last merged (v1.0.0), and the first to stamp settings version 52 (v0.22.6).
         env:
           RELEASES: |
             v1.0.0 2e0157dd930767521e3f9ed1a7f61a7b59a0576d
-            v0.23.6 a6d60eda2aa6d0bf59189a79647ca8e35600a141
             v0.22.6 f0d94882e89ab8d4098b5bb2f166adfb9ee0a0ab
         run: |
           set -euo pipefail
