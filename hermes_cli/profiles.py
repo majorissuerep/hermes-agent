@@ -29,8 +29,8 @@ from hermes_cli.profiles_export_scrub import (
 from hermes_cli.profiles_run_elsewhere import own_profile_dir_when_unlistable, without_profiles_run_elsewhere
 from hermes_constants import (
     ENCRYPTED_HOME_SENTINEL, LOCAL_RUNTIME_ROOT_DIRS, PROFILE_ID_RE, clear_named_profile_deleted, mark_named_profile_deleted,
-    named_profile_delete_incomplete, named_profile_has_identity, named_profile_is_deleted, named_profile_is_live, profile_layout_root,
-)
+    named_profile_delete_incomplete, named_profile_has_identity, named_profile_is_deleted, named_profile_is_live,
+    profile_layout_root)
 from hermes_cli.config_backend import (
     config_cache_version, config_cache_version_or_none, config_exists, require_file_tooling)
 from hermes_cli.profiles_cache import _PROFILE_FILE_CACHE, _cached_profile_read, json_safe_dumps
@@ -1513,9 +1513,8 @@ _HERMES_ARGV_MARKERS = ("hermes_cli.main", "hermes-gateway", "tui_gateway")
 # `findOnPath('hermes')`) spawns the shim by handing the interpreter its path — then the
 # OS-reported argv[0] is the interpreter, not "hermes".
 _PYTHON_INTERPRETER_RE = re.compile(r"^python[\d.]*w?(\.exe)?$")
-# Console scripts this project ships (pyproject [project.scripts]) and the retired ``hermes-acp``, still
-# running if started before the update. argv[1] is matched against exact names, not ``startswith("hermes")``:
-# with a bare interpreter argv[0], argv[1] can be ANY user script ("hermes-notes.py").
+# Console scripts this project ships (pyproject [project.scripts]) and the retired ``hermes-acp`` (maybe still
+# running). Exact names, not ``startswith``: with a bare interpreter argv[0], argv[1] can be ANY user script.
 _HERMES_CONSOLE_SCRIPT_NAMES = frozenset({"hermes", "hermes-agent", "hermes-acp"})
 
 
