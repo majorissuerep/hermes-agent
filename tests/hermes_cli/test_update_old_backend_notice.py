@@ -2,14 +2,12 @@
 backend, unless a backend migration retired it.
 
 The notice looks only when the update's own inventory or restart phase saw such a backend, and then reuses
-the ``hermes gateway migrate --backends`` report, so a real old backend is started in a temp home and the
-notice is read from a child process of that home. It changes nothing, and a failing detection never fails
+the ``hermes gateway migrate --backends`` report. It changes nothing, and a failing detection never fails
 the update. (An update that saw no such backend: ``test_update_verify_without_old_backend.py``.)
 """
 import json
 import os
 import shlex
-import socket
 import subprocess
 import sys
 import threading
@@ -40,16 +38,6 @@ from hermes_cli.update_inventory import RuntimeRecord, UpdatePlan
 print_old_backend_notice(UpdatePlan(runtimes=[RuntimeRecord("serve", "default", int(sys.argv[1]),
                                                              "manual-serve")]), None)
 """
-# The only systemctl verbs the report may use: it asks systemd, never tells it anything.
-_SYSTEMCTL_READS = {"show", "show-environment", "list-unit-files"}
-
-
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
-
-
 def _home(tmp_path):
     home, user = tmp_path / "state", tmp_path / "user"
     home.mkdir(mode=0o700)
@@ -70,50 +58,6 @@ def _notice(env, pid=0) -> subprocess.CompletedProcess:
 
 def _audit(result, kind: str) -> list[list[str]]:
     return [json.loads(line.split(" ", 1)[1]) for line in result.stderr.splitlines() if line.startswith(kind + " ")]
-
-
-@pytest.mark.platforms("linux")
-def test_an_old_backend_of_this_home_gets_one_paragraph_with_the_plan_command_and_nothing_changes(tmp_path):
-    home, env = _home(tmp_path)
-    port = _free_port()
-    backend = subprocess.Popen([sys.executable, "-m", "hermes_cli.main", "serve", "--port", str(port)],
-                               cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    ready = threading.Event()
-
-    def pump():
-        for line in backend.stdout:
-            if "HERMES_BACKEND_READY" in line:
-                ready.set()
-
-    threading.Thread(target=pump, daemon=True).start()
-    try:
-        assert ready.wait(120)
-        config_before = (home / "config.yaml").read_bytes()
-        result = _notice(env, backend.pid)
-        assert backend.poll() is None  # nothing was stopped or restarted
-        assert (home / "config.yaml").read_bytes() == config_before
-    finally:
-        backend.terminate()
-        try:
-            backend.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            backend.kill()
-            backend.wait(timeout=5)
-    out = result.stdout
-    assert result.returncode == 0, out + result.stderr
-    assert out.startswith("\nFound an old Hermes backend for this profile: `hermes serve` ("), out
-    assert f"PID {backend.pid}" in out and f"port {port}" in out
-    assert "already run in the gateway: this old backend only passes them through" in out  # the relay default
-    # HERMES_HOME is a root of its own (not HOME's default), so the command pins it.
-    assert out.endswith(f"would do (this changes nothing): HERMES_HOME={shlex.quote(str(home))} hermes -p default "
-                        f"{PLAN}\n"), out
-    assert len([line for line in out.splitlines() if line.strip()]) == 1  # one paragraph
-    assert _audit(result, "WRITE") == []  # no file written, moved, removed or created
-    started = _audit(result, "RUN")
-    assert started  # the report ran
-    for argv in started:
-        name = os.path.basename(argv[0])
-        assert name == "ps" or (name == "systemctl" and set(argv) & _SYSTEMCTL_READS), argv
 
 
 @pytest.mark.platforms("linux")

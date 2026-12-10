@@ -148,14 +148,14 @@ def test_startup_uses_one_verdict(checked_store, monkeypatch, capsys, caplog, su
 
 def _stub_fast_launchers(main, monkeypatch):
     monkeypatch.setattr("hermes_cli.boot_bootstrap.maybe_run_boot_bootstrap", lambda _root: None)
-    for name in ("_try_termux_fast_tui_launch", "_try_termux_fast_cli_launch",
-                 "_try_fast_serve_launch", "_try_fast_chat_launch"):
+    for name in ("_try_termux_fast_tui_launch", "_try_termux_fast_cli_launch", "_try_fast_chat_launch"):
         monkeypatch.setattr(main, name, lambda: False)
 
 
-@pytest.mark.parametrize("argv", [["serve", "--help"], ["serve", "-h"], ["-h"], ["--help"]])
+@pytest.mark.parametrize("argv", [["-h"], ["--help"]])
 def test_help_probes_skip_the_pm_verdict(monkeypatch, argv):
-    """Desktop-over-SSH proves a remote with ``serve --help`` under a 15 s watchdog."""
+    """A help probe answers without the PM scan (upstream's Desktop-over-SSH ``serve --help`` probe is
+    out of this build's scope; ``serve`` is refused)."""
     from hermes_cli import main, venv_sync
 
     _stub_fast_launchers(main, monkeypatch)

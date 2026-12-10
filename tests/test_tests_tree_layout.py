@@ -39,6 +39,7 @@ _NON_MIRROR_DIRS = {
     "fakes", "fixtures", "install", "integration", "manual",
     "monitoring", "perf_guards", "scripts", "secret_sources",
     "security", "skills", "verify", "docs_site", "computer_use",
+    "acceptance",  # the terminal fork's Gherkin specs' steps and drivers; they drive public entry points only
 }
 
 # Root-level modules whose tests sit directly in tests/ (no package to mirror).

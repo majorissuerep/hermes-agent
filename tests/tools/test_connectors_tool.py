@@ -195,14 +195,13 @@ def test_focus_mode_coding_posture_gets_the_tool(monkeypatch):
 def test_oss_session_without_portal_still_receives_manage_connections_for_mcp(tmp_path, monkeypatch):
     from tools.toolsets import _get_platform_tools
     from tools.registry import registry
-    from tui_gateway.server import _load_enabled_toolsets
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("HERMES_TUI_TOOLSETS", raising=False)
+    # The terminal fork's session defaults are the lean core (acceptance/features/lean_session_start.feature):
+    # a session gets connections once they are enabled, as `_CLI_CONNECTIONS` does, or from the coding bundle.
     selections = [
         sorted(_get_platform_tools(_CLI_CONNECTIONS, "cli", include_default_mcp_servers=True)),
-        _load_enabled_toolsets("tui"),
-        _load_enabled_toolsets("desktop"),
         ["coding"],
     ]
     for selection in selections:
