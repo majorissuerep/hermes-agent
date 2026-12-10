@@ -64,7 +64,9 @@ COMMAND_TIMEOUT = 600.0
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_0-9=>]")
 _PASSPHRASE_PROMPT = re.compile(r"(master password|passphrase)[^\n]*:\s*$", re.IGNORECASE)
 _QUESTION = re.compile(r"\[(y/N|Y/n)\]\s*:?\s*$")
-_SESSION_ID = re.compile(r"\b(\d{8}_\d{6}_[0-9a-f]{6,})\b")
+_SESSION_ID = re.compile(r"\b(\d{8}_\d{6}_[0-9a-f]{6,}|local-[0-9a-f]{16,})\b")  # pre-v2 ids, v2 ids
+# A v2 build encrypts a home at `hermes setup`; past that question the user leaves the wizard (Esc).
+_SETUP_WIZARD = re.compile(r"Setup Wizard")
 # Lines the new build prints when a launch has to finish an update the updater left owed.
 _OWED_AT_LAUNCH = ("finishing an interrupted source update", "completing source-update dependencies",
                    "source-update completion failed", "install out of sync")
@@ -127,7 +129,7 @@ class Terminal:
     Enter (the offered default)."""
 
     def __init__(self, argv: list[str], env: dict[str, str], cwd: Path, transcript: Path,
-                 passphrase: str, stdout_file: Path | None = None) -> None:
+                 passphrase: str, stdout_file: Path | None = None, leave_at: re.Pattern | None = None) -> None:
         import pty  # POSIX only, like this whole script
 
         # pty.fork: the child leads a session of its own whose controlling terminal is the pty.
@@ -146,6 +148,7 @@ class Terminal:
         self.prompts: list[str] = []
         self._transcript = transcript
         self._passphrase = passphrase
+        self._leave_at = leave_at  # a menu the user leaves with Esc
 
     def run(self, timeout: float) -> int | None:
         deadline = time.monotonic() + timeout
@@ -199,13 +202,15 @@ class Terminal:
             return
         line = tail.rstrip("\n").rsplit("\n", 1)[-1]
         if _PASSPHRASE_PROMPT.search(tail):
-            reply = self._passphrase
+            reply = self._passphrase.encode() + b"\r"
         elif _QUESTION.search(tail):
-            reply = ""
+            reply = b"\r"
+        elif self._leave_at is not None and self._leave_at.search(tail):
+            reply = b"\x1b"
         else:
             return
         self.prompts.append(line.strip())
-        os.write(self._primary, reply.encode() + b"\r")
+        os.write(self._primary, reply)
         self._answered_at = len(self._raw)
 
 
@@ -344,8 +349,8 @@ class Run:
                 return str(candidate)
         raise RuntimeError("the install published no hermes command")
 
-    def terminal(self, name: str, *args: str, timeout: float = COMMAND_TIMEOUT,
-                 stdout_file: Path | None = None) -> tuple[int | None, str, list[str]]:
+    def terminal(self, name: str, *args: str, timeout: float = COMMAND_TIMEOUT, stdout_file: Path | None = None,
+                 leave_at: re.Pattern | None = None) -> tuple[int | None, str, list[str]]:
         log(f"$ hermes {' '.join(args)}")
         transcript = self.layout.logs / f"{name}.txt"
         for number in range(2, 100):
@@ -353,7 +358,7 @@ class Run:
                 break
             transcript = self.layout.logs / f"{name}-{number}.txt"
         session = Terminal([self.hermes(), *args], self.env(), self.layout.user, transcript,
-                           self.passphrase if self.encrypted else "", stdout_file)
+                           self.passphrase if self.encrypted else "", stdout_file, leave_at)
         code = session.run(timeout)
         return code, session.screen, session.prompts
 
@@ -392,13 +397,18 @@ class Run:
             # Like a user encrypting a quiet home: what the installer left running (a runtime with its
             # kanban dispatcher) would change a database under the old build's migration.
             _stop_processes_of(self.layout.user)
-            code, screen, _ = self.terminal("old-vault-init", "secure-vault", "init", "--yes")
-            for _attempt in range(2):
-                if code == 0:
-                    break
-                _stop_processes_of(self.layout.user)
-                code, screen, _ = self.terminal("old-vault-migrate", "secure-vault", "migrate", "--yes")
-            _require(code == 0, f"the old build could not encrypt the home:\n{screen[-2000:]}")
+            if self._v2_build():
+                code, screen, _ = self.terminal("old-setup", "setup", leave_at=_SETUP_WIZARD)
+                encrypted = code == 0 and (self.layout.home / ".hermes-vault").is_file()
+            else:
+                code, screen, _ = self.terminal("old-vault-init", "secure-vault", "init", "--yes")
+                for _attempt in range(2):
+                    if code == 0:
+                        break
+                    _stop_processes_of(self.layout.user)
+                    code, screen, _ = self.terminal("old-vault-migrate", "secure-vault", "migrate", "--yes")
+                encrypted = code == 0
+            _require(encrypted, f"the old build could not encrypt the home:\n{screen[-2000:]}")
         for key, value in (("model.provider", "custom"), ("model.base_url", f"http://127.0.0.1:{self.port}/v1"),
                            ("model.default", "fake-model"), ("model.api_key", CREDENTIAL),
                            ("model.context_length", "128000"), ("agent.api_max_retries", "1")):
@@ -416,13 +426,18 @@ class Run:
                                             stdout_file=self.layout.logs / "old-chat-answer.txt")
             _require(code == 0 and bool(provider.main_requests()), f"the old build's chat failed:\n{screen[-2000:]}")
         _stop_processes_of(self.layout.user)
-        code, screen, _ = self.terminal("old-sessions", "sessions", "list")
+        # v2 builds list one-shot sessions only with --all.
+        code, screen, _ = self.terminal("old-sessions", "sessions", "list", *(["--all"] if self._v2_build() else []))
         found = _SESSION_ID.search(screen)
         if code != 0 or found is None:
             raise RuntimeError(f"the old build lists no session:\n{screen[-2000:]}")
         self.session_id = found.group(1)
         if self.encrypted:
             self.secrets.add_key(self._master_key())
+
+    def _v2_build(self) -> bool:
+        """The old build is a v2 fork build: it encrypts at `hermes setup` (no `secure-vault`)."""
+        return (self.layout.install / "hermes_cli" / "setup_encryption.py").is_file()
 
     def _master_key(self) -> bytes:
         """The home's master key, derived from the passphrase (sent over stdin, never argv)."""
