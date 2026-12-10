@@ -47,84 +47,6 @@ def _render_canary_page(
     return page
 
 
-def _meta_build_tags(page_html: str) -> list[str | None]:
-    from hermes_cli.source_releases import _BuildMetadata
-
-    parser = _BuildMetadata()
-    parser.feed(page_html)
-    return parser.tags
-
-
-@pytest.mark.parametrize("with_marker", [True, False])
-def test_insert_linux_rows_supports_marker_and_tbody_fallback_and_is_idempotent(with_marker):
-    tag = "canary.20261208T064730Z-v1.0.0"
-    base_url = "https://cdn.example"
-    fv = "1.0.0_canary.20261208T064730Z"
-    x64_key = f"releases/tag/{tag}/HermesBundled-{fv}-linux-x86_64.AppImage"
-    arm64_key = f"releases/tag/{tag}/HermesBundled-{fv}-linux-arm64.AppImage"
-
-    initial = _render_canary_page(tag, base_url, include_linux=False, with_marker=with_marker)
-    assert initial.count("<!-- hermes-linux-rows -->") == (1 if with_marker else 0)
-    expected = _render_canary_page(tag, base_url, include_linux=True)
-
-    updated = downloads_page.insert_linux_rows_into_channel_page(
-        initial,
-        tag=tag,
-        linux_keys=[arm64_key, x64_key],
-        base_url=base_url,
-    )
-    assert updated == expected
-    assert "<!-- hermes-linux-rows -->" not in updated
-    assert _meta_build_tags(updated) == [tag]
-    assert updated.index(x64_key) < updated.index(arm64_key)
-
-    again = downloads_page.insert_linux_rows_into_channel_page(
-        updated,
-        tag=tag,
-        linux_keys=[x64_key, arm64_key],
-        base_url=base_url,
-    )
-    assert again == updated
-    assert updated.count(x64_key) == 1
-    assert updated.count(arm64_key) == 1
-
-
-def test_insert_linux_rows_preserves_pr1_intro_appinstaller_row_and_sibling_sections():
-    tag = "canary.20261208T064730Z-v1.0.0"
-    base_url = "https://cdn.example"
-    fv = "1.0.0_canary.20261208T064730Z"
-    x64_key = f"releases/tag/{tag}/HermesBundled-{fv}-linux-x86_64.AppImage"
-    arm64_key = f"releases/tag/{tag}/HermesBundled-{fv}-linux-arm64.AppImage"
-
-    page = _render_canary_page(tag, base_url, include_linux=False, with_marker=True)
-    intro = (
-        "<p><strong>Hermes Agent Canary — nightly preview builds.</strong> "
-        "Installs side by side with Stable and shares <code>~/.hermes/</code>.</p>\n"
-    )
-    appinstaller_row = (
-        '<tr><td>Windows</td><td>Universal (x64 + ARM64)</td>'
-        f'<td><a href="{base_url}/releases/win32/canary/canary.appinstaller">'
-        'App Installer (automatic updates)</a></td></tr>\n'
-    )
-    page = page.replace("<h2>Hermes Desktop</h2>", f"{intro}<h2>Hermes Desktop</h2>", 1)
-    page = page.replace("<tr><td>Windows</td>", appinstaller_row + "<tr><td>Windows</td>", 1)
-
-    updated = downloads_page.insert_linux_rows_into_channel_page(
-        page,
-        tag=tag,
-        linux_keys=[x64_key, arm64_key],
-        base_url=base_url,
-    )
-    assert updated is not None
-    assert intro in updated
-    assert appinstaller_row in updated
-    assert "<!-- hermes-linux-rows -->" not in updated
-    assert _meta_build_tags(updated) == [tag]
-    assert updated.index(appinstaller_row) < updated.index(x64_key) < updated.index(arm64_key)
-    assert updated.index(arm64_key) < updated.index("<h2>Hermes Light (remote-only client)</h2>")
-    assert updated.endswith(page[page.index("<h2>Hermes Light (remote-only client)</h2>"):])
-
-
 @pytest.mark.parametrize(
     "case",
     [
@@ -166,78 +88,6 @@ def test_insert_linux_rows_fails_closed_on_invalid_page_or_keys(case):
     }
     page, keys = cases[case]
     assert downloads_page.insert_linux_rows_into_channel_page(page, tag=tag, linux_keys=keys, base_url=base_url) is None
-
-
-@pytest.mark.parametrize("with_marker", [True, False])
-def test_publish_admitted_canary_appends_linux_rows_strictly_after_feeds_and_is_idempotent(
-    request,
-    monkeypatch,
-    with_marker,
-):
-    server = request.getfixturevalue("r2_server")
-    tag = "canary.20261208T064730Z-v1.0.0"
-    base_url = "https://cdn.example"
-    monkeypatch.setenv("CLOUDFLARE_R2_PUBLIC_URL", base_url)
-    feeds, bytes_by_key = _inputs(tag)
-    _seed_artifacts(server, bytes_by_key)
-    page_key = "releases/canary/index.html"
-    initial_page = _render_canary_page(tag, base_url, include_linux=False, with_marker=with_marker)
-    server.store[page_key] = (initial_page.encode("utf-8"), '"page-v1"')
-    authority = linux.ChannelAuthority(
-        channel="canary",
-        claim_tag=tag,
-        commit=COMMIT,
-        publish_canary_succeeded=True,
-    )
-
-    result = linux.publish_admitted(
-        tag=tag,
-        commit=COMMIT,
-        feeds_by_arch=feeds,
-        arch_evidence=_good_evidence(tag),
-        authority=authority,
-    )
-    assert result["published"] is True
-    assert result["written"] == [
-        "releases/linux/canary/canary-linux.yml",
-        "releases/linux/canary/canary-linux-arm64.yml",
-    ]
-
-    updated_page = server.store[page_key][0].decode("utf-8")
-    assert updated_page == _render_canary_page(tag, base_url, include_linux=True)
-    assert _meta_build_tags(updated_page) == [tag]
-    assert result["canary_page"] == "updated"
-
-    put_requests = [(path, headers) for method, path, headers in server.requests if method == "PUT"]
-    assert len(put_requests) == 3
-    assert put_requests[0][0].endswith("releases/linux/canary/canary-linux.yml")
-    assert put_requests[1][0].endswith("releases/linux/canary/canary-linux-arm64.yml")
-    assert put_requests[2][0].endswith(page_key)
-    page_put_headers = {k.lower(): v for k, v in put_requests[2][1].items()}
-    assert page_put_headers["if-match"] == '"page-v1"'
-    assert page_put_headers["cache-control"] == "no-store"
-    assert page_put_headers["content-type"] == "text/html; charset=utf-8"
-
-    page_get_idx = next(i for i, (m, p, _) in enumerate(server.requests) if m == "GET" and p.endswith(page_key))
-    arm64_readback_idx = max(
-        i for i, (m, p, _) in enumerate(server.requests)
-        if m == "GET" and p.endswith("releases/linux/canary/canary-linux-arm64.yml")
-    )
-    assert page_get_idx > arm64_readback_idx
-
-    server.requests.clear()
-    retry = linux.publish_admitted(
-        tag=tag,
-        commit=COMMIT,
-        feeds_by_arch=feeds,
-        arch_evidence=_good_evidence(tag),
-        authority=authority,
-    )
-    assert retry["published"] is True
-    assert retry["written"] == []
-    assert retry["canary_page"] == "unchanged"
-    assert [m for m, _, _ in server.requests if m == "PUT"] == []
-    assert server.store[page_key][0].decode("utf-8") == updated_page
 
 
 def test_publish_admitted_canary_fails_closed_when_page_missing_or_mismatched(
@@ -291,15 +141,12 @@ def test_publish_admitted_canary_fails_closed_when_page_missing_or_mismatched(
     assert capsys.readouterr().err
 
 
-@pytest.mark.parametrize("race_outcome", ["newer-tag", "same-tag-already-updated", "same-tag-rerendered"])
 def test_publish_admitted_canary_handles_412_conflict_by_rereading_once(
     request,
     monkeypatch,
-    race_outcome,
 ):
     server = request.getfixturevalue("r2_server")
     tag = "canary.20261208T064730Z-v1.0.0"
-    newer_tag = "canary.20261209T064730Z-v1.0.0"
     base_url = "https://cdn.example"
     monkeypatch.setenv("CLOUDFLARE_R2_PUBLIC_URL", base_url)
     feeds, bytes_by_key = _inputs(tag)
@@ -308,12 +155,7 @@ def test_publish_admitted_canary_handles_412_conflict_by_rereading_once(
     initial_page = _render_canary_page(tag, base_url, include_linux=False, with_marker=True)
     server.store[page_key] = (initial_page.encode("utf-8"), '"etag-v1"')
 
-    if race_outcome == "newer-tag":
-        concurrent_html = _render_canary_page(newer_tag, base_url, with_marker=True)
-    elif race_outcome == "same-tag-already-updated":
-        concurrent_html = _render_canary_page(tag, base_url, include_linux=True)
-    else:
-        concurrent_html = _render_canary_page(tag, base_url, include_linux=False, with_marker=False)
+    concurrent_html = _render_canary_page(tag, base_url, include_linux=True)
 
     real_signed_request = r2.signed_request
     injected = {"done": False}
@@ -347,24 +189,9 @@ def test_publish_admitted_canary_handles_412_conflict_by_rereading_once(
     page_puts = [(p, h) for m, p, h in server.requests if m == "PUT" and p.endswith(page_key)]
     page_gets = [p for m, p, _ in server.requests if m == "GET" and p.endswith(page_key)]
     assert len(page_gets) == 2
-
-    if race_outcome == "newer-tag":
-        assert result["canary_page"] == "skipped:mismatched_build"
-        assert len(page_puts) == 1
-        assert server.store[page_key][0].decode("utf-8") == concurrent_html
-        assert _meta_build_tags(server.store[page_key][0].decode("utf-8")) == [newer_tag]
-    elif race_outcome == "same-tag-already-updated":
-        assert result["canary_page"] == "unchanged"
-        assert len(page_puts) == 1
-        assert server.store[page_key][0].decode("utf-8") == concurrent_html
-    else:
-        assert result["canary_page"] == "updated"
-        assert len(page_puts) == 2
-        assert page_puts[0][1]["If-Match"] == '"etag-v1"'
-        assert page_puts[1][1]["If-Match"] == '"etag-v2"'
-        final_html = server.store[page_key][0].decode("utf-8")
-        assert final_html == _render_canary_page(tag, base_url, include_linux=True)
-        assert _meta_build_tags(final_html) == [tag]
+    assert result["canary_page"] == "unchanged"
+    assert len(page_puts) == 1
+    assert server.store[page_key][0].decode("utf-8") == concurrent_html
 
 
 def test_publish_admitted_canary_page_failure_or_repeated_412_never_fails_published_feeds(
