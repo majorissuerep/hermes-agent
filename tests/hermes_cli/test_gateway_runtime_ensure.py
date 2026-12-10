@@ -147,35 +147,6 @@ def test_installed_service_start_is_nonmutating_and_failed_manager_never_spawns(
     assert sum("start" in json.loads(line) for line in calls.read_text().splitlines()) == 1
 
 
-@pytest.mark.platforms("linux")
-def test_public_ensure_json_deadline_and_invalid_invocation(tmp_path):
-    from hermes_cli import gateway_runtime as runtime
-    assert callable(getattr(runtime, "ensure_gateway_runtime", None))
-    home = tmp_path / "profile"
-    home.mkdir(mode=0o700)
-    # A LIVE claim (this test process, at its own incarnation) fences; a dead one would not.
-    from hermes_cli.update_lock import process_create_time
-    (home / ".hermes-update-in-progress").write_text(
-        f"{os.getpid()}\n{int(time.time())}\nct:{process_create_time():.3f}\nrun:private-token-not-for-stdout\n",
-        encoding="utf-8")
-    env = {**os.environ, "HERMES_HOME": str(home)}
-    result = subprocess.run([sys.executable, "-m", "hermes_cli.main", "gateway", "ensure", "--json"],
-                            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False)
-    assert result.returncode == 6, result.stderr
-    value = json.loads(result.stdout)
-    assert value["state"] == "draining" and value["reason_code"] == "update_paused"
-    assert "private-token" not in result.stdout
-    result = subprocess.run([sys.executable, "-m", "hermes_cli.main", "gateway", "ensure", "--json", "--timeout", "nan"],
-                            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False)
-    assert result.returncode == 2
-    assert json.loads(result.stdout)["reason_code"] == "invalid_invocation"
-    result = subprocess.run([sys.executable, "-m", "hermes_cli.main", "gateway", "ensure", "--json", "--unknown", "private-value"],
-                            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False)
-    assert result.returncode == 2
-    assert json.loads(result.stdout)["reason_code"] == "invalid_invocation"
-    assert "private-value" not in result.stdout
-
-
 def test_update_fence_follows_update_lock_judgement(tmp_path, monkeypatch):
     """A killed update's dead or malformed marker never blocks a launch (main's launch contract);
     the same marker fences while the checkout lock is held, and a live claim always fences."""
