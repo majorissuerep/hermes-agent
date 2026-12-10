@@ -5,6 +5,7 @@ import asyncio
 from contextlib import suppress
 import errno
 import logging
+import sys
 import time
 
 # Log-record parity with gateway/run_runtime.py.
@@ -138,7 +139,7 @@ async def start_gateway_runtime_api(runner, *, address_wait: float = WEBAPP_ADDR
                             else {"state": "off", "url": None, "reason": None} if webapp is None
                             else dict(STARTING))
     try:
-        # Without the Webapp the listener is main's: the same call, a private ephemeral port.
+        # Without the Webapp the listener is main's: the same call, a private port (ephemeral unless pinned).
         handle = await _start_gateway_api_waiting_for_address(
             run_api, runner, host=host, port=port, webapp=webapp, wait_seconds=address_wait)
     except (Exception, SystemExit) as exc:  # health: allow BLE001 -- Webapp listener bind/credential/auth-gate failures intentionally fall back to the private listener and record the reason in webapp_status
