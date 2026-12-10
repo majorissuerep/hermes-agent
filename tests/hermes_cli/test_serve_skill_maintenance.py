@@ -94,10 +94,11 @@ async def test_serve_timer_runs_due_curator_once_and_honors_pause(tmp_path, monk
         finally:
             with gateway._sessions_lock:
                 gateway._sessions.pop('maintenance-test', None)
+        # The run is recorded first ("auto: ..."); its review pass then finishes the summary on a
+        # thread of its own, which a busy runner may not reach within any fixed grace.
         async with asyncio.timeout(8):
-            while load_state()["run_count"] == 0:
+            while "consolidation off" not in (load_state().get("last_run_summary") or ""):
                 await asyncio.sleep(.02)
-        await asyncio.sleep(.15)
         state = json.loads((tmp_path / "skills" / ".curator_state").read_text())
         assert state["run_count"] == 1
         assert "consolidation off" in state["last_run_summary"]
