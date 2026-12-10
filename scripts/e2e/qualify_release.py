@@ -45,13 +45,14 @@ from tests.fakes.fake_llm_provider import FakeLLMServer, write_hermes_home
 PLATFORMS = ("linux", "macos")
 _MACOS_REASON = "no macOS machine: this harness qualifies Linux containers only"
 _UPDATE_SCRIPT = REPO / "scripts" / "e2e" / "old_fork_update.py"
-# Fork builds whose own updater existing installs run: the published ones (the mirror's only annotated
-# tag, its lightweight v1.1.0, its main) and the last fork build, whose homes the fixture comes from.
+# Fork builds whose own updater existing installs run: the published ones (v1.0.1, the lightweight v1.1.0,
+# the mirror's main before v2, v2.0.0) and the last fork build, whose homes the fixture comes from.
 OLD_UPDATERS = {
     "5e8ea9760d": "v1.0.1",
     "43204f0783": "v1.1.0",
     "d34d74f273": "mirror main",
     OLD_FORK_BUILD: "last fork build",
+    "e57ceda642": "v2.0.0",
 }
 # What each default-package home is known to hold (the release writes all of it itself).
 _PACKAGE_CONTENTS = {
@@ -193,7 +194,8 @@ def qualify_platform(report: Report, image: str, inputs: dict, model: FakeLLMSer
             container.remove()
 
 
-def old_fork_update(report: Report, repo: Path, commit: str, work: Path, updaters: list[str]) -> None:
+def old_fork_update(report: Report, repo: Path, commit: str, work: Path, updaters: list[str],
+                    release_tag: str) -> None:
     """Updating an old fork install through its own updater, for each build in *updaters*, with an encrypted
     and a plain home: ``scripts/e2e/old_fork_update.py`` (it runs on this host and prints one JSON object
     whose ``ok`` is its verdict) when this checkout has it, else a "not run" check (never a passing one)."""
@@ -204,7 +206,8 @@ def old_fork_update(report: Report, repo: Path, commit: str, work: Path, updater
     for old in updaters:
         for mode in ("--encrypted", "--plain"):
             done = subprocess.run([sys.executable, str(_UPDATE_SCRIPT), "--old", old, "--candidate", commit,
-                                   "--repo", str(repo), mode, "--work", str(work / f"old-fork-update-{old}{mode[1:]}")],
+                                   "--repo", str(repo), "--release-tag", release_tag, mode,
+                                   "--work", str(work / f"old-fork-update-{old}{mode[1:]}")],
                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=7200,
                                   stdin=subprocess.DEVNULL, cwd=REPO, check=False)
             try:
@@ -221,7 +224,7 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--candidate", default="HEAD", help="the candidate commit (any revision of --repo)")
     parser.add_argument("--repo", type=Path, default=REPO, help="the git repository holding the candidate")
-    parser.add_argument("--release-tag", default="v2.0.0", help="the release the candidate would become")
+    parser.add_argument("--release-tag", default="v2.1.0", help="the release the candidate would become")
     parser.add_argument("--images", default=",".join(IMAGES), help=f"Linux images to try, of {', '.join(IMAGES)}")
     parser.add_argument("--origins", default=",".join(SUPPORTED_ORIGINS),
                         help=f"origins whose homes to try, of {', '.join(SUPPORTED_ORIGINS)}")
@@ -265,7 +268,7 @@ def qualify(args: argparse.Namespace) -> Report:
         if f"linux/{image}" not in report.platforms:
             _not_tried(report, f"linux/{image}", "not tried in this run")
     _not_tried(report, "macos", _MACOS_REASON if "macos" in platforms else "not requested in this run")
-    old_fork_update(report, repo, commit, work, [u for u in args.updaters.split(",") if u])
+    old_fork_update(report, repo, commit, work, [u for u in args.updaters.split(",") if u], args.release_tag)
     return report
 
 

@@ -12,7 +12,7 @@ One run covers one old build (``--old``) and one kind of home (``--plain`` or ``
    credential, a chat whose model saves a memory, and a skill the user wrote.
 4. The release is published as on the real mirror: ``main`` becomes a merge commit whose parents
    are the mirror's old ``main`` and the candidate and whose tree is the candidate's, and an
-   annotated ``v2.0.0`` tag names it.
+   annotated tag (``--release-tag``) names it.
 5. The OLD build runs its own ``hermes update`` in a real terminal; every passphrase prompt is
    answered by typing, every [y/N] / [Y/n] question with Enter.
 6. Checks: the checkout is the release and its environment is provisioned; no post-update step is
@@ -50,9 +50,9 @@ sys.path.insert(0, str(REPO))
 
 from tests.fakes.fake_llm_provider import FakeLLMServer, Response, Text, ToolCall
 
-RELEASE_TAG = "v2.0.0"
-MIRROR_MAIN = "d34d74f273"  # the mirror's main when v2.0.0 is published
-OLD_TAGS = ("v1.0.1", "v1.1.0")
+RELEASE_TAG = "v2.1.0"  # the release the candidate becomes (``--release-tag``)
+MIRROR_MAIN = "e57ceda642"  # the mirror's main (v2.0.0) when the next release is published
+OLD_TAGS = ("v1.0.1", "v1.1.0", "v2.0.0")  # published release tags an old install may already see
 CREDENTIAL = "sk-oldupd-provider-credential-7f3a"
 MEMORY = "deploys go through staging"
 SESSION = "refactor billing"
@@ -300,14 +300,15 @@ class Run:
 
     def publish_release(self) -> None:
         """The mirror's publication: main = merge(old main, candidate) with the candidate's tree,
-        and an annotated v2.0.0 tag on it."""
+        and the annotated release tag on it."""
         mirror = self.layout.mirror
         env = {**os.environ, "GIT_AUTHOR_NAME": "Hermes Release", "GIT_AUTHOR_EMAIL": "release@example.invalid",
                "GIT_COMMITTER_NAME": "Hermes Release", "GIT_COMMITTER_EMAIL": "release@example.invalid"}
         tree = git("rev-parse", f"{self.candidate}^{{tree}}", git_dir=mirror)
         self.release = git("commit-tree", tree, "-p", self.mirror_main, "-p", self.candidate,
-                           "-m", f"Release {RELEASE_TAG}", git_dir=mirror, env=env)
-        git("tag", "-a", RELEASE_TAG, "-m", f"Hermes Agent {RELEASE_TAG}", self.release, git_dir=mirror, env=env)
+                           "-m", f"Release {self.args.release_tag}", git_dir=mirror, env=env)
+        git("tag", "-a", self.args.release_tag, "-m", f"Hermes Agent {self.args.release_tag}", self.release,
+            git_dir=mirror, env=env)
         for tag, target in _all_old_tags(self.source_repo).items():
             git("update-ref", f"refs/tags/{tag}", target, git_dir=mirror)
         git("update-ref", "refs/heads/main", self.release, git_dir=mirror)
@@ -488,7 +489,7 @@ class Run:
         self.check("skill_listed", code == 0 and SKILL in screen, f"exit {code}; `hermes skills list` names it")
         code, screen, _ = self.terminal("new-version", "--version")
         first = next((line.strip() for line in screen.splitlines() if line.strip()), "")
-        self.check("runs_release", code == 0 and RELEASE_TAG.removeprefix("v") in screen, first[:200])
+        self.check("runs_release", code == 0 and self.args.release_tag.removeprefix("v") in screen, first[:200])
 
     def scan_files(self) -> None:
         findings = []
@@ -517,7 +518,7 @@ class Run:
             self.port, self.session_id, self.passphrase = saved["port"], saved["session_id"], saved["passphrase"]
             self.secrets.values["passphrase"] = self.passphrase.encode()
             git("update-ref", "refs/heads/main", self.old, git_dir=self.layout.mirror)
-            subprocess.run(["git", "--git-dir", str(self.layout.mirror), "tag", "-d", RELEASE_TAG],
+            subprocess.run(["git", "--git-dir", str(self.layout.mirror), "tag", "-d", self.args.release_tag],
                            capture_output=True, timeout=60, stdin=subprocess.DEVNULL, check=False)
             if self.encrypted:
                 self.secrets.add_key(self._master_key())
@@ -539,7 +540,7 @@ class Run:
             self.result["ok"] = True
             return self.result
         self.publish_release()
-        log(f"published {RELEASE_TAG} = {self.release[:12]}; running the old build's `hermes update`")
+        log(f"published {self.args.release_tag} = {self.release[:12]}; running the old build's `hermes update`")
         watch = LeakWatch(self.layout.user, self.secrets)
         watch.start()
         try:
@@ -633,6 +634,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--work", required=True, help="an empty directory for the mirror, the user's home and logs")
     parser.add_argument("--repo", help="the repository holding the old commits (default: the candidate checkout)")
     parser.add_argument("--mirror-main", default=MIRROR_MAIN, help="the mirror's main when the release is published")
+    parser.add_argument("--release-tag", default=RELEASE_TAG, help="the annotated tag the release is published as")
     parser.add_argument("--uv-cache", help="a uv cache directory shared between runs (default: uv's own)")
     parser.add_argument("--keep", action="store_true", help="keep the installed home (default: only logs are kept)")
     parser.add_argument("--stop-after-setup", action="store_true",
