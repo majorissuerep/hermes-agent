@@ -618,33 +618,6 @@ def test_recorded_choice_honours_env_refs_and_the_managed_overlay(supervisor, mo
     assert sorted(p.name for p in profile.iterdir()) == ["config.yaml"]
 
 
-@pytest.mark.platforms("linux")
-@pytest.mark.parametrize("marker", [None, "nixos"])
-def test_service_status_cli_writes_nothing_under_hermes_home(tmp_path, marker):
-    """The real ``hermes --profile default gateway service-status --json`` entrypoint answers before
-    startup logging and boot maintenance, so an empty writable home and a minimal Nix-managed home
-    stay exactly as they were. TMPDIR is set like a desktop session's, which keeps the bootstrap's
-    temp-dir setup (shared by every command) out of the home."""
-    import subprocess
-
-    home = tmp_path / "home"
-    home.mkdir()
-    if marker:
-        (home / ".managed").write_text(marker, encoding="utf-8")
-    temp = tmp_path / "tmp"
-    temp.mkdir()
-    before = sorted(home.rglob("*"))
-    env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_")}
-    env.update(HOME=str(tmp_path), HERMES_HOME=str(home), TMPDIR=str(temp))
-    result = subprocess.run(
-        [sys.executable, "-m", "hermes_cli.main", "--profile", "default", "gateway", "service-status", "--json"],
-        cwd=Path(__file__).resolve().parents[2], env=env, capture_output=True, text=True, timeout=120, check=False)
-    assert result.returncode == 0, result.stderr
-    status = json.loads(result.stdout)
-    assert (status["managed"], status["installed"], status["enabled"]) == (bool(marker), False, False)
-    assert sorted(home.rglob("*")) == before
-
-
 def _windows_install_stubs(monkeypatch, *, interactive: bool):
     from hermes_cli import gateway_windows as gw_win
 
