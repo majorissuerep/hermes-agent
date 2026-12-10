@@ -117,14 +117,25 @@ def this_build() -> Build:
     return Build("this build", REPO_ROOT)
 
 
+# A file only fork builds carry: a release tag whose tree has it is the fork's own release, not the default package's.
+_FORK_BUILD_MARKER = "hermes_cli/distribution.py"
+
+
+def _is_fork_build(tag: str) -> bool:
+    probe = subprocess.run(["git", "-C", str(REPO_ROOT), "cat-file", "-e", f"{tag}:{_FORK_BUILD_MARKER}"],
+                           capture_output=True, check=False)
+    return probe.returncode == 0
+
+
 def latest_release_tag() -> str:
     tags = subprocess.run(
         ["git", "-C", str(REPO_ROOT), "for-each-ref", "--sort=-creatordate", "--format=%(refname:short)", _RELEASE_PATTERN],
         capture_output=True, text=True, check=True,
     ).stdout.split()
-    if not tags:
-        raise LookupError("no default-package release tag (v*) is fetched in this clone")
-    return tags[0]
+    for tag in tags:
+        if not _is_fork_build(tag):
+            return tag
+    raise LookupError("no default-package release tag (v*) is fetched in this clone")
 
 
 def default_package(tag: str, cache: Path, *, python: str = sys.executable, name: str = "") -> Build:
